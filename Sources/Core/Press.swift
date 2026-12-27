@@ -77,6 +77,7 @@ struct Press {
         path.removeAll { $0.t < t - Self.window }
         return push(t, now: path[path.count - 1].d)
     }
+
     private mutating func push(_ t: Double, now: Float) -> Result {
         var result = Result(progress: 0, pressed: false, way: .push)
         if let far = peak {
