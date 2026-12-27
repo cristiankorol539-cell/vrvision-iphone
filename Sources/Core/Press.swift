@@ -109,13 +109,22 @@ struct Press {
 }
 
 /// The joints we need, in the picture (x already multiplied by its aspect, y down).
-struct HandShape {
+struct HandShape: Equatable {
     var wrist: Vec2
     var indexBase: Vec2
     var indexJoint: Vec2 // the last one before the tip
     var indexTip: Vec2
     var middleBase: Vec2
     var middleTip: Vec2
+    var thumbTip: Vec2?
+    var littleBase: Vec2?
+
+    /// Between the thumb and the index finger, in sizes of the palm: 0.4 and less when they touch.
+    var gap: Float? {
+        guard let thumbTip else { return nil }
+        let palm = max(littleBase.map { length($0 - indexBase) } ?? 0, length(wrist - middleBase) * 0.8)
+        return length(thumbTip - indexTip) / max(1e-5, palm)
+    }
 
     private func reach(_ tip: Vec2, _ base: Vec2) -> Float { length(tip - wrist) / max(1e-5, length(base - wrist)) }
 
