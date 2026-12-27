@@ -73,7 +73,7 @@ struct ViewLayout: Equatable {
     var lens: Float
 
     /// width, height: of the screen in points. halfTangent, aspect: of the camera picture.
-    static func make(stereo: Bool, width: Float, height: Float, halfTangent: Float, aspect: Float, eyes: Float) -> ViewLayout {
+    static func make(stereo: Bool, width: Float, height: Float, halfTangent: Float, aspect: Float, eyes: Float, larger: Float = 1) -> ViewLayout {
         let screen = width / height
         if !stereo {
             // Fill the whole screen, cropping what does not fit.
@@ -84,7 +84,7 @@ struct ViewLayout: Equatable {
         return ViewLayout(
             stereo: true,
             eyeAspect: screen / 2,
-            scale: min(usualHalfTangent / 1.15, lifeSize),
+            scale: min(usualHalfTangent / 1.15, lifeSize) / larger,
             shift: 1 - 2 * eyes / (width * millimetresPerPoint),
             lens: 0.15
         )

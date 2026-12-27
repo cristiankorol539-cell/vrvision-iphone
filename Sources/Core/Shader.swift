@@ -9,7 +9,6 @@ enum Shader {
         float3x3 warp;     // view now -> camera when the frame was taken
         float3x3 toDepth;  // view now -> depth camera when the depth was taken
         float3x3 toZoom;   // view now -> the closer camera when its frame was taken
-        float3x3 toWorld;  // view now -> the room, for the memory of it
         float4 layout;     // two eyes, aspect of one eye, scale, shift to the nose
         float4 optics;     // lens distortion, parallax of the finger, 0, 0
         float4 video;      // focal x, y, centre x, y
@@ -23,7 +22,10 @@ enum Shader {
 
     struct Pane {
         float3x3 place;    // view now -> place on the window
-        float4 look;       // parallax, distance, 0, 0
+        float4 look;       // parallax, distance, how far it has appeared, 0
+        float4 box;        // the button under the finger: x, y, width, height, in dots of the drawing
+        float4 touch;      // how full it is, how lit, flash after a press, roundness of its corners
+        float4 size;       // of the drawing, in dots
     };
 
     struct Corner {
@@ -41,7 +43,7 @@ enum Shader {
     constexpr sampler soft(filter::linear, mip_filter::linear, address::clamp_to_edge);
     constexpr sampler blocks(filter::nearest, address::clamp_to_edge);
 
-    constexpr sampler around(filter::linear, s_address::repeat, t_address::clamp_to_edge);
+    constexpr sampler mirror(filter::linear, address::mirrored_repeat);
 
     // The picture of the camera: ready colours, or light and colour apart, as ARKit gives it.
     static float3 seenAt(texture2d<float> video, texture2d<float> tint, float2 p, constant Uniforms &u) {
@@ -96,40 +98,34 @@ enum Shader {
         return mix(warm, cold, smoothstep(0.2, 0.45, t));
     }
 
-    // The memory of the room: everything the camera has shown is painted on a big ball around you.
-    fragment float4 remember(Corner in [[stage_in]],
-                             constant Uniforms &u [[buffer(0)]],
-                             constant Pane &w [[buffer(1)]],
-                             texture2d<float> video [[texture(0)]],
-                             texture2d<float> tint [[texture(3)]]) {
-        float turn = in.pos.x * 3.14159265, up = (0.5 - in.pos.y * 0.5) * 3.14159265;
-        float3 c = w.place * float3(sin(up) * sin(turn), cos(up), -sin(up) * cos(turn));
-        if (c.z > -0.1) return float4(0.0);
-        float2 p = placeIn(u.video, c);
-        float ink = smoothstep(0.0, 0.08, edgeOf(p));
-        return float4(seenAt(video, tint, clamp(p, 0.0, 1.0), u) * ink, ink);
+    // The live picture. Beyond the camera's edge its own light goes on, softer and darker the further
+    // out: always from this very moment, and without a visible border.
+    static float3 around(texture2d<float> video, texture2d<float> tint, float2 p, constant Uniforms &u) {
+        float beyond = max(0.0, -edgeOf(p));
+        if (beyond <= 0.0) return seenAt(video, tint, p, u);
+        float wide = min(0.16, beyond * 0.9), light = u.apart.w;
+        float3 sum = float3(0.0);
+        for (int i = 0; i < 28; i++) {
+            float r = wide * sqrt((float(i) + 0.5) / 28.0), a = float(i) * 2.39996;
+            float2 q = p + r * float2(cos(a) * 0.75, sin(a));
+            float4 c = video.sample(mirror, q, level(0.0));
+            float2 t = tint.sample(mirror, q, level(0.0)).rg - 0.5;
+            sum += light < 0.5 ? c.rgb : clamp(float3(c.r + 1.402 * t.y, c.r - 0.344 * t.x - 0.714 * t.y, c.r + 1.772 * t.x), 0.0, 1.0);
+        }
+        return sum / 28.0 * exp(-3.2 * beyond);
     }
-
     // The room.
     fragment float4 picture(Corner in [[stage_in]],
                             constant Uniforms &u [[buffer(0)]],
                             texture2d<float> video [[texture(0)]],
                             texture2d<float> depth [[texture(1)]],
                             texture2d<float> closer [[texture(2)]],
-                            texture2d<float> tint [[texture(3)]],
-                            texture2d<float> memory [[texture(4)]]) {
+                            texture2d<float> tint [[texture(3)]]) {
         float3 ray = rayAt(in.pos, u);
 
         // Turned to where the head is now.
         float2 at = placeIn(u.video, u.warp * ray);
-        float3 colour = seenAt(video, tint, clamp(at, 0.0, 1.0), u);
-        // Beyond the camera's edge: what was seen there before, darker, because it is not live.
-        float live = smoothstep(0.0, 0.05, edgeOf(at));
-        if (live < 1.0) {
-            float3 d = normalize(u.toWorld * ray);
-            float4 old = memory.sample(around, float2(atan2(d.x, -d.z) / 6.2831853 + 0.5, acos(clamp(d.y, -1.0, 1.0)) / 3.14159265), level(0.0));
-            colour = mix(old.rgb * 0.6, colour, live);
-        }
+        float3 colour = around(video, tint, at, u);
         colour *= u.show.x;
 
         if (u.show.z > 0.5) {
@@ -168,6 +164,23 @@ enum Shader {
         float3 q = w.place * (ray - float3(toNose(in.pos, u) * w.look.x, 0.0, 0.0));
         float2 at = q.xy / (abs(q.z) < 1e-4 ? 1e-4 : q.z);
         float4 colour = content.sample(soft, clamp(at, 0.0, 1.0));
+        // The button under the finger lights up and fills with blue; its writing stays white.
+        float2 spot = at * w.size.xy, halfBox = w.box.zw * 0.5;
+        float2 corner = abs(spot - w.box.xy - halfBox) - halfBox + w.touch.w;
+        float border = length(max(corner, 0.0)) + min(max(corner.x, corner.y), 0.0) - w.touch.w;
+        float fine = clamp(fwidth(spot.x), 0.5, 6.0);
+        if (w.touch.y > 0.001 || w.touch.z > 0.001) {
+            float inner = 1.0 - smoothstep(-fine, fine, border);
+            float ink = smoothstep(0.6, 0.95, min(colour.r, min(colour.g, colour.b)));
+            float lit = inner * w.touch.y * (1.0 - ink);
+            colour = mix(colour, float4(max(colour.rgb, float3(0.0)) + 0.16, min(1.0, colour.a + 0.16)), lit);
+            float edge = w.box.x + w.box.z * w.touch.x;
+            float full = inner * (1.0 - smoothstep(-fine, fine, spot.x - edge)) * step(0.002, w.touch.x) * (1.0 - ink);
+            colour = mix(colour, float4(0.15, 0.57, 0.97, 0.97), full * 0.95);
+            colour = mix(colour, float4(0.75, 0.9, 1.0, 1.0), inner * w.touch.z * 0.75);
+            float line = 1.0 - smoothstep(3.0, 3.0 + 2.0 * fine, abs(border));
+            colour = mix(colour, float4(1.0), line * max(w.touch.y * 0.9, w.touch.z));
+        }
         float visible = inside(at) * (q.z > 0.0 ? 1.0 : 0.0) * w.look.z;
         if (visible <= 0.0 || colour.a <= 0.0) return float4(0.0);
         // Your real hand is in front of the window, but the button under it stays readable.
