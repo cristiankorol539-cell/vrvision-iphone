@@ -234,12 +234,66 @@ shift.columns.3 = SIMD4(1, 2, 3, 1)
 check("a place in the room", near(window.act(shift).centre, window.centre + Vec3(1, 2, 3)) && near(window.act(shift).right, window.right))
 check("walked away and back", near(window.moved(by: Vec3(4, 0, 2)).moved(by: Vec3(-4, 0, -2)).centre, window.centre))
 
+// MARK: Swipes
+
+/// Plays a movement at 30 pictures a second: pairs of (seconds, radians to the right, radians up), straight lines in between.
+func play(_ way: [(Double, Float, Float)], head: Bool = false, page: Bool = true) -> [Swipe.Way] {
+    var swipe = Swipe(), found: [Swipe.Way] = [], t = 0.0
+    while t <= way.last!.0 {
+        let next = way.firstIndex { $0.0 >= t }!, b = way[next], a = way[max(0, next - 1)]
+        let part = b.0 > a.0 ? Float((t - a.0) / (b.0 - a.0)) : 1
+        let p = Vec2(a.1 + (b.1 - a.1) * part, a.2 + (b.2 - a.2) * part)
+        if let one = swipe.update(t, place: p, view: head ? Vec2(repeating: 0) : p, onPage: page) { found.append(one) }
+        t += 1.0 / 30
+    }
+    return found
+}
+check("a flick up", play([(0, 0, 0), (0.4, 0, 0), (0.6, 0.02, 0.25)]) == [.up])
+check("a flick to the left", play([(0, 0, 0), (0.4, 0, 0), (0.6, -0.25, 0.02)]) == [.left])
+check("the hand goes back: only one swipe", play([(0, 0, 0), (0.4, 0, 0), (0.6, 0, 0.25), (0.7, 0, 0.25), (0.95, 0, 0), (1.2, 0, 0)]) == [.up])
+check("back, and the next flick", play([(0, 0, 0), (0.4, 0, 0), (0.6, 0, 0.25), (0.7, 0, 0.25), (0.95, 0, 0), (1.3, 0, 0), (1.5, 0, 0.25)]) == [.up, .up])
+check("after a rest it goes the other way too", play([(0, 0, 0), (0.4, 0, 0), (0.6, 0, 0.25), (1.3, 0, 0.25), (1.5, 0, 0)]) == [.up, .down])
+check("calmly to another place in half a second: no swipe", play([(0, 0, 0), (0.4, 0, 0), (0.9, 0, 0.25)]).isEmpty)
+check("slowly to another place: no swipe", play([(0, 0, 0), (0.4, 0, 0), (1.2, 0, 0.3)]).isEmpty)
+check("waving by without a rest: no swipe", play([(0, -0.6, 0), (0.5, 0.6, 0.1), (1.0, -0.6, 0)]).isEmpty)
+check("crooked: no swipe", play([(0, 0, 0), (0.4, 0, 0), (0.6, 0.2, 0.2)]).isEmpty)
+check("only the head turned: no swipe", play([(0, 0, 0), (0.4, 0, 0), (0.6, 0.3, 0)], head: true).isEmpty)
+check("not on the page: no swipe", play([(0, 0, 0), (0.4, 0, 0), (0.6, 0, 0.25)], page: false).isEmpty)
+check("a trembling finger: no swipe", play([(0, 0, 0), (0.2, 0.02, 0), (0.3, -0.01, 0.02), (0.5, 0.02, -0.02), (0.8, 0, 0.02)]).isEmpty)
+
+// MARK: Whose hand
+
+/// A hand with its fingers up, this far away, in a camera with this focal length.
+func hand(at away: Float, focal: Float = 0.97, upside: Bool = false) -> HandShape {
+    let s = focal / away, up: Float = upside ? 1 : -1
+    return HandShape(wrist: Vec2(0.6, 0.6), indexBase: Vec2(0.6 - 0.035 * s, 0.6 + up * 0.09 * s), indexJoint: Vec2(0.6 - 0.035 * s, 0.6 + up * 0.15 * s),
+                     indexTip: Vec2(0.6 - 0.035 * s, 0.6 + up * 0.17 * s), middleBase: Vec2(0.6, 0.6 + up * 0.09 * s), middleTip: Vec2(0.6, 0.6 + up * 0.17 * s),
+                     littleBase: Vec2(0.6 + 0.035 * s, 0.6 + up * 0.08 * s))
+}
+check("the size tells the distance", near(Owner.guess(hand(at: 0.5), focal: 0.97), 0.5, 0.03) && near(Owner.guess(hand(at: 1.4), focal: 0.97), 1.4, 0.08))
+func mine(_ shape: HandShape, _ palm: Float?, _ wrist: Float?) -> Bool { Owner.mine(shape, guess: Owner.guess(shape, focal: 0.97), palm: palm, wrist: wrist) }
+check("your own hand", mine(hand(at: 0.45), 0.45, 0.4) && mine(hand(at: 0.7), 0.7, 0.62) && mine(hand(at: 0.5), nil, nil))
+check("the LiDAR missed your hand", mine(hand(at: 0.45), 2.3, 2.3))
+check("somebody across the room", !mine(hand(at: 1.5), 1.5, 1.4) && !mine(hand(at: 1.5), nil, nil))
+check("somebody opposite reaches out to you", !mine(hand(at: 0.7, upside: true), 0.7, 0.8))
+check("your hand hanging down", mine(hand(at: 0.5, upside: true), 0.5, 0.48))
+
+// MARK: Softly
+
+var a60: Float = 0, a120: Float = 0
+for _ in 0..<6 { a60 += (1 - a60) * ease(1.0 / 60, over: 0.05) }
+for _ in 0..<12 { a120 += (1 - a120) * ease(1.0 / 120, over: 0.05) }
+check("the same at 60 and at 120", near(a60, a120, 1e-3) && a60 > 0.8)
+let there = window.moved(by: Vec3(1, 0, 0))
+check("half way", near(window.toward(there, 0.5)?.centre ?? Vec3(9, 9, 9), window.centre + Vec3(0.5, 0, 0)))
+check("does not turn over", window.toward(Quad(corner: window.corner, right: -window.right, down: window.down), 0.5) == nil)
+
 // MARK: Shader
 
 if let device = MTLCreateSystemDefaultDevice() {
     do {
         let library = try device.makeLibrary(source: Shader.source, options: nil)
-        check("shader functions", Set(library.functionNames) == ["screenCorner", "picture", "pane", "cursor", "remember"])
+        check("shader functions", Set(library.functionNames) == ["screenCorner", "picture", "pane", "cursor"])
     } catch { check("shader: \(error)", false) }
 } else {
     print("no graphics here: the shader was not checked")
