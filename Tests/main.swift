@@ -76,6 +76,16 @@ check("no finger: nothing within reach", Finger.distance(along: Vec3(0, 0, -1), 
 check("outside the depth picture: unknown", Finger.distance(along: Vec3(1.2, 0, -1), in: scene(wall: 0.5, finger: nil), lens: narrow, toDepth: toDepth) == nil)
 check("holes in the depth: unknown", Finger.distance(along: Vec3(0, 0, -1), in: scene(wall: 0, finger: nil), lens: narrow, toDepth: toDepth) == nil)
 
+// The phone did not tell how far the cameras are apart.
+for (x, y, z) in [(0.0, 0.0, 0.45), (0.1, -0.08, 0.35), (-0.15, 0.05, 0.6)] as [(Float, Float, Float)] {
+    let tip = Vec3(x, y, -z), map = scene(wall: 2.5, finger: tip)
+    let one = matrix_identity_float3x3
+    let seen = Finger.roughly(along: tip, in: map, lens: narrow, turn: one)
+    check("finger at \(z) m, cameras unknown, seen \(seen ?? -1)", seen.map { near($0, length(tip), 0.03) } ?? false)
+    print("without the shift the exact way sees \(Finger.distance(along: tip, in: map, lens: narrow, toDepth: Rigid()).map { "\($0)" } ?? "nothing"), the finger is at \(length(tip))")
+}
+check("cameras unknown, no finger: nothing", Finger.roughly(along: Vec3(0, 0, -1), in: scene(wall: 2.5, finger: nil), lens: narrow, turn: matrix_identity_float3x3) == nil)
+
 // MARK: Wall
 
 var random: UInt32 = 99
