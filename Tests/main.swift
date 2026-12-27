@@ -1,0 +1,174 @@
+import Foundation
+import Metal
+import simd
+
+// Runs on the build machine before the app is built: only maths, no phone needed.
+
+var failed = 0
+var passed = 0
+func check(_ what: String, _ ok: Bool) {
+    if ok { passed += 1 } else { failed += 1; print("FAILED: \(what)") }
+}
+func near(_ a: Float, _ b: Float, _ by: Float = 1e-3) -> Bool { abs(a - b) < by }
+func near(_ a: Vec3, _ b: Vec3, _ by: Float = 1e-3) -> Bool { length(a - b) < by }
+
+// MARK: Lens and the way between two cameras
+
+let wide = Lens(fieldOfView: 104, aspect: 4.0 / 3)
+let narrow = Lens(fieldOfView: 70, aspect: 4.0 / 3)
+let place = Vec2(0.3, 0.8)
+if let back = wide.project(wide.ray(place) * 2) { check("lens there and back", length(back - place) < 1e-4) } else { check("lens there and back", false) }
+check("up in the room is up in the picture", (wide.project(Vec3(0, 1, -2)) ?? Vec2(9, 9)).y < 0.5)
+check("right in the room is right in the picture", (wide.project(Vec3(1, 0, -2)) ?? Vec2(0, 0)).x > 0.5)
+check("behind the camera is not in the picture", wide.project(Vec3(0, 0, 1)) == nil)
+
+let apple = simd_float4x3(Vec3(1, 0, 0), Vec3(0, 1, 0), Vec3(0, 0, 1), Vec3(10, 20, 30))
+let fromApple = Rigid(apple: apple)
+check("Apple's identity stays one", fromApple.rotation == matrix_identity_float3x3)
+check("Apple's shift: y down, z forward, millimetres", near(fromApple.apply(Vec3(0, 0, 0)), Vec3(0.01, -0.02, -0.03)))
+let some = Rigid(rotation: simd_float3x3(simd_quatf(angle: 0.3, axis: normalize(Vec3(1, 2, 3)))), shift: Vec3(0.1, 0.2, 0.3))
+check("inverse", near(some.inverse.apply(some.apply(Vec3(1, 2, 3))), Vec3(1, 2, 3)))
+
+// MARK: Head
+
+// A phone in landscape, lower end on the right: gravity points to its -x.
+func attitudeFor(_ view: simd_quatf) -> simd_quatf { Attitude.zUpToYUp.inverse * view * Attitude.viewToPhone.inverse }
+for (name, view) in [("straight", simd_quatf(angle: 0, axis: Vec3(0, 1, 0))), ("turned", simd_quatf(angle: 0.8, axis: Vec3(0, 1, 0))),
+                     ("looking down", simd_quatf(angle: -0.6, axis: Vec3(1, 0, 0)))] {
+    let q = attitudeFor(view)
+    let gravity = q.inverse.act(Vec3(0, 0, -1))
+    var a = Attitude(), b = Attitude()
+    check("head \(name)", near(a.head(q, gravity: gravity).act(Vec3(0.2, 0.3, -1)), view.act(Vec3(0.2, 0.3, -1))))
+    check("head \(name), the other way of writing it", near(b.head(q.inverse, gravity: gravity).act(Vec3(0.2, 0.3, -1)), view.act(Vec3(0.2, 0.3, -1))))
+}
+check("landscape: down in the view is -x of the phone", near(Attitude.viewToPhone.act(Vec3(0, -1, 0)), Vec3(-1, 0, 0)))
+
+var track = HeadTrack()
+for i in 0...20 { track.add(Double(i) * 0.01, simd_quatf(angle: Float(i) * 0.02, axis: Vec3(0, 1, 0))) }
+func yaw(_ q: simd_quatf) -> Float { let d = q.act(Vec3(0, 0, -1)); return atan2(-d.x, -d.z) }
+check("head in the past", near(yaw(track.at(0.105)), 0.21))
+check("head a bit ahead", near(yaw(track.at(0.22)), 0.44, 2e-3))
+check("not too far ahead", near(yaw(track.at(5)), 0.4 + 0.045 * 2, 2e-3))
+check("before the history", near(yaw(track.at(-1)), 0))
+
+// MARK: Finger distance: two cameras 2 cm apart
+
+let toDepth = Rigid(rotation: matrix_identity_float3x3, shift: Vec3(0.02, 0.005, 0))
+/// A room with a wall and a finger: a thin stick across the line to the tip, seen by the depth camera.
+func scene(wall: Float, finger: Vec3?, thickness: Float = 0.008) -> DepthMap {
+    var map = DepthMap(width: 320, height: 240, metres: [Float](repeating: wall, count: 320 * 240))
+    guard let finger else { return map }
+    let f = toDepth.apply(finger)
+    for y in 0..<240 {
+        for x in 0..<320 {
+            let p = narrow.ray(Vec2((Float(x) + 0.5) / 320, (Float(y) + 0.5) / 240)) * -f.z
+            if abs(p.x - f.x) < thickness, p.y < f.y + thickness, p.y > f.y - 0.08 { map.metres[y * 320 + x] = -f.z }
+        }
+    }
+    return map
+}
+for (x, y, z) in [(0.0, 0.0, 0.45), (0.1, -0.08, 0.35), (-0.15, 0.05, 0.6), (0.05, -0.1, 0.25)] as [(Float, Float, Float)] {
+    let tip = Vec3(x, y, -z)
+    let seen = Finger.distance(along: tip, in: scene(wall: 2.5, finger: tip), lens: narrow, toDepth: toDepth)
+    check("finger at \(z) m, seen \(seen ?? -1)", seen.map { near($0, length(tip), 0.012) } ?? false)
+}
+check("no finger: nothing within reach", Finger.distance(along: Vec3(0, 0, -1), in: scene(wall: 2.5, finger: nil), lens: narrow, toDepth: toDepth) == nil)
+check("outside the depth picture: unknown", Finger.distance(along: Vec3(1.2, 0, -1), in: scene(wall: 0.5, finger: nil), lens: narrow, toDepth: toDepth) == nil)
+check("holes in the depth: unknown", Finger.distance(along: Vec3(0, 0, -1), in: scene(wall: 0, finger: nil), lens: narrow, toDepth: toDepth) == nil)
+
+// MARK: Wall
+
+var random: UInt32 = 99
+func noise(_ size: Float) -> Float { random = random &* 1_664_525 &+ 1_013_904_223; return (Float(random >> 8) / Float(1 << 24) - 0.5) * 2 * size }
+/// A wall turned by this angle, with a shelf in front of a part of it.
+func room(angle: Float, away: Float, shelf: Bool) -> DepthMap {
+    let n = Vec3(sin(angle), 0, cos(angle))
+    var map = DepthMap(width: 320, height: 240, metres: [Float](repeating: 0, count: 320 * 240))
+    for y in 0..<240 {
+        for x in 0..<320 {
+            let ray = narrow.ray(Vec2((Float(x) + 0.5) / 320, (Float(y) + 0.5) / 240))
+            var z = -(away * cos(angle)) / dot(n, ray)
+            if shelf, x < 110 { z = away * 0.7 }
+            map.metres[y * 320 + x] = z > 0 ? z * (1 + noise(0.006)) : 0
+        }
+    }
+    return map
+}
+for (angle, away, shelf) in [(0, 2, false), (0.5, 1.6, false), (-0.4, 3, true)] as [(Float, Float, Bool)] {
+    let found = Wall.find(in: room(angle: angle, away: away, shelf: shelf), lens: narrow, toDepth: Rigid())
+    check("wall \(angle) \(away): distance \(found?.point.z ?? 0)", found.map { near($0.point.z, -away, 0.03) } ?? false)
+    check("wall \(angle) \(away): direction", found.map { dot($0.normal, Vec3(sin(angle), 0, cos(angle))) > 0.9995 } ?? false)
+}
+check("no depth, no wall", Wall.find(in: scene(wall: 0, finger: nil), lens: narrow, toDepth: Rigid()) == nil)
+
+// MARK: Window
+
+let window = Quad.facing(Vec3(0, 0, -1), distance: 1, width: 0.8, aspect: 1.6)
+check("the middle", length((window.hit(Vec3(0, 0, -1)) ?? Vec2(0, 0)) - Vec2(0.5, 0.5)) < 1e-4)
+check("top left", length((window.hit(Vec3(-0.399, 0.249, -1)) ?? Vec2(9, 9))) < 0.01)
+check("beside it", window.hit(Vec3(0.5, 0, -1)) == nil)
+check("behind you", window.hit(Vec3(0, 0, 1)) == nil)
+let onWall = Quad.flat(at: Vec3(0, 0, -2), normal: Vec3(0.5, 0, 1), width: 1, aspect: 2, fallbackUp: Vec3(0, 0, -1))
+check("on the wall: upright", near(onWall.down.x, 0) && onWall.down.y < 0 && near(length(onWall.down), 0.5))
+check("on the wall: lies flat", near(dot(onWall.right, Vec3(0.5, 0, 1)), 0))
+let onTable = Quad.flat(at: Vec3(0, -1, -1), normal: Vec3(0, 1, 0), width: 1, aspect: 1, fallbackUp: Vec3(0, 0, -1))
+check("on the table: its lower edge is towards you", onTable.down.z > 0.9 && onTable.right.x > 0.9)
+
+let layout = ViewLayout.make(stereo: true, width: 874, height: 402, halfTangent: 0.96, aspect: 4.0 / 3, eyes: 63)
+check("two eyes: \(layout)", layout.scale > 0.7 && layout.scale < 0.85 && layout.shift > 0.05 && layout.shift < 0.2)
+
+// MARK: Pressing
+
+let tipAt = Vec3(0, 0, -1)
+struct Step { var t: Double; var target: Int?; var distance: Float? }
+func presses(_ steps: [Step]) -> [Press.Way] {
+    var press = Press()
+    return steps.compactMap { let r = press.update(t: $0.t, target: $0.target, tip: tipAt, distance: $0.distance); return r.pressed ? r.way : nil }
+}
+/// distance over time at 30 pictures per second
+func path(_ seconds: Double, target: Int? = 1, _ distance: (Double) -> Float?) -> [Step] {
+    (0..<Int(seconds * 30)).map { Step(t: Double($0) / 30, target: target, distance: distance(Double($0) / 30)) }
+}
+func poke(_ t: Double, at: Double, by: Float = 0.06) -> Float {
+    let x = (t - at) / 0.2 // forward for 0.2 s, then back
+    return x <= 0 || x >= 2 ? 0 : by * Float(x < 1 ? x : 2 - x)
+}
+check("one push, one press", presses(path(2) { 0.42 + poke($0, at: 0.8) }) == [.push])
+check("two pushes, two presses", presses(path(3) { 0.42 + poke($0, at: 0.8) + poke($0, at: 1.8) }) == [.push, .push])
+check("trembling depth presses nothing", presses(path(4) { 0.42 + 0.008 * Float(sin($0 * 40)) }).isEmpty)
+check("a push with trembling depth", presses(path(2) { 0.42 + poke($0, at: 0.8) + 0.005 * Float(sin($0 * 40)) }) == [.push])
+check("slowly moving away is no press", presses(path(5) { 0.35 + 0.04 * Float($0) }).isEmpty)
+check("a jump to the wall behind is no press", presses(path(2) { $0 > 1 && $0 < 1.1 ? 1.8 : 0.42 }).isEmpty)
+check("staying at the wall behind is no press", presses(path(2) { $0 > 1 ? 1.0 : 0.42 }).isEmpty)
+check("a push beside the buttons is no press", presses(path(2, target: nil) { 0.42 + poke($0, at: 0.8) }).isEmpty)
+check("pushed and kept there: one press", presses(path(3) { $0 < 0.8 ? 0.42 : 0.42 + min(0.06, Float($0 - 0.8) * 0.3) }) == [.push])
+check("moving onto a button while pushing is no press", presses(path(0.1) { 0.42 + 0.5 * Float($0) }).isEmpty)
+check("no LiDAR: the ring", presses(path(2) { _ in nil }) == [.hold])
+check("no LiDAR: passing over is no press", presses(path(0.5) { _ in nil }).isEmpty)
+check("pushed, then lost: no second press", presses(path(4) { $0 < 1.0 ? 0.42 + poke($0, at: 0.7) : nil }) == [.push])
+
+// MARK: Hand shape
+
+func hand(index: Float, middle: Float) -> HandShape {
+    HandShape(wrist: Vec2(0, 0), indexBase: Vec2(-0.02, -0.1), indexJoint: Vec2(-0.02, -0.1 * index + 0.02), indexTip: Vec2(-0.02, -0.1 * index),
+              middleBase: Vec2(0, -0.1), middleTip: Vec2(0, -0.1 * middle))
+}
+check("one finger points", hand(index: 1.8, middle: 0.9).points(already: false, eased: false))
+check("an open hand does not", !hand(index: 1.8, middle: 1.9).points(already: false, eased: false))
+check("a fist does not", !hand(index: 0.9, middle: 0.85).points(already: false, eased: true))
+check("a finger pointing away: only with the LiDAR", hand(index: 1.22, middle: 0.95).points(already: false, eased: true)
+    && !hand(index: 1.22, middle: 0.95).points(already: false, eased: false))
+
+// MARK: Shader
+
+if let device = MTLCreateSystemDefaultDevice() {
+    do {
+        let library = try device.makeLibrary(source: Shader.source, options: nil)
+        check("shader functions", Set(library.functionNames) == ["screenCorner", "picture"])
+    } catch { check("shader: \(error)", false) }
+} else {
+    print("no graphics here: the shader was not checked")
+}
+
+print("\(passed) passed, \(failed) failed")
+exit(failed == 0 ? 0 : 1)
