@@ -6,15 +6,22 @@ enum Shader {
 
     // The same order as Uniforms in Renderer.swift.
     struct Uniforms {
-        float3x3 warp;    // view now -> camera when the frame was taken
-        float3x3 toDepth; // view now -> depth camera when the depth was taken
-        float3x3 panel;   // view now -> place on the window
-        float4 layout;    // two eyes, aspect of one eye, scale, shift to the nose
-        float4 optics;    // lens distortion, parallax of the window, its distance, visible
-        float4 video;     // focal x, y, centre x, y
-        float4 depth;     // the same for the depth map
-        float4 cursor;    // x, y at z = -1, ring 0...1, visible
-        float4 show;      // has a picture, has depth, depth colours, 0
+        float3x3 warp;     // view now -> camera when the frame was taken
+        float3x3 toDepth;  // view now -> depth camera when the depth was taken
+        float3x3 toZoom;   // view now -> the closer camera when its frame was taken
+        float4 layout;     // two eyes, aspect of one eye, scale, shift to the nose
+        float4 optics;     // lens distortion, parallax of the finger, 0, 0
+        float4 video;      // focal x, y, centre x, y
+        float4 depth;      // the same for the depth map
+        float4 zoom;       // the same for the closer camera
+        float4 cursor;     // x, y at z = -1, ring 0...1, visible
+        float4 show;       // has a picture, has depth, depth colours, pointing
+        float4 binoculars; // how many times closer (0 = off), radius, has the closer camera, 0
+    };
+
+    struct Pane {
+        float3x3 place;    // view now -> place on the window
+        float4 look;       // parallax, distance, 0, 0
     };
 
     struct Corner {
@@ -29,6 +36,9 @@ enum Shader {
         return out;
     }
 
+    constexpr sampler soft(filter::linear, mip_filter::linear, address::clamp_to_edge);
+    constexpr sampler blocks(filter::nearest, address::clamp_to_edge);
+
     static float2 placeIn(float4 lens, float3 ray) {
         float z = max(-ray.z, 0.05);
         return float2(lens.z + lens.x * ray.x / z, lens.w - lens.y * ray.y / z);
@@ -39,6 +49,22 @@ enum Shader {
         return k.x * k.y;
     }
 
+    static float toNose(float2 pos, constant Uniforms &u) {
+        return u.layout.x > 0.5 ? (pos.x < 0.0 ? 1.0 : -1.0) : 0.0;
+    }
+
+    static float3 rayAt(float2 pos, constant Uniforms &u) {
+        float nose = toNose(pos, u);
+        float eyeX = u.layout.x > 0.5 ? pos.x * 2.0 + nose : pos.x;
+        float2 p = float2((eyeX - nose * u.layout.w) * u.layout.y, pos.y);
+        return float3(p * (1.0 + u.optics.x * dot(p, p)) * u.layout.z, -1.0);
+    }
+
+    static float metresAt(float3 ray, constant Uniforms &u, texture2d<float> depth) {
+        float2 spot = placeIn(u.depth, u.toDepth * ray);
+        return depth.sample(blocks, spot, level(0.0)).r * inside(spot) * u.show.y;
+    }
+
     // Close is warm, far is cold.
     static float3 colourOf(float metres) {
         float t = clamp((metres - 0.2) / 3.3, 0.0, 1.0);
@@ -47,52 +73,89 @@ enum Shader {
         return mix(warm, cold, smoothstep(0.2, 0.45, t));
     }
 
+    // The room.
     fragment float4 picture(Corner in [[stage_in]],
                             constant Uniforms &u [[buffer(0)]],
                             texture2d<float> video [[texture(0)]],
                             texture2d<float> depth [[texture(1)]],
-                            texture2d<float> panel [[texture(2)]]) {
-        constexpr sampler soft(filter::linear, mip_filter::linear, address::clamp_to_edge);
-        constexpr sampler blocks(filter::nearest, address::clamp_to_edge);
+                            texture2d<float> closer [[texture(2)]]) {
+        float3 ray = rayAt(in.pos, u);
 
-        float toNose = u.layout.x > 0.5 ? (in.pos.x < 0.0 ? 1.0 : -1.0) : 0.0;
-        float eyeX = u.layout.x > 0.5 ? in.pos.x * 2.0 + toNose : in.pos.x;
-        float2 p = float2((eyeX - toNose * u.layout.w) * u.layout.y, in.pos.y);
-        float3 ray = float3(p * (1.0 + u.optics.x * dot(p, p)) * u.layout.z, -1.0);
-
-        // The room, turned to where the head is now.
+        // Turned to where the head is now.
         float2 at = placeIn(u.video, u.warp * ray);
         float2 kept = clamp(at, 0.0, 1.0);
         float3 colour = video.sample(soft, kept, level(0.0)).rgb * u.show.x;
         colour *= exp(-7.0 * length(at - kept)); // beyond the camera's edge: fades out
 
-        // How far things are in this direction.
-        float2 spot = placeIn(u.depth, u.toDepth * ray);
-        float metres = depth.sample(blocks, spot, level(0.0)).r * inside(spot) * u.show.y;
-        if (u.show.z > 0.5 && metres > 0.0) colour = mix(colour, colourOf(metres), 0.55);
+        if (u.show.z > 0.5) {
+            float metres = metresAt(ray, u, depth);
+            if (metres > 0.0) colour = mix(colour, colourOf(metres), 0.55);
+        }
 
-        // The window.
-        float3 q = u.panel * (ray - float3(toNose * u.optics.y, 0.0, 0.0));
-        float2 onPanel = q.xy / (abs(q.z) < 1e-4 ? 1e-4 : q.z);
-        float4 content = panel.sample(soft, clamp(onPanel, 0.0, 1.0));
-        float visible = u.optics.w * inside(onPanel) * (q.z > 0.0 ? 1.0 : 0.0);
-        // Your real hand is in front of the window, not behind it.
-        float handEnd = min(0.8, u.optics.z - 0.1);
-        if (metres > 0.1 && metres < handEnd) visible *= 0.12;
-        colour = colour * (1.0 - content.a * visible) + content.rgb * visible;
+        // The binoculars: a round glass in the middle. The hand is still followed in the wide picture.
+        if (u.binoculars.x > 0.5) {
+            float away = length(ray.xy);
+            float glass = 1.0 - smoothstep(u.binoculars.y - 0.005, u.binoculars.y, away);
+            if (glass > 0.0) {
+                float3 near = float3(ray.xy / u.binoculars.x, -1.0);
+                float3 seen = video.sample(soft, clamp(placeIn(u.video, u.warp * near), 0.0, 1.0), level(0.0)).rgb * u.show.x;
+                if (u.binoculars.z > 0.5) {
+                    float2 spot = placeIn(u.zoom, u.toZoom * near);
+                    seen = mix(seen, closer.sample(soft, clamp(spot, 0.0, 1.0), level(0.0)).rgb, inside(spot));
+                }
+                colour = mix(colour, seen, glass);
+            }
+            float rim = 1.0 - smoothstep(0.006, 0.012, abs(away - u.binoculars.y));
+            colour = mix(colour, float3(0.95), rim * 0.8);
+        }
+        return float4(colour, 1.0);
+    }
 
-        // The finger: a dot with a ring that fills up.
-        float2 delta = ray.xy - float2(toNose * u.optics.y, 0.0) - u.cursor.xy;
+    // One window.
+    fragment float4 pane(Corner in [[stage_in]],
+                         constant Uniforms &u [[buffer(0)]],
+                         constant Pane &w [[buffer(1)]],
+                         texture2d<float> content [[texture(0)]],
+                         texture2d<float> depth [[texture(1)]],
+                         texture2d<float> video [[texture(2)]]) {
+        float3 ray = rayAt(in.pos, u);
+        float3 q = w.place * (ray - float3(toNose(in.pos, u) * w.look.x, 0.0, 0.0));
+        float2 at = q.xy / (abs(q.z) < 1e-4 ? 1e-4 : q.z);
+        float4 colour = content.sample(soft, clamp(at, 0.0, 1.0));
+        float visible = inside(at) * (q.z > 0.0 ? 1.0 : 0.0) * w.look.z;
+        if (visible <= 0.0 || colour.a <= 0.0) return float4(0.0);
+        // Your real hand is in front of the window, but the button under it stays readable.
+        float metres = metresAt(ray, u, depth);
+        if (metres > 0.1 && metres < min(0.8, w.look.y - 0.1)) visible *= 0.5;
+        // Frosted glass: the room behind the window, blurred.
+        float2 middle = placeIn(u.video, u.warp * ray);
+        float3 room = float3(0.0);
+        for (int i = 0; i < 20; i++) {
+            float r = 0.045 * sqrt((float(i) + 0.5) / 20.0), a = float(i) * 2.39996;
+            room += video.sample(soft, clamp(middle + r * float2(cos(a) * 0.75, sin(a)), 0.0, 1.0), level(0.0)).rgb;
+        }
+        room *= u.show.x / 20.0;
+        float glass = smoothstep(0.0, 0.45, colour.a);
+        float3 shown = colour.rgb + room * (glass - colour.a) * 1.15;
+        return float4(max(shown, colour.rgb), max(glass, colour.a)) * visible;
+    }
+
+    // The finger: a dot with a ring that fills up. Grey: the hand is seen, but no finger points.
+    fragment float4 cursor(Corner in [[stage_in]], constant Uniforms &u [[buffer(0)]]) {
+        float3 ray = rayAt(in.pos, u);
+        float2 delta = ray.xy - float2(toNose(in.pos, u) * u.optics.y, 0.0) - u.cursor.xy;
         float away = length(delta);
-        float dotShape = 1.0 - smoothstep(0.012, 0.015, away);
-        float rim = 1.0 - smoothstep(0.003, 0.006, abs(away - 0.036));
+        float points = u.show.w;
+        float spot = 1.0 - smoothstep(0.014, 0.018, away);
+        float rim = 1.0 - smoothstep(0.005, 0.009, abs(away - 0.046));
         float turn = fract(atan2(delta.x, delta.y) / 6.2831853 + 1.0);
         float filled = step(turn, u.cursor.z) * step(0.001, u.cursor.z);
-        float shade = (1.0 - smoothstep(0.036, 0.052, away)) * 0.3;
-        colour *= 1.0 - shade * u.cursor.w;
-        colour = mix(colour, float3(1.0), max(dotShape * 0.9, rim * (0.25 + 0.75 * filled)) * u.cursor.w);
-
-        return float4(colour, 1.0);
+        float shade = (1.0 - smoothstep(0.05, 0.07, away)) * 0.4;
+        float3 blue = float3(0.25, 0.7, 1.0);
+        float line = max(spot * (0.4 + 0.6 * points), rim * points * (0.35 + 0.65 * filled));
+        float3 ink = mix(float3(1.0), blue, rim * filled);
+        float alpha = line + shade * (1.0 - line);
+        return float4(ink * line, alpha) * u.cursor.w;
     }
     """
 }

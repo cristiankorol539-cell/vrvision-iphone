@@ -110,6 +110,14 @@ struct Quad: Equatable {
         return place
     }
 
+    /// Bigger or smaller, the middle stays where it is.
+    func scaled(_ by: Float) -> Quad {
+        let c = centre, r = right * by, d = down * by
+        return Quad(corner: c - r / 2 - d / 2, right: r, down: d)
+    }
+
+    var corners: [Vec3] { [corner, corner + right, corner + right + down, corner + down] }
+
     /// Hangs in the air, turned towards you.
     static func facing(_ direction: Vec3, distance: Float, width: Float, aspect: Float) -> Quad {
         let look = normalize(direction)
