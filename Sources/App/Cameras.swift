@@ -1,0 +1,340 @@
+import AVFoundation
+import simd
+
+struct CameraFrame {
+    let pixels: CVPixelBuffer
+    let time: Double // the phone's clock, the same as the motion sensor's
+    let lens: Lens
+}
+
+struct DepthFrame {
+    let map: DepthMap
+    let time: Double
+    let lens: Lens
+    let toDepth: Rigid // picture camera -> depth camera
+}
+
+enum LidarChoice: String, CaseIterable {
+    case auto, on, off
+    var title: String {
+        switch self {
+        case .auto: return "Авто"
+        case .on: return "С лидаром"
+        case .off: return "Без лидара"
+        }
+    }
+}
+
+/// What this iPhone has.
+enum Phone {
+    static let wide = AVCaptureDevice.default(.builtInUltraWideCamera, for: .video, position: .back)
+    static let usual = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .back)
+    static let tele = AVCaptureDevice.default(.builtInTelephotoCamera, for: .video, position: .back)
+    static let lidar = AVCaptureDevice.default(.builtInLiDARDepthCamera, for: .video, position: .back)
+
+    static func together(_ devices: [AVCaptureDevice?]) -> Bool {
+        let wanted = Set(devices.compactMap { $0 })
+        guard wanted.count == devices.count, AVCaptureMultiCamSession.isMultiCamSupported else { return false }
+        let search = AVCaptureDevice.DiscoverySession(
+            deviceTypes: [.builtInUltraWideCamera, .builtInWideAngleCamera, .builtInTelephotoCamera, .builtInLiDARDepthCamera],
+            mediaType: .video, position: .back
+        )
+        return search.supportedMultiCamDeviceSets.contains { wanted.isSubset(of: $0) }
+    }
+
+    /// The names are only for showing: whether there is a LiDAR is asked from the phone itself.
+    static let name: String = {
+        var info = utsname()
+        uname(&info)
+        let code = withUnsafeBytes(of: &info.machine) { String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self) }
+        let known = [
+            "iPhone13,3": "iPhone 12 Pro", "iPhone13,4": "iPhone 12 Pro Max",
+            "iPhone14,2": "iPhone 13 Pro", "iPhone14,3": "iPhone 13 Pro Max",
+            "iPhone15,2": "iPhone 14 Pro", "iPhone15,3": "iPhone 14 Pro Max",
+            "iPhone16,1": "iPhone 15 Pro", "iPhone16,2": "iPhone 15 Pro Max",
+            "iPhone17,1": "iPhone 16 Pro", "iPhone17,2": "iPhone 16 Pro Max",
+        ]
+        return known[code] ?? code
+    }()
+}
+
+private struct Trouble: LocalizedError {
+    let errorDescription: String?
+    init(_ text: String) { errorDescription = text }
+}
+
+/// Opens the best set of cameras that this phone allows, and falls back when it does not work.
+final class Cameras: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, AVCaptureDepthDataOutputDelegate {
+    enum Plan: String {
+        case wideAndLidar = "0,5× + лидар"
+        case lidarOnly = "1× + лидар"
+        case wideOnly = "0,5× без лидара"
+        case usualOnly = "1× без лидара"
+        var hasLidar: Bool { self == .wideAndLidar || self == .lidarOnly }
+    }
+
+    private struct Quality { let width: Int32; let rate: Double }
+    private static let qualities = [
+        Quality(width: 1920, rate: 60), Quality(width: 1920, rate: 30),
+        Quality(width: 1280, rate: 30), Quality(width: 640, rate: 30),
+    ]
+
+    var onFrame: ((CameraFrame) -> Void)?
+    var onDepth: ((DepthFrame) -> Void)?
+    /// Called on the main thread: what runs now (nil = nothing works) and what went wrong before.
+    var onPlan: ((Plan?, String) -> Void)?
+
+    private let control = DispatchQueue(label: "cameras.control")
+    private let videoQueue = DispatchQueue(label: "cameras.video", qos: .userInteractive)
+    private let depthQueue = DispatchQueue(label: "cameras.depth", qos: .userInteractive)
+    private var session: AVCaptureSession?
+    private var clock: CMClock?
+    private var plans: [Plan] = []
+    private var notes: [String] = []
+    private var picture: AVCaptureDevice?
+    private var toDepth = Rigid()
+    private var watching: [NSObjectProtocol] = []
+
+    func start(_ choice: LidarChoice) {
+        control.async { [self] in
+            plans = []
+            notes = []
+            if choice != .off, Phone.lidar != nil {
+                plans.append(.wideAndLidar)
+                if choice == .on { plans.append(.lidarOnly) } // the narrow picture only when asked for
+            } else if choice == .on {
+                notes.append("лидара в этом iPhone нет")
+            }
+            plans += [.wideOnly, .usualOnly]
+            next()
+        }
+    }
+
+    func stop() {
+        control.async { [self] in
+            plans = []
+            close()
+        }
+    }
+
+    private func close() {
+        for one in watching { NotificationCenter.default.removeObserver(one) }
+        watching = []
+        session?.stopRunning()
+        session = nil
+    }
+
+    /// Tries the remaining sets of cameras one after another.
+    private func next() {
+        close()
+        while !plans.isEmpty {
+            let plan = plans.removeFirst()
+            var reason = "не подошёл ни один режим"
+            for quality in Self.qualities {
+                do {
+                    let made = try build(plan, quality)
+                    session = made
+                    clock = made.synchronizationClock
+                    watch(made, plan)
+                    made.startRunning()
+                    clock = made.synchronizationClock
+                    tell(plan, quality)
+                    return
+                } catch {
+                    reason = error.localizedDescription
+                }
+            }
+            notes.append("\(plan.rawValue): \(reason)")
+        }
+        let text = notes.joined(separator: "; ")
+        DispatchQueue.main.async { self.onPlan?(nil, text) }
+    }
+
+    private func tell(_ plan: Plan, _ quality: Quality) {
+        var parts = notes
+        if let format = picture?.activeFormat {
+            let size = CMVideoFormatDescriptionGetDimensions(format.formatDescription)
+            parts.append("\(size.width)×\(size.height), \(Int(quality.rate)) к/с")
+        }
+        if let multi = session as? AVCaptureMultiCamSession {
+            parts.append(String(format: "нагрузка %.2f / %.2f", multi.hardwareCost, multi.systemPressureCost))
+            parts.append(toDepth == Rigid() ? "сдвиг камер неизвестен" : String(format: "сдвиг камер %.0f мм", length(toDepth.shift) * 1000))
+        }
+        let text = parts.joined(separator: "; ")
+        DispatchQueue.main.async { self.onPlan?(plan, text) }
+    }
+
+    private func watch(_ made: AVCaptureSession, _ plan: Plan) {
+        let failed = NotificationCenter.default.addObserver(
+            forName: AVCaptureSession.runtimeErrorNotification, object: made, queue: nil
+        ) { [weak self] note in
+            let error = note.userInfo?[AVCaptureSessionErrorKey] as? NSError
+            self?.control.async {
+                guard let self, self.session === made else { return }
+                self.notes.append("\(plan.rawValue): \(error?.localizedDescription ?? "камера остановилась")")
+                self.next()
+            }
+        }
+        watching.append(failed)
+    }
+
+    // MARK: Building a session
+
+    private func build(_ plan: Plan, _ quality: Quality) throws -> AVCaptureSession {
+        let several = plan == .wideAndLidar
+        if several, !Phone.together([Phone.wide, Phone.lidar]) { throw Trouble("эти камеры не включаются вместе") }
+        let wanted: AVCaptureDevice?
+        switch plan {
+        case .wideAndLidar, .wideOnly: wanted = Phone.wide
+        case .lidarOnly: wanted = Phone.lidar
+        case .usualOnly: wanted = Phone.usual
+        }
+        guard let main = wanted else { throw Trouble("нет такой камеры") }
+        try setFormat(main, quality, several: several, depth: plan == .lidarOnly)
+        if several, let lidar = Phone.lidar {
+            try setFormat(lidar, Quality(width: quality.width, rate: 30), several: true, depth: true)
+        }
+
+        let made: AVCaptureSession = several ? AVCaptureMultiCamSession() : AVCaptureSession()
+        made.beginConfiguration()
+        do {
+            if !several { made.sessionPreset = .inputPriority }
+            let input = try add(main, to: made)
+
+            let video = AVCaptureVideoDataOutput()
+            video.videoSettings = [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA]
+            video.alwaysDiscardsLateVideoFrames = true
+            video.setSampleBufferDelegate(self, queue: videoQueue)
+            let link = try connect(input, .video, to: video, in: made)
+            if link.isCameraIntrinsicMatrixDeliverySupported { link.isCameraIntrinsicMatrixDeliveryEnabled = true }
+
+            if plan.hasLidar, let lidar = Phone.lidar {
+                let source = several ? try add(lidar, to: made) : input
+                let depth = AVCaptureDepthDataOutput()
+                depth.isFilteringEnabled = false // smoothing over time would smear a moving finger
+                depth.alwaysDiscardsLateDepthData = true
+                depth.setDelegate(self, callbackQueue: depthQueue)
+                try connect(source, .depthData, to: depth, in: made)
+            }
+        } catch {
+            made.commitConfiguration()
+            throw error
+        }
+        made.commitConfiguration()
+        if let multi = made as? AVCaptureMultiCamSession, multi.hardwareCost > 1 { throw Trouble("слишком тяжело для телефона") }
+
+        picture = main
+        toDepth = several ? Self.shift(from: main, to: Phone.lidar) : Rigid()
+        return made
+    }
+
+    private func add(_ device: AVCaptureDevice, to made: AVCaptureSession) throws -> AVCaptureDeviceInput {
+        let input = try AVCaptureDeviceInput(device: device)
+        guard made.canAddInput(input) else { throw Trouble("камера не добавляется") }
+        made.addInputWithNoConnections(input)
+        return input
+    }
+
+    @discardableResult
+    private func connect(_ input: AVCaptureDeviceInput, _ kind: AVMediaType, to output: AVCaptureOutput, in made: AVCaptureSession) throws -> AVCaptureConnection {
+        guard made.canAddOutput(output) else { throw Trouble("поток не добавляется") }
+        made.addOutputWithNoConnections(output)
+        let ports = input.ports(for: kind, sourceDeviceType: input.device.deviceType, sourceDevicePosition: input.device.position)
+        guard let port = ports.first else { throw Trouble("у камеры нет такого потока") }
+        let link = AVCaptureConnection(inputPorts: [port], output: output)
+        guard made.canAddConnection(link) else { throw Trouble("поток не подключается") }
+        made.addConnection(link)
+        return link
+    }
+
+    private func setFormat(_ device: AVCaptureDevice, _ quality: Quality, several: Bool, depth: Bool) throws {
+        let pictureKinds = [kCVPixelFormatType_420YpCbCr8BiPlanarFullRange, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange]
+        let good = device.formats.filter { format in
+            CMVideoFormatDescriptionGetDimensions(format.formatDescription).width <= quality.width
+                && pictureKinds.contains(CMFormatDescriptionGetMediaSubType(format.formatDescription))
+                && (!several || format.isMultiCamSupported)
+                && (!depth || Self.depthFormat(of: format) != nil)
+                && format.videoSupportedFrameRateRanges.contains { $0.maxFrameRate >= quality.rate }
+        }
+        // 4:3 shows the most of the room up and down.
+        func rank(_ format: AVCaptureDevice.Format) -> (Int, Int32) {
+            let size = CMVideoFormatDescriptionGetDimensions(format.formatDescription)
+            let tall = abs(Double(size.width) / Double(size.height) - 4.0 / 3) < 0.02
+            return (tall ? 1 : 0, size.width)
+        }
+        guard let best = good.max(by: { rank($0) < rank($1) }) else { throw Trouble("нет подходящего режима съёмки") }
+
+        try device.lockForConfiguration()
+        defer { device.unlockForConfiguration() }
+        device.activeFormat = best
+        device.activeVideoMinFrameDuration = CMTime(value: 1, timescale: Int32(quality.rate))
+        device.activeVideoMaxFrameDuration = CMTime(value: 1, timescale: 30) // in the dark it may slow down
+        if device.isGeometricDistortionCorrectionSupported { device.isGeometricDistortionCorrectionEnabled = true }
+        if depth, let format = Self.depthFormat(of: best) { device.activeDepthDataFormat = format }
+    }
+
+    private static func depthFormat(of format: AVCaptureDevice.Format) -> AVCaptureDevice.Format? {
+        let kinds = [kCVPixelFormatType_DepthFloat16, kCVPixelFormatType_DepthFloat32]
+        return format.supportedDepthDataFormats
+            .filter { kinds.contains(CMFormatDescriptionGetMediaSubType($0.formatDescription)) }
+            .max { CMVideoFormatDescriptionGetDimensions($0.formatDescription).width < CMVideoFormatDescriptionGetDimensions($1.formatDescription).width }
+    }
+
+    private static func shift(from: AVCaptureDevice, to: AVCaptureDevice?) -> Rigid {
+        guard let to, let data = AVCaptureDevice.extrinsicMatrix(from: from, to: to) else { return Rigid() }
+        var matrix = simd_float4x3()
+        guard data.count == MemoryLayout<simd_float4x3>.size else { return Rigid() }
+        _ = withUnsafeMutableBytes(of: &matrix) { data.copyBytes(to: $0) }
+        return Rigid(apple: matrix)
+    }
+
+    // MARK: What the cameras deliver
+
+    private func phoneTime(_ time: CMTime) -> Double {
+        guard let clock else { return time.seconds }
+        return clock.convertTime(time, to: CMClock.hostTimeClock).seconds
+    }
+
+    func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
+        guard let pixels = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
+        let size = Vec2(Float(CVPixelBufferGetWidth(pixels)), Float(CVPixelBufferGetHeight(pixels)))
+        var lens = Lens(fieldOfView: Self.fieldOfView(picture), aspect: size.x / size.y)
+        if let data = CMGetAttachment(sampleBuffer, key: kCMSampleBufferAttachmentKey_CameraIntrinsicMatrix, attachmentModeOut: nil) as? Data,
+           data.count == MemoryLayout<simd_float3x3>.size {
+            var matrix = simd_float3x3()
+            _ = withUnsafeMutableBytes(of: &matrix) { data.copyBytes(to: $0) }
+            lens = Lens(matrix: matrix, size: size)
+        }
+        onFrame?(CameraFrame(pixels: pixels, time: phoneTime(CMSampleBufferGetPresentationTimeStamp(sampleBuffer)), lens: lens))
+    }
+
+    private static func fieldOfView(_ device: AVCaptureDevice?) -> Float {
+        guard let device else { return 100 }
+        let angle = device.isGeometricDistortionCorrectionEnabled
+            ? device.activeFormat.geometricDistortionCorrectedVideoFieldOfView : device.activeFormat.videoFieldOfView
+        return angle > 1 ? angle : 100
+    }
+
+    func depthDataOutput(_ output: AVCaptureDepthDataOutput, didOutput depthData: AVDepthData, timestamp: CMTime, connection: AVCaptureConnection) {
+        let data = depthData.depthDataType == kCVPixelFormatType_DepthFloat32 ? depthData : depthData.converting(toDepthDataType: kCVPixelFormatType_DepthFloat32)
+        let pixels = data.depthDataMap
+        CVPixelBufferLockBaseAddress(pixels, .readOnly)
+        defer { CVPixelBufferUnlockBaseAddress(pixels, .readOnly) }
+        guard let base = CVPixelBufferGetBaseAddress(pixels) else { return }
+        let width = CVPixelBufferGetWidth(pixels), height = CVPixelBufferGetHeight(pixels)
+        let rowBytes = CVPixelBufferGetBytesPerRow(pixels)
+        var metres = [Float](repeating: 0, count: width * height)
+        for y in 0..<height {
+            let row = (base + y * rowBytes).assumingMemoryBound(to: Float.self)
+            for x in 0..<width where row[x].isFinite && row[x] > 0.05 { metres[y * width + x] = row[x] }
+        }
+
+        let aspect = Float(width) / Float(height)
+        var lens = Lens(fieldOfView: Phone.lidar?.activeFormat.videoFieldOfView ?? 70, aspect: aspect)
+        if let known = data.cameraCalibrationData {
+            let size = known.intrinsicMatrixReferenceDimensions
+            lens = Lens(matrix: known.intrinsicMatrix, size: Vec2(Float(size.width), Float(size.height)))
+        }
+        onDepth?(DepthFrame(map: DepthMap(width: width, height: height, metres: metres), time: phoneTime(timestamp), lens: lens, toDepth: toDepth))
+    }
+}

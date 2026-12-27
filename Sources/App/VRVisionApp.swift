@@ -1,0 +1,161 @@
+import AVFoundation
+import MetalKit
+import SwiftUI
+
+@main
+struct VRVisionApp: App {
+    var body: some Scene {
+        WindowGroup {
+            StartView()
+                .preferredColorScheme(.dark)
+                .statusBarHidden()
+                .persistentSystemOverlays(.hidden)
+        }
+    }
+}
+
+struct StartView: View {
+    @AppStorage("lidar") private var choice = LidarChoice.auto
+    @AppStorage("twoEyes") private var twoEyes = true
+    @AppStorage("eyes") private var eyes = 63.0
+    @AppStorage("report") private var report = ""
+    @State private var running = false
+    @State private var refused = false
+    @State private var copied = false
+
+    private var hasLidar: Bool { Phone.lidar != nil }
+
+    var body: some View {
+        if running {
+            Goggles(settings: Settings(choice: choice, twoEyes: twoEyes, eyes: Float(eyes))) { result in
+                report = result
+                copied = false
+                running = false
+            }
+            .ignoresSafeArea()
+        } else {
+            start
+        }
+    }
+
+    private var start: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 18) {
+                HStack(alignment: .firstTextBaseline) {
+                    Text("VR Vision").font(.largeTitle.bold())
+                    Spacer()
+                    Text("\(Phone.name) · \(hasLidar ? "лидар есть" : "лидара нет")")
+                        .foregroundStyle(hasLidar ? Color.green : Color.secondary)
+                }
+
+                Picker("Лидар", selection: $choice) {
+                    ForEach(LidarChoice.allCases, id: \.self) { Text($0.title).tag($0) }
+                }
+                .pickerStyle(.segmented)
+                Text(hint).font(.footnote).foregroundStyle(.secondary)
+
+                Toggle("Два глаза (для очков)", isOn: $twoEyes)
+                Stepper("Между глазами: \(eyes.formatted(.number.precision(.fractionLength(0...1)))) мм", value: $eyes, in: 54...74, step: 0.5)
+
+                Button(action: open) {
+                    Text("Начать").font(.title2.bold()).frame(maxWidth: .infinity).padding(.vertical, 8)
+                }
+                .buttonStyle(.borderedProminent)
+                Text("Выйти: подержи палец на экране одну секунду.").font(.footnote).foregroundStyle(.secondary)
+                if refused {
+                    Text("Нет доступа к камере. Включи его: Настройки → VR Vision → Камера.").foregroundStyle(.orange)
+                }
+
+                if !report.isEmpty {
+                    Divider()
+                    Text("Итог прошлой пробы").font(.headline)
+                    Text(report).font(.callout.monospaced()).textSelection(.enabled)
+                    Button(copied ? "Скопировано" : "Скопировать") {
+                        UIPasteboard.general.string = report
+                        copied = true
+                    }
+                    .buttonStyle(.bordered)
+                }
+            }
+            .padding(24)
+        }
+    }
+
+    private var hint: String {
+        switch choice {
+        case .auto: return hasLidar ? "Лидар включится сам: кнопки нажимаются тычком вперёд." : "Лидара нет: наведи палец и держи, пока не заполнится кружок."
+        case .on: return hasLidar ? "Лидар включится обязательно, даже если картинка станет уже." : "В этом iPhone лидара нет, приложение будет работать без него."
+        case .off: return "Как на странице: наведи палец и держи, пока не заполнится кружок."
+        }
+    }
+
+    private func open() {
+        AVCaptureDevice.requestAccess(for: .video) { allowed in
+            DispatchQueue.main.async {
+                refused = !allowed
+                running = allowed
+            }
+        }
+    }
+}
+
+struct Goggles: UIViewControllerRepresentable {
+    let settings: Settings
+    let onExit: (String) -> Void
+
+    func makeUIViewController(context: Context) -> GogglesController { GogglesController(settings: settings, onExit: onExit) }
+    func updateUIViewController(_ controller: GogglesController, context: Context) {}
+}
+
+final class GogglesController: UIViewController {
+    private let world: World
+    private let onExit: (String) -> Void
+    private var renderer: Renderer?
+
+    init(settings: Settings, onExit: @escaping (String) -> Void) {
+        world = World(settings: settings)
+        self.onExit = onExit
+        super.init(nibName: nil, bundle: nil)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError("not used") }
+
+    override var prefersHomeIndicatorAutoHidden: Bool { true }
+    override var prefersStatusBarHidden: Bool { true }
+
+    override func loadView() {
+        let picture = MTKView(frame: UIScreen.main.bounds, device: MTLCreateSystemDefaultDevice())
+        picture.colorPixelFormat = .bgra8Unorm
+        picture.preferredFramesPerSecond = 60
+        picture.isOpaque = true
+        view = picture
+        let hold = UILongPressGestureRecognizer(target: self, action: #selector(leave(_:)))
+        hold.minimumPressDuration = 0.9
+        picture.addGestureRecognizer(hold)
+    }
+
+    override func viewDidAppear(_ animated: Bool) {
+        super.viewDidAppear(animated)
+        guard renderer == nil, let picture = view as? MTKView else { return }
+        do {
+            let made = try Renderer(view: picture, world: world)
+            renderer = made
+            picture.delegate = made
+            UIApplication.shared.isIdleTimerDisabled = true
+            world.start()
+        } catch {
+            onExit("Не запустилось: \(error.localizedDescription)")
+        }
+    }
+
+    override func viewWillDisappear(_ animated: Bool) {
+        super.viewWillDisappear(animated)
+        world.stop()
+        UIApplication.shared.isIdleTimerDisabled = false
+    }
+
+    @objc private func leave(_ hold: UILongPressGestureRecognizer) {
+        if hold.state == .began { onExit(world.report) }
+    }
+}
