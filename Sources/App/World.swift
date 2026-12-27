@@ -155,8 +155,11 @@ final class World {
             // The head may have turned between the picture and the depth.
             let turned = simd_float3x3(motion.head(at: depth.time).inverse * head)
             let toDepth = Rigid(rotation: depth.toDepth.rotation * turned, shift: depth.toDepth.shift)
+            let known = depth.toDepth != Rigid()
             distance = [found.tip, found.inner].compactMap {
-                Finger.distance(along: frame.lens.ray($0), in: depth.map, lens: depth.lens, toDepth: toDepth)
+                let ray = frame.lens.ray($0)
+                return known ? Finger.distance(along: ray, in: depth.map, lens: depth.lens, toDepth: toDepth)
+                    : Finger.roughly(along: ray, in: depth.map, lens: depth.lens, turn: toDepth.rotation)
             }.min()
         }
         let tip = found.map { head.act(normalize(frame.lens.ray($0.tip))) }

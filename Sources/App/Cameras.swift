@@ -293,7 +293,10 @@ final class Cameras: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, AVC
         if let multi = made as? AVCaptureMultiCamSession, multi.hardwareCost > 1 { throw Trouble("слишком тяжело для телефона") }
 
         picture = main
-        toDepth = several ? Self.shift(from: main, to: Phone.lidar) : Rigid()
+        // The LiDAR camera is made of two, and the phone tells no position for such ones. Its depth
+        // belongs to the picture of the 1x camera, so that is the one to ask for.
+        toDepth = Rigid()
+        for other in [Phone.lidar, Phone.usual] where several && toDepth == Rigid() { toDepth = Self.shift(from: main, to: other) }
         return made
     }
 

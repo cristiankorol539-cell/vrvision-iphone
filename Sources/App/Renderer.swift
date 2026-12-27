@@ -15,6 +15,7 @@ private struct Uniforms {
     var cursor = SIMD4<Float>(repeating: 0)
     var show = SIMD4<Float>(repeating: 0)
     var binoculars = SIMD4<Float>(repeating: 0)
+    var apart = SIMD4<Float>(repeating: 0)
 }
 
 private struct PaneUniforms {
@@ -150,6 +151,7 @@ final class Renderer: NSObject, MTKViewDelegate {
             depth = ready
             u.depth = seen.lens.numbers
             u.toDepth = seen.toDepth.rotation * simd_float3x3(world.motion.head(at: seen.time).inverse * head)
+            u.apart = SIMD4(seen.toDepth.shift, 0)
             u.show.y = 1
             u.show.z = world.colours ? 1 : 0
         }
