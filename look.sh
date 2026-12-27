@@ -19,9 +19,9 @@ echo "simulator $phone"
 stamp boot; xcrun simctl boot "$phone"
 xcrun simctl bootstatus "$phone" -b
 stamp install; xcrun simctl install "$phone" "$app" || exit 1
-for name in menu settings timer binoculars page youtube; do
+for name in warm menu settings binoculars youtube walk hold; do
   stamp $name; SIMCTL_CHILD_LOOK=$name xcrun simctl launch --terminate-running-process "$phone" app.vrvision.goggles
-  if [ $name = youtube ]; then sleep 14; else sleep 7; fi
+  case $name in warm) sleep 20;; youtube|walk) sleep 13;; *) sleep 8;; esac
   xcrun simctl io "$phone" screenshot "look/app-$name.png"
 done
 xcrun simctl spawn "$phone" log show --last 3m --predicate 'process == "VRVision" AND messageType >= 16' --style compact | tail -40
