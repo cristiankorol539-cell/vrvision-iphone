@@ -13,7 +13,7 @@ jobs:
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v7
-      - run: bash -n build.sh && bash -n look.sh && bash -n draw.sh && python3 -c "import plistlib; print(plistlib.load(open('Resources/Info.plist', 'rb'))['CFBundleIdentifier'])"
+      - run: bash -n build.sh && bash -n look.sh && python3 -c "import plistlib; print(plistlib.load(open('Resources/Info.plist', 'rb'))['CFBundleIdentifier'])"
   # Free Macs are sometimes scarce, those with Apple chips most of all: take whichever comes first.
   build:
     strategy:
@@ -38,16 +38,7 @@ jobs:
           title="Build ${{ github.run_number }} (${{ matrix.os }}) failed"
           if [ -f build/VRVision.ipa ]; then files+=(build/VRVision.ipa); latest=true; title="Build ${{ github.run_number }} (${{ matrix.os }})"; fi
           gh release create "build-${{ github.run_number }}-${{ matrix.os }}" "${files[@]}" --title "$title" --notes "VRVision.ipa: install with AltStore, SideStore or siboot." --target "$GITHUB_SHA" --latest=$latest
-      # Pictures of the windows, then of the running app. Nothing depends on them.
-      - name: Draw
-        if: success()
-        continue-on-error: true
-        timeout-minutes: 5
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          bash draw.sh 2>&1 | tee draw.log
-          gh release upload "build-${{ github.run_number }}-${{ matrix.os }}" draw.log look/*.png
+      # Pictures of the running app. Nothing depends on them.
       - name: Look
         if: success()
         continue-on-error: true
