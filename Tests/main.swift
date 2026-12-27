@@ -133,19 +133,48 @@ func poke(_ t: Double, at: Double, by: Float = 0.06) -> Float {
     let x = (t - at) / 0.2 // forward for 0.2 s, then back
     return x <= 0 || x >= 2 ? 0 : by * Float(x < 1 ? x : 2 - x)
 }
-check("one push, one press", presses(path(2) { 0.42 + poke($0, at: 0.8) }) == [.push])
-check("two pushes, two presses", presses(path(3) { 0.42 + poke($0, at: 0.8) + poke($0, at: 1.8) }) == [.push, .push])
-check("trembling depth presses nothing", presses(path(4) { 0.42 + 0.008 * Float(sin($0 * 40)) }).isEmpty)
-check("a push with trembling depth", presses(path(2) { 0.42 + poke($0, at: 0.8) + 0.005 * Float(sin($0 * 40)) }) == [.push])
-check("slowly moving away is no press", presses(path(5) { 0.35 + 0.04 * Float($0) }).isEmpty)
-check("a jump to the wall behind is no press", presses(path(2) { $0 > 1 && $0 < 1.1 ? 1.8 : 0.42 }).isEmpty)
-check("staying at the wall behind is no press", presses(path(2) { $0 > 1 ? 1.0 : 0.42 }).isEmpty)
-check("a push beside the buttons is no press", presses(path(2, target: nil) { 0.42 + poke($0, at: 0.8) }).isEmpty)
-check("pushed and kept there: one press", presses(path(3) { $0 < 0.8 ? 0.42 : 0.42 + min(0.06, Float($0 - 0.8) * 0.3) }) == [.push])
+check("one push, one press", presses(path(2) { 0.42 + poke($0, at: 0.25) }) == [.push])
+check("two pushes, two presses", presses(path(3) { 0.42 + poke($0, at: 0.25) + poke($0, at: 1.4) }) == [.push, .push])
+check("staying on the button: one press", presses(path(4) { 0.42 + 0.008 * Float(sin($0 * 40)) }) == [.hold])
+check("trembling depth alone presses nothing", presses(path(0.6) { 0.42 + 0.008 * Float(sin($0 * 40)) }).isEmpty)
+check("a push with trembling depth", presses(path(2) { 0.42 + poke($0, at: 0.25) + 0.005 * Float(sin($0 * 40)) }) == [.push])
+check("slowly moving away is no push", presses(path(5) { 0.35 + 0.04 * Float($0) }) == [.hold])
+check("a jump to the wall behind is no press", presses(path(0.6) { $0 > 0.3 && $0 < 0.4 ? 1.8 : 0.42 }).isEmpty)
+check("staying at the wall behind is no push", presses(path(0.6) { $0 > 0.3 ? 1.0 : 0.42 }).isEmpty)
+check("beside the buttons nothing happens", presses(path(2, target: nil) { 0.42 + poke($0, at: 0.25) }).isEmpty)
+check("pushed and kept there: one press", presses(path(3) { $0 < 0.25 ? 0.42 : 0.42 + min(0.06, Float($0 - 0.25) * 0.3) }) == [.push])
 check("moving onto a button while pushing is no press", presses(path(0.1) { 0.42 + 0.5 * Float($0) }).isEmpty)
 check("no LiDAR: the ring", presses(path(2) { _ in nil }) == [.hold])
 check("no LiDAR: passing over is no press", presses(path(0.5) { _ in nil }).isEmpty)
-check("pushed, then lost: no second press", presses(path(4) { $0 < 1.0 ? 0.42 + poke($0, at: 0.7) : nil }) == [.push])
+check("pushed, then lost: no second press", presses(path(4) { $0 < 1.0 ? 0.42 + poke($0, at: 0.25) : nil }) == [.push])
+var again = Press()
+let repeated = (0..<90).filter { again.update(t: Double($0) / 30, target: 1, tip: tipAt, distance: nil, repeats: true).pressed }.count
+check("plus and minus go on: \(repeated)", repeated == 4)
+
+// MARK: Ordinary views in their window
+
+let map = EyeMap(layout: layout, size: Vec2(874, 402), parallax: 0.03)
+/// The shader's way: from a place on the screen to the direction it shows.
+func shown(_ s: Vec2, right: Bool) -> Vec2 {
+    let nose: Float = right ? -1 : 1
+    let p = Vec2(((s.x / 437 - (right ? 1 : 0)) * 2 - 1 - nose * layout.shift) * layout.eyeAspect, 1 - s.y / 201)
+    return p * (1 + layout.lens * dot(p, p)) * layout.scale - Vec2(nose * 0.03, 0)
+}
+for d in [Vec2(0, 0), Vec2(0.4, 0.3), Vec2(-0.5, -0.2)] {
+    if let s = map.place(Vec3(d.x, d.y, -1)) {
+        check("left eye, there and back \(d)", length(shown(s, right: false) - d) < 1e-3)
+        check("right eye, nearly the same \(d)", length(shown(s + Vec2(map.otherEye, 0), right: true) - d) < 0.03)
+    } else { check("on the screen \(d)", false) }
+}
+let four = [Vec2(100, 80), Vec2(400, 60), Vec2(420, 300), Vec2(90, 280)]
+if let m = stretch(width: 720, height: 405, to: four) {
+    for (at, to) in zip([Vec2(0, 0), Vec2(720, 0), Vec2(720, 405), Vec2(0, 405)], four) {
+        let p = m * Vec3(at.x, at.y, 1)
+        check("corner \(to)", length(Vec2(p.x, p.y) / p.z - to) < 0.05)
+    }
+} else { check("stretch", false) }
+let grown = window.scaled(1.5)
+check("a bigger window stays in place", near(grown.centre, window.centre) && near(length(grown.right), 1.2))
 
 // MARK: Hand shape
 
@@ -164,7 +193,7 @@ check("a finger pointing away: only with the LiDAR", hand(index: 1.22, middle: 0
 if let device = MTLCreateSystemDefaultDevice() {
     do {
         let library = try device.makeLibrary(source: Shader.source, options: nil)
-        check("shader functions", Set(library.functionNames) == ["screenCorner", "picture"])
+        check("shader functions", Set(library.functionNames) == ["screenCorner", "picture", "pane", "cursor"])
     } catch { check("shader: \(error)", false) }
 } else {
     print("no graphics here: the shader was not checked")
