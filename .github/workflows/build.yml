@@ -1,0 +1,23 @@
+name: iPhone app
+on: [push, workflow_dispatch]
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: macos-26
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - name: Build
+        run: bash build.sh 2>&1 | tee build.log
+        shell: bash -eo pipefail {0}
+      # The log goes along even when the build fails, so that it can be read without signing in.
+      - name: Publish
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          files=(build.log)
+          title="Build ${{ github.run_number }} failed"
+          if [ -f build/VRVision.ipa ]; then files+=(build/VRVision.ipa); title="Build ${{ github.run_number }}"; fi
+          gh release create "build-${{ github.run_number }}" "${files[@]}" --title "$title" --notes "VRVision.ipa: install with AltStore or SideStore." --target "$GITHUB_SHA"
