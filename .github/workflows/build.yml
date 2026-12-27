@@ -14,12 +14,12 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - run: bash -n build.sh && python3 -c "import plistlib; print(plistlib.load(open('Resources/Info.plist', 'rb'))['CFBundleIdentifier'])"
-  # Free Macs are sometimes scarce: take whichever kind comes first.
+  # Free Macs are sometimes scarce, those with Apple chips most of all: take whichever comes first.
   build:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-26, macos-15]
+        os: [macos-26-intel, macos-15-intel, macos-26]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     steps:
