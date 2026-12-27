@@ -10,7 +10,8 @@ mkdir -p "$app"
 xcodebuild -version
 echo "== Maths tests"
 xcrun swiftc -swift-version 5 -O Sources/Core/*.swift Tests/main.swift -o build/tests
-build/tests
+# A failed test still lets the app compile, so that one run shows every mistake.
+tests=ok; build/tests || tests=failed
 
 echo "== App"
 sdk=$(xcrun --sdk iphoneos --show-sdk-path)
@@ -23,6 +24,7 @@ cp Resources/*.png Resources/Info.plist "$app/"
 plutil -convert binary1 "$app/Info.plist"
 plutil -lint "$app/Info.plist"
 codesign --force --sign - "$app" # an empty signature, only to be replaced
+if [ $tests != ok ]; then echo "The app compiles, but the maths tests failed"; exit 1; fi
 (cd build && zip -qry VRVision.ipa Payload)
 ls -l build/VRVision.ipa
 echo "BUILD OK"
