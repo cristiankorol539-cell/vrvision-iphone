@@ -6,13 +6,20 @@ import simd
 private struct Uniforms {
     var warp = matrix_identity_float3x3
     var toDepth = matrix_identity_float3x3
-    var panel = matrix_identity_float3x3
+    var toZoom = matrix_identity_float3x3
     var layout = SIMD4<Float>(repeating: 0)
     var optics = SIMD4<Float>(repeating: 0)
     var video = SIMD4<Float>(repeating: 0)
     var depth = SIMD4<Float>(repeating: 0)
+    var zoom = SIMD4<Float>(repeating: 0)
     var cursor = SIMD4<Float>(repeating: 0)
     var show = SIMD4<Float>(repeating: 0)
+    var binoculars = SIMD4<Float>(repeating: 0)
+}
+
+private struct PaneUniforms {
+    var place = matrix_identity_float3x3
+    var look = SIMD4<Float>(repeating: 0)
 }
 
 /// Three textures in turn: one may still be on its way to the screen while the next is filled.
@@ -35,50 +42,74 @@ private final class TextureRing {
     }
 }
 
+/// The drawn picture of one window.
+private final class PaneArt {
+    let textures: TextureRing
+    let canvas: CGContext
+    var drawn: Look?
+
+    init?(_ device: MTLDevice, _ kind: Kind) {
+        let width = Int(kind.size.width), height = Int(kind.size.height)
+        guard let textures = TextureRing(device, .rgba8Unorm, width: width, height: height, mipmaps: true),
+              let canvas = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: width * 4,
+                                     space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
+        // UIKit draws from the top down.
+        canvas.translateBy(x: 0, y: CGFloat(height))
+        canvas.scaleBy(x: 1, y: -1)
+        self.textures = textures
+        self.canvas = canvas
+    }
+}
+
 final class Renderer: NSObject, MTKViewDelegate {
     private let world: World
+    private let stage: WebStage
     private let device: MTLDevice
     private let queue: MTLCommandQueue
-    private let pipeline: MTLRenderPipelineState
+    private let room: MTLRenderPipelineState
+    private let window: MTLRenderPipelineState
+    private let cursor: MTLRenderPipelineState
     private let cache: CVMetalTextureCache
-    private let panelTextures: TextureRing
-    private let canvas: CGContext
+    private var art: [Kind: PaneArt] = [:]
     private var depthTextures: TextureRing?
     private var depthTime = 0.0
-    private var drawnPanel: PanelState?
     private let empty: MTLTexture
 
     struct Failure: LocalizedError { let errorDescription: String? }
 
-    init(view: MTKView, world: World) throws {
+    init(view: MTKView, world: World, stage: WebStage) throws {
         self.world = world
-        let width = Int(Panel.size.width), height = Int(Panel.size.height)
+        self.stage = stage
         guard let device = view.device, let queue = device.makeCommandQueue(),
-              let panels = TextureRing(device, .rgba8Unorm, width: width, height: height, mipmaps: true),
-              let blank = TextureRing(device, .rgba8Unorm, width: 1, height: 1, mipmaps: false),
-              let canvas = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: width * 4,
-                                     space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
+              let blank = TextureRing(device, .rgba8Unorm, width: 1, height: 1, mipmaps: false)
         else { throw Failure(errorDescription: "графика не запустилась") }
         blank.fill([UInt8](repeating: 0, count: 4), rowBytes: 4)
-        // UIKit draws from the top down.
-        canvas.translateBy(x: 0, y: CGFloat(height))
-        canvas.scaleBy(x: 1, y: -1)
 
         let library = try device.makeLibrary(source: Shader.source, options: nil)
-        let what = MTLRenderPipelineDescriptor()
-        what.vertexFunction = library.makeFunction(name: "screenCorner")
-        what.fragmentFunction = library.makeFunction(name: "picture")
-        what.colorAttachments[0].pixelFormat = view.colorPixelFormat
-        pipeline = try device.makeRenderPipelineState(descriptor: what)
+        func pipeline(_ name: String, over: Bool) throws -> MTLRenderPipelineState {
+            let what = MTLRenderPipelineDescriptor()
+            what.vertexFunction = library.makeFunction(name: "screenCorner")
+            what.fragmentFunction = library.makeFunction(name: name)
+            what.colorAttachments[0].pixelFormat = view.colorPixelFormat
+            if over {
+                what.colorAttachments[0].isBlendingEnabled = true
+                what.colorAttachments[0].sourceRGBBlendFactor = .one
+                what.colorAttachments[0].sourceAlphaBlendFactor = .one
+                what.colorAttachments[0].destinationRGBBlendFactor = .oneMinusSourceAlpha
+                what.colorAttachments[0].destinationAlphaBlendFactor = .oneMinusSourceAlpha
+            }
+            return try device.makeRenderPipelineState(descriptor: what)
+        }
+        room = try pipeline("picture", over: false)
+        window = try pipeline("pane", over: true)
+        cursor = try pipeline("cursor", over: true)
 
         var made: CVMetalTextureCache?
         CVMetalTextureCacheCreate(nil, nil, device, nil, &made)
         guard let pictures = made else { throw Failure(errorDescription: "графика не принимает картинку с камеры") }
         self.device = device
         self.queue = queue
-        self.canvas = canvas
         cache = pictures
-        panelTextures = panels
         empty = blank.current
         super.init()
     }
@@ -90,19 +121,23 @@ final class Renderer: NSObject, MTKViewDelegate {
         let now = CACurrentMediaTime() + 1.0 / 60
         world.tick(now)
         guard let commands = queue.makeCommandBuffer() else { return }
-        drawPanel(commands)
+        let panes = world.panes
+        for pane in panes { draw(pane, commands) }
+        // The web page is an ordinary view: it must move together with the picture under it.
+        let withPage = panes.contains { $0.kind == .youtube }
+        if let layer = view.layer as? CAMetalLayer, layer.presentsWithTransaction != withPage { layer.presentsWithTransaction = withPage }
         guard let pass = view.currentRenderPassDescriptor, let drawable = view.currentDrawable,
               let encoder = commands.makeRenderCommandEncoder(descriptor: pass) else { commands.commit(); return }
 
-        let head = world.motion.head(at: now)
+        let head = world.motion.head(at: now), back = head.inverse
         var u = Uniforms()
-        var video = empty, depth = empty
-        var kept: CVMetalTexture?
+        var video = empty, depth = empty, closer = empty
+        var kept: [CVMetalTexture] = []
         var halfTangent = ViewLayout.usualHalfTangent
         var aspect: Float = 4.0 / 3
 
         if let frame = world.frame, let made = texture(of: frame.pixels), let picture = CVMetalTextureGetTexture(made) {
-            kept = made
+            kept.append(made)
             video = picture
             aspect = Float(picture.width) / Float(picture.height)
             halfTangent = 0.5 / frame.lens.focal.y
@@ -110,39 +145,82 @@ final class Renderer: NSObject, MTKViewDelegate {
             u.warp = simd_float3x3(world.motion.head(at: frame.time).inverse * head)
             u.show.x = 1
         }
-        if let seen = world.depth, let ready = depthTexture(seen) {
+        let seen = world.depth
+        if let seen, let ready = depthTexture(seen) {
             depth = ready
             u.depth = seen.lens.numbers
             u.toDepth = seen.toDepth.rotation * simd_float3x3(world.motion.head(at: seen.time).inverse * head)
             u.show.y = 1
-            u.show.z = world.panel.colours ? 1 : 0
+            u.show.z = world.colours ? 1 : 0
+        }
+        let zoom = world.zoom
+        u.binoculars = SIMD4(zoom, 0.42, 0, 0)
+        if zoom > 0, let seen, let frame = world.closer, now - frame.time < 0.3,
+           let made = texture(of: frame.pixels), let picture = CVMetalTextureGetTexture(made) {
+            kept.append(made)
+            closer = picture
+            u.zoom = frame.lens.numbers
+            u.toZoom = seen.toDepth.rotation * simd_float3x3(world.motion.head(at: frame.time).inverse * head)
+            u.binoculars.z = 1
         }
 
         let settings = world.settings
-        let size = view.bounds.size
-        let layout = ViewLayout.make(stereo: settings.twoEyes, width: Float(max(size.width, 1)), height: Float(max(size.height, 1)),
-                                     halfTangent: halfTangent, aspect: aspect, eyes: settings.eyes)
+        let size = Vec2(Float(max(view.bounds.width, 1)), Float(max(view.bounds.height, 1)))
+        let layout = ViewLayout.make(stereo: settings.twoEyes, width: size.x, height: size.y, halfTangent: halfTangent, aspect: aspect, eyes: settings.eyes)
+        func parallax(_ away: Float) -> Float { layout.stereo ? settings.eyes / 2000 / max(0.5, away) : 0 }
         u.layout = SIMD4(layout.stereo ? 1 : 0, layout.eyeAspect, layout.scale, layout.shift)
-
-        let away = length(world.quad.centre)
-        u.panel = world.quad.toPlace * simd_float3x3(head)
-        u.optics = SIMD4(layout.lens, layout.stereo ? settings.eyes / 2000 / max(0.5, away) : 0, away, 1)
-        if let pointer = world.pointer {
-            let d = head.inverse.act(pointer.direction)
+        let pointer = world.pointer
+        // The dot lies on the window it points to.
+        let touched = pointer.flatMap { p in panes.last { $0.quad.hit(p.direction) != nil } } ?? panes.last
+        u.optics = SIMD4(layout.lens, parallax(touched.map { length($0.quad.centre) } ?? 1), 0, 0)
+        if let pointer {
+            let d = back.act(pointer.direction)
             if d.z < -0.1 { u.cursor = SIMD4(d.x / -d.z, d.y / -d.z, pointer.progress, 1) }
+            u.show.w = pointer.points ? 1 : 0
         }
 
-        encoder.setRenderPipelineState(pipeline)
         encoder.setFragmentBytes(&u, length: MemoryLayout<Uniforms>.stride, index: 0)
+        encoder.setRenderPipelineState(room)
         encoder.setFragmentTexture(video, index: 0)
         encoder.setFragmentTexture(depth, index: 1)
-        encoder.setFragmentTexture(panelTextures.current, index: 2)
+        encoder.setFragmentTexture(closer, index: 2)
+        encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+
+        encoder.setRenderPipelineState(window)
+        encoder.setFragmentTexture(video, index: 2)
+        var page: (corners: [Vec3], away: Float, opacity: Float)?
+        for pane in panes {
+            guard let drawing = art[pane.kind] else { continue }
+            // Comes softly, like in the big headsets.
+            let age = Float(min(1, max(0, (now - pane.bornAt) / 0.35))), soft = 1 - (1 - age) * (1 - age) * (1 - age)
+            let quad = pane.quad.scaled(0.86 + 0.14 * soft), away = length(quad.centre)
+            var w = PaneUniforms(place: quad.toPlace * simd_float3x3(head), look: SIMD4(parallax(away), away, soft, 0))
+            encoder.setFragmentBytes(&w, length: MemoryLayout<PaneUniforms>.stride, index: 1)
+            encoder.setFragmentTexture(drawing.textures.current, index: 0)
+            encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+            if pane.kind == .youtube {
+                let part = Float(Panel.webBox.height / Kind.youtube.size.height), inset: Float = 0.012
+                let c = quad.corner + quad.right * inset + quad.down * (inset * 1.6), r = quad.right * (1 - 2 * inset), d = quad.down * (part - inset * 2)
+                page = ([c, c + r, c + r + d, c + d].map { back.act($0) }, away, soft)
+            }
+        }
+        encoder.setRenderPipelineState(cursor)
         encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
         encoder.endEncoding()
-        commands.present(drawable)
-        let untilDrawn = kept // the camera picture must live until then
+
+        let map = EyeMap(layout: layout, size: size, parallax: page.map { parallax($0.away) } ?? 0)
+        stage.show(page?.corners, map, opacity: page?.opacity ?? 0, finger: pointer.map { back.act($0.direction) }, progress: pointer?.progress ?? 0)
+
+        let untilDrawn = kept // the camera pictures must live until then
         commands.addCompletedHandler { _ in _ = untilDrawn }
-        commands.commit()
+        if withPage {
+            commands.commit()
+            commands.waitUntilScheduled()
+            drawable.present()
+        } else {
+            commands.present(drawable)
+            commands.commit()
+        }
     }
 
     private func texture(of pixels: CVPixelBuffer) -> CVMetalTexture? {
@@ -164,16 +242,17 @@ final class Renderer: NSObject, MTKViewDelegate {
         return depthTextures?.current
     }
 
-    private func drawPanel(_ commands: MTLCommandBuffer) {
-        guard world.panel != drawnPanel, let bytes = canvas.data else { return }
-        drawnPanel = world.panel
-        canvas.clear(CGRect(origin: .zero, size: Panel.size))
-        UIGraphicsPushContext(canvas)
-        Panel.draw(world.panel)
+    private func draw(_ pane: World.Pane, _ commands: MTLCommandBuffer) {
+        if art[pane.kind] == nil { art[pane.kind] = PaneArt(device, pane.kind) }
+        guard let drawing = art[pane.kind], drawing.drawn != pane.look, let bytes = drawing.canvas.data else { return }
+        drawing.drawn = pane.look
+        drawing.canvas.clear(CGRect(origin: .zero, size: pane.kind.size))
+        UIGraphicsPushContext(drawing.canvas)
+        Panel.draw(pane.look)
         UIGraphicsPopContext()
-        panelTextures.fill(bytes, rowBytes: canvas.bytesPerRow)
+        drawing.textures.fill(bytes, rowBytes: drawing.canvas.bytesPerRow)
         if let blit = commands.makeBlitCommandEncoder() {
-            blit.generateMipmaps(for: panelTextures.current)
+            blit.generateMipmaps(for: drawing.textures.current)
             blit.endEncoding()
         }
     }

@@ -1,69 +1,198 @@
 import UIKit
 
-/// What the test window shows. It is drawn again only when something here changes.
-struct PanelState: Equatable {
-    var finger = "Палец: не вижу"
-    var wall = ""
-    var details = ""
-    var presses = 0
-    var hasLidar = false
-    var colours = false
-    var over: Int?      // the button under the finger
-    var pressed: Int?   // lights up for a moment
+/// The windows you can open.
+enum Kind: Int, CaseIterable {
+    case menu, youtube, timer, binoculars, settings
+
+    var size: CGSize {
+        switch self {
+        case .menu: return CGSize(width: 1280, height: 760)
+        case .youtube: return CGSize(width: 1280, height: 1020)
+        case .timer: return CGSize(width: 1000, height: 720)
+        case .binoculars: return CGSize(width: 1000, height: 500)
+        case .settings: return CGSize(width: 1280, height: 760)
+        }
+    }
+
+    var aspect: Float { Float(size.width / size.height) }
+
+    /// Where it appears: metres wide, metres away, degrees to the left, degrees up.
+    var home: (width: Float, away: Float, left: Float, up: Float) {
+        switch self {
+        case .menu: return (0.72, 0.95, 0, -6)
+        case .youtube: return (0.95, 1.15, 0, 4)
+        case .timer: return (0.46, 0.95, 34, 0)
+        case .binoculars: return (0.5, 0.95, 0, -24)
+        case .settings: return (0.72, 0.95, 0, -4)
+        }
+    }
+}
+
+enum WebAction: Hashable { case play, back10, on10, up, down, back, home }
+
+enum Action: Hashable {
+    case open(Kind), close, move, wall, smaller, bigger, gather
+    case addMinute(Int), resetTimer, runTimer
+    case zoom(Int)
+    case speed, colours
+    case web(WebAction), touch(Int)
+
+    var repeats: Bool {
+        switch self {
+        case .smaller, .bigger, .addMinute, .zoom, .web(.up), .web(.down), .web(.back10), .web(.on10): return true
+        default: return false
+        }
+    }
+}
+
+struct Element: Equatable {
+    var action: Action
+    var box: CGRect
+    var title = ""
+    var note = ""
+    var symbol = ""
+    var works = true
+    var on = false
+    var colour: UInt32 = 0 // 0 = plain glass
+    var hidden = false     // only a place that can be touched
+}
+
+struct Line: Equatable {
+    var text: String
+    var box: CGRect
+    var size: CGFloat
+    var bold = false
+    var alpha: CGFloat = 1
+    var centred = false
+}
+
+/// Everything a window shows. It is drawn again only when something here changes.
+struct Look: Equatable {
+    var kind: Kind
+    var elements: [Element] = []
+    var lines: [Line] = []
+    var over: Int?    // which element is under the finger
+    var fill = 0      // how full it is, 0...20
+    var pressed: Int? // lights up for a moment
+    var alarm = false
 }
 
 enum Panel {
-    static let size = CGSize(width: 1280, height: 800)
-    static let aspect = Float(size.width / size.height)
+    /// The web page inside the YouTube window.
+    static let webBox = CGRect(x: 0, y: 0, width: 1280, height: 720)
+    static let touchColumns = 16, touchRows = 9
 
-    enum Button: Int, CaseIterable { case press, wall, front, colours }
-
-    private static func frame(_ button: Button) -> CGRect {
-        CGRect(x: 40 + 610 * (button.rawValue % 2), y: 200 + 240 * (button.rawValue / 2), width: 590, height: 220)
+    /// kept: the button the finger was on. At its edge a trembling finger must not jump to the next one.
+    static func element(at place: Vec2, in look: Look, kept: Int?) -> Int? {
+        let point = CGPoint(x: CGFloat(place.x) * look.kind.size.width, y: CGFloat(place.y) * look.kind.size.height)
+        if let kept, look.elements.indices.contains(kept), look.elements[kept].works, gap(look.elements[kept].box) < 20 { return kept }
+        // A little beside the button still counts: nobody points to the millimetre.
+        func gap(_ box: CGRect) -> CGFloat {
+            hypot(max(box.minX - point.x, 0, point.x - box.maxX), max(box.minY - point.y, 0, point.y - box.maxY))
+        }
+        let near = look.elements.indices.filter { look.elements[$0].works && gap(look.elements[$0].box) < 26 }
+        return near.min { gap(look.elements[$0].box) < gap(look.elements[$1].box) }
     }
 
-    static func button(at place: Vec2) -> Button? {
-        let point = CGPoint(x: CGFloat(place.x) * size.width, y: CGFloat(place.y) * size.height)
-        return Button.allCases.first { frame($0).contains(point) }
-    }
-
-    static func usable(_ button: Button, _ state: PanelState) -> Bool {
-        state.hasLidar || button == .press || button == .front
-    }
-
-    private static func title(_ button: Button, _ state: PanelState) -> (String, String) {
-        switch button {
-        case .press: return ("Нажми меня", "Нажатий: \(state.presses)")
-        case .wall: return ("На стену", state.hasLidar ? "Посмотри на стену" : "Нужен лидар")
-        case .front: return ("Передо мной", "Вернуть окно")
-        case .colours: return ("Цвета глубины", state.hasLidar ? (state.colours ? "Включены" : "Выключены") : "Нужен лидар")
+    /// The same row under every window except the menu.
+    static func bar(_ kind: Kind, hasWall: Bool, moving: Bool) -> [Element] {
+        let size = kind.size, height: CGFloat = 104, gap: CGFloat = 14, left: CGFloat = 36
+        let widths: [CGFloat] = [0.27, 0.25, 0.12, 0.12, 0.24]
+        let space = size.width - 2 * left - 4 * gap
+        var x = left
+        let items: [(Action, String, String, Bool, Bool)] = [
+            (.move, moving ? "Замри" : "Двигать", "arrow.up.and.down.and.arrow.left.and.right", true, moving),
+            (.wall, "На стену", "square.on.square.dashed", hasWall, false),
+            (.smaller, "", "minus", true, false), (.bigger, "", "plus", true, false),
+            (.close, "Закрыть", "xmark", true, false),
+        ]
+        return zip(items, widths).map { item, part in
+            let box = CGRect(x: x, y: size.height - height - 28, width: space * part, height: height)
+            x += space * part + gap
+            return Element(action: item.0, box: box, title: item.1, symbol: item.2, works: item.3, on: item.4)
         }
     }
 
-    static func draw(_ state: PanelState) {
-        let all = CGRect(origin: .zero, size: size)
-        UIColor(white: 0.08, alpha: 0.78).setFill()
-        UIBezierPath(roundedRect: all, cornerRadius: 56).fill()
+    // MARK: Drawing
 
-        write("Проба лидара", in: CGRect(x: 60, y: 36, width: 700, height: 70), size: 54, weight: .bold)
-        write(state.finger, in: CGRect(x: 60, y: 116, width: 620, height: 60), size: 42, weight: .semibold,
-              colour: UIColor(red: 0.55, green: 0.85, blue: 1, alpha: 1))
-        write(state.wall, in: CGRect(x: 690, y: 116, width: 530, height: 60), size: 42, weight: .semibold,
-              colour: UIColor(red: 0.6, green: 1, blue: 0.7, alpha: 1), alignment: .right)
-
-        for button in Button.allCases {
-            let box = frame(button)
-            let works = usable(button, state)
-            let light: CGFloat = state.pressed == button.rawValue ? 0.75 : state.over == button.rawValue && works ? 0.34 : 0.15
-            UIColor(white: 1, alpha: works ? light : 0.06).setFill()
-            UIBezierPath(roundedRect: box, cornerRadius: 40).fill()
-            let (name, note) = title(button, state)
-            let ink = state.pressed == button.rawValue ? UIColor.black : UIColor(white: 1, alpha: works ? 1 : 0.4)
-            write(name, in: CGRect(x: box.minX, y: box.minY + 52, width: box.width, height: 66), size: 50, weight: .bold, colour: ink, alignment: .center)
-            write(note, in: CGRect(x: box.minX, y: box.minY + 122, width: box.width, height: 50), size: 36, weight: .regular,
-                  colour: ink.withAlphaComponent(works ? 0.75 : 0.35), alignment: .center)
+    static func draw(_ look: Look) {
+        let all = CGRect(origin: .zero, size: look.kind.size)
+        (look.alarm ? UIColor(red: 0.75, green: 0.25, blue: 0.05, alpha: 0.92) : UIColor(white: 0.12, alpha: 0.5)).setFill()
+        let shape = UIBezierPath(roundedRect: all.insetBy(dx: 2, dy: 2), cornerRadius: 54)
+        shape.fill()
+        UIColor(white: 1, alpha: 0.22).setStroke()
+        shape.lineWidth = 3
+        shape.stroke()
+        if look.kind == .youtube {
+            UIColor.black.setFill()
+            UIBezierPath(roundedRect: webBox.insetBy(dx: 2, dy: 2), byRoundingCorners: [.topLeft, .topRight], cornerRadii: CGSize(width: 54, height: 54)).fill()
         }
-        write(state.details, in: CGRect(x: 60, y: 684, width: 1160, height: 100), size: 28, weight: .regular, colour: UIColor(white: 1, alpha: 0.6))
+
+        for line in look.lines {
+            write(line.text, in: line.box, size: line.size, weight: line.bold ? .bold : .medium,
+                  colour: UIColor(white: 1, alpha: line.alpha), alignment: line.centred ? .center : .left)
+        }
+        for (index, element) in look.elements.enumerated() where !element.hidden {
+            draw(element, over: look.over == index, fill: look.over == index ? CGFloat(look.fill) / 20 : 0, pressed: look.pressed == index)
+        }
+    }
+
+    private static func colour(_ code: UInt32) -> UIColor {
+        UIColor(red: CGFloat(code >> 16 & 255) / 255, green: CGFloat(code >> 8 & 255) / 255, blue: CGFloat(code & 255) / 255, alpha: 1)
+    }
+
+    private static func draw(_ element: Element, over: Bool, fill: CGFloat, pressed: Bool) {
+        // The button under the finger grows, and fills up from the left while you stay on it.
+        let box = over ? element.box.insetBy(dx: -8, dy: -8) : element.box
+        let shape = UIBezierPath(roundedRect: box, cornerRadius: min(44, box.height / 2.4))
+        let base = element.colour == 0 ? UIColor(white: 1, alpha: element.on ? 0.42 : 0.17) : colour(element.colour)
+        (element.works ? base : UIColor(white: 1, alpha: 0.06)).setFill()
+        shape.fill()
+
+        if let context = UIGraphicsGetCurrentContext(), over || pressed {
+            context.saveGState()
+            shape.addClip()
+            UIColor(red: 0.16, green: 0.6, blue: 1, alpha: 0.95).setFill()
+            context.fill(CGRect(x: box.minX, y: box.minY, width: box.width * (pressed ? 1 : fill), height: box.height))
+            context.restoreGState()
+            UIColor.white.setStroke()
+            shape.lineWidth = pressed ? 12 : 7
+            shape.stroke()
+        }
+
+        let ink = UIColor(white: 1, alpha: element.works ? 1 : 0.35)
+        let tall = box.height > 170
+        if tall {
+            symbol(element.symbol, at: CGPoint(x: box.midX, y: box.minY + box.height * 0.36), size: box.height * 0.3, colour: ink)
+            write(element.title, in: CGRect(x: box.minX, y: box.maxY - box.height * 0.37, width: box.width, height: 60), size: 40, weight: .bold, colour: ink, alignment: .center)
+            if !element.note.isEmpty {
+                write(element.note, in: CGRect(x: box.minX, y: box.maxY - box.height * 0.17, width: box.width, height: 44), size: 28, weight: .medium, colour: ink.withAlphaComponent(0.75), alignment: .center)
+            }
+            return
+        }
+        let textSize = min(40, box.height * 0.4)
+        let title = element.title as NSString
+        let width = title.length == 0 ? 0 : title.size(withAttributes: [.font: UIFont.systemFont(ofSize: textSize, weight: .bold)]).width
+        let picture: CGFloat = element.symbol.isEmpty ? 0 : textSize
+        let gap: CGFloat = width > 0 && picture > 0 ? 14 : 0
+        var x = box.midX - (width + picture + gap) / 2
+        let lift: CGFloat = element.note.isEmpty ? 0 : 16
+        if picture > 0 {
+            symbol(element.symbol, at: CGPoint(x: x + picture / 2, y: box.midY - lift), size: picture, colour: ink)
+            x += picture + gap
+        }
+        if width > 0 {
+            write(element.title, in: CGRect(x: x, y: box.midY - textSize * 0.62 - lift, width: width + 20, height: textSize * 1.4), size: textSize, weight: .bold, colour: ink)
+        }
+        if !element.note.isEmpty {
+            write(element.note, in: CGRect(x: box.minX, y: box.midY + 14, width: box.width, height: 40), size: 27, weight: .medium, colour: ink.withAlphaComponent(0.75), alignment: .center)
+        }
+    }
+
+    private static func symbol(_ name: String, at middle: CGPoint, size: CGFloat, colour: UIColor) {
+        let way = UIImage.SymbolConfiguration(pointSize: size, weight: .semibold)
+        guard let image = UIImage(systemName: name, withConfiguration: way)?.withTintColor(colour, renderingMode: .alwaysOriginal) else { return }
+        image.draw(in: CGRect(x: middle.x - image.size.width / 2, y: middle.y - image.size.height / 2, width: image.size.width, height: image.size.height))
     }
 
     private static func write(_ text: String, in box: CGRect, size: CGFloat, weight: UIFont.Weight,
@@ -71,7 +200,7 @@ enum Panel {
         let style = NSMutableParagraphStyle()
         style.alignment = alignment
         (text as NSString).draw(in: box, withAttributes: [
-            .font: UIFont.systemFont(ofSize: size, weight: weight), .foregroundColor: colour, .paragraphStyle: style,
+            .font: UIFont.monospacedDigitSystemFont(ofSize: size, weight: weight), .foregroundColor: colour, .paragraphStyle: style,
         ])
     }
 }

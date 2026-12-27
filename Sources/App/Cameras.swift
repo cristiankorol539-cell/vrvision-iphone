@@ -81,6 +81,7 @@ final class Cameras: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, AVC
 
     var onFrame: ((CameraFrame) -> Void)?
     var onDepth: ((DepthFrame) -> Void)?
+    var onCloser: ((CameraFrame) -> Void)? // the 1x camera, for the binoculars
     /// Called on the main thread: what runs now (nil = nothing works) and what went wrong before.
     var onPlan: ((Plan?, String) -> Void)?
 
@@ -94,8 +95,45 @@ final class Cameras: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, AVC
     private var picture: AVCaptureDevice?
     private var toDepth = Rigid()
     private var watching: [NSObjectProtocol] = []
+    private let closerQueue = DispatchQueue(label: "cameras.closer", qos: .userInitiated)
+    private var closerOutput: AVCaptureVideoDataOutput?
+    private var closerLink: AVCaptureConnection?
+    private var closerWanted = false
+
+    #if targetEnvironment(simulator)
+    /// The build machine has no camera: a painted room instead, to see the windows in it.
+    private func pretend() {
+        let width = 960, height = 720
+        var made: CVPixelBuffer?
+        CVPixelBufferCreate(nil, width, height, kCVPixelFormatType_32BGRA,
+                            [kCVPixelBufferMetalCompatibilityKey: true, kCVPixelBufferIOSurfacePropertiesKey: [:] as [String: Any]] as [CFString: Any] as CFDictionary, &made)
+        guard let pixels = made else { return }
+        CVPixelBufferLockBaseAddress(pixels, [])
+        if let base = CVPixelBufferGetBaseAddress(pixels) {
+            let row = CVPixelBufferGetBytesPerRow(pixels)
+            for y in 0..<height {
+                let line = (base + y * row).assumingMemoryBound(to: UInt8.self)
+                for x in 0..<width {
+                    let floor = y > 470, tile = (x / 80 + y / 80) % 2 == 0
+                    let light = floor ? (tile ? 120 : 95) : 150 + (x * 60 / width) - y / 12
+                    let shelf = y > 200 && y < 230 && x > 120 && x < 420
+                    line[x * 4] = UInt8(max(0, min(255, shelf ? 60 : light - 25)))
+                    line[x * 4 + 1] = UInt8(max(0, min(255, shelf ? 95 : light - 6)))
+                    line[x * 4 + 2] = UInt8(max(0, min(255, shelf ? 140 : light + 8)))
+                    line[x * 4 + 3] = 255
+                }
+            }
+        }
+        CVPixelBufferUnlockBaseAddress(pixels, [])
+        DispatchQueue.main.async { self.onPlan?(.wideOnly, "нарисованная комната") }
+        onFrame?(CameraFrame(pixels: pixels, time: CMClock.hostTimeClock.time.seconds, lens: Lens(fieldOfView: 104, aspect: 4.0 / 3)))
+    }
+    #endif
 
     func start(_ choice: LidarChoice) {
+        #if targetEnvironment(simulator)
+        pretend()
+        #endif
         control.async { [self] in
             plans = []
             notes = []
@@ -107,6 +145,13 @@ final class Cameras: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, AVC
             }
             plans += [.wideOnly, .usualOnly]
             next()
+        }
+    }
+
+    func closer(_ on: Bool) {
+        control.async { [self] in
+            closerWanted = on
+            closerLink?.isEnabled = on
         }
     }
 
@@ -122,6 +167,8 @@ final class Cameras: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, AVC
         watching = []
         session?.stopRunning()
         session = nil
+        closerOutput = nil
+        closerLink = nil
     }
 
     /// Tries the remaining sets of cameras one after another.
@@ -158,6 +205,7 @@ final class Cameras: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, AVC
         }
         if let multi = session as? AVCaptureMultiCamSession {
             parts.append(String(format: "нагрузка %.2f / %.2f", multi.hardwareCost, multi.systemPressureCost))
+            parts.append(closerLink == nil ? "бинокль обычный" : "бинокль чёткий")
             parts.append(toDepth == Rigid() ? "сдвиг камер неизвестен" : String(format: "сдвиг камер %.0f мм", length(toDepth.shift) * 1000))
         }
         let text = parts.joined(separator: "; ")
@@ -182,6 +230,8 @@ final class Cameras: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, AVC
 
     private func build(_ plan: Plan, _ quality: Quality) throws -> AVCaptureSession {
         let several = plan == .wideAndLidar
+        closerOutput = nil
+        closerLink = nil
         if several, !Phone.together([Phone.wide, Phone.lidar]) { throw Trouble("эти камеры не включаются вместе") }
         let wanted: AVCaptureDevice?
         switch plan {
@@ -215,12 +265,31 @@ final class Cameras: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, AVC
                 depth.alwaysDiscardsLateDepthData = true
                 depth.setDelegate(self, callbackQueue: depthQueue)
                 try connect(source, .depthData, to: depth, in: made)
+                if several {
+                    // The same camera gives a sharper picture for the binoculars. They work without it too.
+                    let closer = AVCaptureVideoDataOutput()
+                    closer.videoSettings = [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA]
+                    closer.alwaysDiscardsLateVideoFrames = true
+                    closer.setSampleBufferDelegate(self, queue: closerQueue)
+                    if let link = try? connect(source, .video, to: closer, in: made) {
+                        if link.isCameraIntrinsicMatrixDeliverySupported { link.isCameraIntrinsicMatrixDeliveryEnabled = true }
+                        link.isEnabled = closerWanted
+                        closerOutput = closer
+                        closerLink = link
+                    }
+                }
             }
         } catch {
             made.commitConfiguration()
             throw error
         }
         made.commitConfiguration()
+        // The room's picture matters more than the binoculars.
+        if let multi = made as? AVCaptureMultiCamSession, multi.hardwareCost > 1, let extra = closerOutput {
+            multi.removeOutput(extra)
+            closerOutput = nil
+            closerLink = nil
+        }
         if let multi = made as? AVCaptureMultiCamSession, multi.hardwareCost > 1 { throw Trouble("слишком тяжело для телефона") }
 
         picture = main
@@ -298,14 +367,16 @@ final class Cameras: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, AVC
     func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
         guard let pixels = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
         let size = Vec2(Float(CVPixelBufferGetWidth(pixels)), Float(CVPixelBufferGetHeight(pixels)))
-        var lens = Lens(fieldOfView: Self.fieldOfView(picture), aspect: size.x / size.y)
+        let closer = output === closerOutput
+        var lens = Lens(fieldOfView: Self.fieldOfView(closer ? Phone.lidar : picture), aspect: size.x / size.y)
         if let data = CMGetAttachment(sampleBuffer, key: kCMSampleBufferAttachmentKey_CameraIntrinsicMatrix, attachmentModeOut: nil) as? Data,
            data.count == MemoryLayout<simd_float3x3>.size {
             var matrix = simd_float3x3()
             _ = withUnsafeMutableBytes(of: &matrix) { data.copyBytes(to: $0) }
             lens = Lens(matrix: matrix, size: size)
         }
-        onFrame?(CameraFrame(pixels: pixels, time: phoneTime(CMSampleBufferGetPresentationTimeStamp(sampleBuffer)), lens: lens))
+        let frame = CameraFrame(pixels: pixels, time: phoneTime(CMSampleBufferGetPresentationTimeStamp(sampleBuffer)), lens: lens)
+        if closer { onCloser?(frame) } else { onFrame?(frame) }
     }
 
     private static func fieldOfView(_ device: AVCaptureDevice?) -> Float {

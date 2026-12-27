@@ -22,6 +22,7 @@ struct StartView: View {
     @State private var running = false
     @State private var refused = false
     @State private var copied = false
+    @State private var browsing = false
 
     private var hasLidar: Bool { Phone.lidar != nil }
 
@@ -35,6 +36,23 @@ struct StartView: View {
             .ignoresSafeArea()
         } else {
             start
+                .fullScreenCover(isPresented: $browsing) { browser }
+                #if targetEnvironment(simulator)
+                .onAppear { if ProcessInfo.processInfo.environment["LOOK"] != nil { running = true } }
+                #endif
+        }
+    }
+
+    private var browser: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 24) {
+                Button("Назад", systemImage: "chevron.backward") { Web.shared.run(.back) }
+                Button("Главная", systemImage: "house") { Web.shared.run(.home) }
+                Spacer()
+                Button("Готово") { browsing = false }.bold()
+            }
+            .padding(.horizontal, 24).padding(.vertical, 10)
+            WebPage()
         }
     }
 
@@ -61,7 +79,14 @@ struct StartView: View {
                     Text("Начать").font(.title2.bold()).frame(maxWidth: .infinity).padding(.vertical, 8)
                 }
                 .buttonStyle(.borderedProminent)
+                Text("Как нажимать: наведи указательный палец на кнопку и держи, пока она не заполнится синим. С лидаром быстрее: ткни в неё, как в настоящую.")
+                    .font(.callout)
                 Text("Выйти: подержи палец на экране одну секунду.").font(.footnote).foregroundStyle(.secondary)
+                Button { browsing = true } label: {
+                    Label("Открыть YouTube здесь: войти и найти видео", systemImage: "play.rectangle").frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.bordered)
+                Text("Что откроешь тут, то и будет в окне YouTube в очках.").font(.footnote).foregroundStyle(.secondary)
                 if refused {
                     Text("Нет доступа к камере. Включи его: Настройки → VR Vision → Камера.").foregroundStyle(.orange)
                 }
@@ -83,9 +108,9 @@ struct StartView: View {
 
     private var hint: String {
         switch choice {
-        case .auto: return hasLidar ? "Лидар включится сам: кнопки нажимаются тычком вперёд." : "Лидара нет: наведи палец и держи, пока не заполнится кружок."
+        case .auto: return hasLidar ? "Лидар включится сам." : "Лидара в этом iPhone нет, всё работает и без него."
         case .on: return hasLidar ? "Лидар включится обязательно, даже если картинка станет уже." : "В этом iPhone лидара нет, приложение будет работать без него."
-        case .off: return "Как на странице: наведи палец и держи, пока не заполнится кружок."
+        case .off: return "Кнопки нажимаются только удержанием, окна на стену не вешаются."
         }
     }
 
@@ -111,6 +136,8 @@ final class GogglesController: UIViewController {
     private let world: World
     private let onExit: (String) -> Void
     private var renderer: Renderer?
+    private let stage = WebStage()
+    private var picture: MTKView?
 
     init(settings: Settings, onExit: @escaping (String) -> Void) {
         world = World(settings: settings)
@@ -129,17 +156,25 @@ final class GogglesController: UIViewController {
         picture.colorPixelFormat = .bgra8Unorm
         picture.preferredFramesPerSecond = 60
         picture.isOpaque = true
-        view = picture
+        picture.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        let all = UIView(frame: picture.frame)
+        stage.frame = all.bounds
+        stage.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        all.addSubview(picture)
+        all.addSubview(stage)
+        self.picture = picture
+        view = all
         let hold = UILongPressGestureRecognizer(target: self, action: #selector(leave(_:)))
         hold.minimumPressDuration = 0.9
-        picture.addGestureRecognizer(hold)
+        all.addGestureRecognizer(hold)
     }
 
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
-        guard renderer == nil, let picture = view as? MTKView else { return }
+        guard renderer == nil, let picture else { return }
         do {
-            let made = try Renderer(view: picture, world: world)
+            let made = try Renderer(view: picture, world: world, stage: stage)
+            stage.takePage()
             renderer = made
             picture.delegate = made
             UIApplication.shared.isIdleTimerDisabled = true
@@ -152,6 +187,8 @@ final class GogglesController: UIViewController {
     override func viewWillDisappear(_ animated: Bool) {
         super.viewWillDisappear(animated)
         world.stop()
+        Web.shared.pause()
+        picture?.isPaused = true
         UIApplication.shared.isIdleTimerDisabled = false
     }
 

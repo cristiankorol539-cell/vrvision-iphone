@@ -30,7 +30,9 @@ final class HandFinder {
     func look(at pixels: CVPixelBuffer, eased: Bool) -> Found? {
         let piece = follow ?? Self.pieces[turn % Self.pieces.count]
         if follow == nil { turn += 1 }
-        let hands = shapes(in: pixels, piece: piece)
+        var hands = shapes(in: pixels, piece: piece)
+        // Lost it: it cannot be far, so look at once at the part where hands usually are.
+        if hands.isEmpty, follow != nil { hands = shapes(in: pixels, piece: Self.pieces[2]) }
         let aspect = Float(CVPixelBufferGetWidth(pixels)) / Float(CVPixelBufferGetHeight(pixels))
         let best = hands.first { $0.points(already: pointing, eased: eased) } ?? hands.first
         guard let hand = best else {
@@ -82,7 +84,7 @@ final class HandFinder {
                 let y = Float(top) + (1 - Float(p.location.y)) * Float(h)
                 return Vec2(x, y) / Float(height)
             }
-            guard let wrist = at(.wrist), let indexBase = at(.indexMCP), let indexTip = at(.indexTip),
+            guard let wrist = at(.wrist) ?? at(.thumbCMC), let indexBase = at(.indexMCP), let indexTip = at(.indexTip),
                   let middleBase = at(.middleMCP), let middleTip = at(.middleTip) ?? at(.middleDIP) ?? at(.middlePIP) else { return nil }
             return HandShape(wrist: wrist, indexBase: indexBase, indexJoint: at(.indexDIP) ?? (indexTip + indexBase) / 2,
                              indexTip: indexTip, middleBase: middleBase, middleTip: middleTip)
