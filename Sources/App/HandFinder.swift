@@ -26,23 +26,37 @@ final class HandFinder {
     private var follow: CGRect?
     private var turn = 0
     private var pointing = false
+    private var last: Vec2? // where your hand was
+    private var crowdedUntil = 0
+    private(set) var strangers = 0 // hands of other people that were left out
 
     /// eased: the LiDAR is on, see HandShape.points
     /// holding: a hand holds a window. Do not let go at the first doubt, and look for the other hand.
-    func look(at pixels: CVPixelBuffer, eased: Bool, holding: Bool) -> Found? {
+    /// mine: says whether this is your own hand. It also gets the aspect of the picture.
+    func look(at pixels: CVPixelBuffer, eased: Bool, holding: Bool, mine: (HandShape, Float) -> Bool) -> Found? {
         turn += 1
-        let piece = holding && turn % 3 == 0 ? Self.pieces[0] : follow ?? Self.pieces[turn % Self.pieces.count]
-        var hands = shapes(in: pixels, piece: piece)
-        // Lost it: it cannot be far, so look at once at the part where hands usually are.
-        if hands.isEmpty, follow != nil { hands = shapes(in: pixels, piece: Self.pieces[2]) }
+        // Other people's hands must not take the places of yours.
+        request.maximumHandCount = turn < crowdedUntil ? 4 : 2
         let aspect = Float(CVPixelBufferGetWidth(pixels)) / Float(CVPixelBufferGetHeight(pixels))
+        func yours(_ all: [HandShape]) -> [HandShape] {
+            let own = all.filter { mine($0, aspect) }
+            if own.count < all.count { strangers += 1; crowdedUntil = turn + 90 }
+            guard let last else { return own }
+            return own.sorted { length($0.indexBase - last) < length($1.indexBase - last) } // the one we followed comes first
+        }
+        let piece = holding && turn % 3 == 0 ? Self.pieces[0] : follow ?? Self.pieces[turn % Self.pieces.count]
+        var hands = yours(shapes(in: pixels, piece: piece))
+        // Lost it: it cannot be far, so look at once at the part where hands usually are.
+        if hands.isEmpty, follow != nil { hands = yours(shapes(in: pixels, piece: Self.pieces[2])) }
         let best = hands.first { $0.points(already: pointing, eased: eased) } ?? hands.first
         guard let hand = best else {
             follow = nil
             pointing = false
+            last = nil
             return nil
         }
         pointing = hand.points(already: pointing, eased: eased)
+        last = hand.indexBase
         follow = Self.around(hand, aspect: aspect)
         if holding, hands.count > 1 { follow = follow!.union(Self.around(hands[0] == hand ? hands[1] : hands[0], aspect: aspect)) }
         func place(_ p: Vec2) -> Vec2 { Vec2(p.x / aspect, p.y) }

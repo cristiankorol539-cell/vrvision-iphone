@@ -24,6 +24,7 @@ struct StartView: View {
     @State private var refused = false
     @State private var copied = false
     @State private var browsing = false
+    @State private var site = Site.youtube
 
     private var hasLidar: Bool { Phone.lidar != nil }
 
@@ -49,12 +50,17 @@ struct StartView: View {
             HStack(spacing: 24) {
                 Button("Назад", systemImage: "chevron.backward") { Web.shared.run(.back) }
                 Button("Главная", systemImage: "house") { Web.shared.run(.home) }
-                Spacer()
+                Picker("Страница", selection: $site) {
+                    ForEach(Site.allCases) { Text($0.title).tag($0) }
+                }
+                .pickerStyle(.segmented)
+                .onChange(of: site) { Web.shared.go(site) }
                 Button("Готово") { browsing = false }.bold()
             }
             .padding(.horizontal, 24).padding(.vertical, 10)
             WebPage()
         }
+        .onAppear { site = Web.shared.site }
     }
 
     private var start: some View {
@@ -73,7 +79,7 @@ struct StartView: View {
                         Text("Широкая камера 0,5×").tag(false)
                     }
                     .pickerStyle(.segmented)
-                    Text(inRoom ? "Повесил окно, ушёл на кухню, вернулся: оно на месте. Живая картинка в середине, по краям комната, какой камера её уже видела."
+                    Text(inRoom ? "Повесил окно, ушёл на кухню, вернулся: оно на месте. Комната запоминается: окно найдётся и после перезапуска."
                                 : "Видно шире, но окна помнят только повороты головы. Когда ходишь, они едут за тобой.")
                         .font(.footnote).foregroundStyle(.secondary)
                 }
@@ -94,12 +100,14 @@ struct StartView: View {
                     .font(.callout)
                 Text("Как взять окно: сожми на нём большой и указательный пальцы и веди. Рука дальше: окно дальше, двумя руками: больше или меньше. У стены оно само прилипнет, разожми пальцы.")
                     .font(.callout)
+                Text("Как листать: задержи палец на странице, пока точка не станет яркой, и быстро смахни. Медленное движение руки ничего не листает.")
+                    .font(.callout)
                 Text("Выйти: подержи палец на экране одну секунду.").font(.footnote).foregroundStyle(.secondary)
                 Button { browsing = true } label: {
-                    Label("Открыть YouTube здесь: войти и найти видео", systemImage: "play.rectangle").frame(maxWidth: .infinity)
+                    Label("Войти в YouTube, TikTok, Instagram, Telegram", systemImage: "person.crop.circle").frame(maxWidth: .infinity)
                 }
                 .buttonStyle(.bordered)
-                Text("Что откроешь тут, то и будет в окне YouTube в очках.").font(.footnote).foregroundStyle(.secondary)
+                Text("Войди тут один раз, с клавиатурой. В очках откроется та же страница.").font(.footnote).foregroundStyle(.secondary)
                 if refused {
                     Text("Нет доступа к камере. Включи его: Настройки → VR Vision → Камера.").foregroundStyle(.orange)
                 }
@@ -167,7 +175,7 @@ final class GogglesController: UIViewController {
     override func loadView() {
         let picture = MTKView(frame: UIScreen.main.bounds, device: MTLCreateSystemDefaultDevice())
         picture.colorPixelFormat = .bgra8Unorm
-        picture.preferredFramesPerSecond = 60
+        picture.preferredFramesPerSecond = UIScreen.main.maximumFramesPerSecond
         picture.isOpaque = true
         picture.autoresizingMask = [.flexibleWidth, .flexibleHeight]
         let all = UIView(frame: picture.frame)

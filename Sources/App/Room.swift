@@ -2,7 +2,7 @@ import Foundation
 import simd
 
 /// A window that waits in the room until you come back.
-struct Kept: Codable {
+struct Kept: Codable, Equatable {
     var kind: Int
     var anchor: UUID
     var numbers: [Float] // corner, right, down, seen from the anchor
@@ -29,6 +29,7 @@ final class Room: NSObject, ARSessionDelegate {
     var onFrame: ((CameraFrame, Pose) -> Void)?
     var onDepth: ((DepthFrame) -> Void)?
     var onBack: (([Kept]) -> Void)? // the saved room is found again
+    var onNew: (() -> Void)?         // it is not found: everything starts afresh
 
     private let session = ARSession()
     private let queue = DispatchQueue(label: "room", qos: .userInteractive)
@@ -36,6 +37,10 @@ final class Room: NSObject, ARSessionDelegate {
     private var anchors: [UUID: simd_float4x4] = [:]
     private var text = "осматриваюсь"
     private var searching: Double? // since when we look for the saved room
+    private var foundAt: Double?   // since when we are in it again
+    private var elsewhere = false  // this is not the saved room
+    private var saved: [Kept]?     // what lies in the files
+    private let disk = DispatchQueue(label: "room.disk", qos: .utility)
     private var depth = true
     private var depthAt = 0.0
 
@@ -86,19 +91,28 @@ final class Room: NSObject, ARSessionDelegate {
     /// Remembers the room and the windows in it, for the next time.
     func save(_ kept: [Kept], then: @escaping () -> Void = {}) {
         queue.async { [self] in
-            guard searching == nil else { then(); return } // the old room was not found yet: keep it
-            guard !kept.isEmpty else { try? Data("[]".utf8).write(to: Self.listFile, options: .atomic); then(); return }
-            session.getCurrentWorldMap { map, _ in
-                if let map, let data = try? NSKeyedArchiver.archivedData(withRootObject: map, requiringSecureCoding: true),
-                   let list = try? JSONEncoder().encode(kept) {
-                    try? data.write(to: Self.mapFile, options: .atomic)
-                    try? list.write(to: Self.listFile, options: .atomic)
-                }
+            // The old room is not found yet, or nothing hangs in the new one: keep the old one.
+            guard searching == nil, !(elsewhere && kept.isEmpty), kept != saved else { then(); return }
+            guard !kept.isEmpty else {
+                try? Data("[]".utf8).write(to: Self.listFile, options: .atomic)
+                saved = kept
                 then()
+                return
+            }
+            session.getCurrentWorldMap { [self] map, _ in
+                // Packing the map takes a moment: not on a thread that draws.
+                disk.async { [self] in
+                    if let map, let data = try? NSKeyedArchiver.archivedData(withRootObject: map, requiringSecureCoding: true),
+                       let list = try? JSONEncoder().encode(kept),
+                       (try? data.write(to: Self.mapFile, options: .atomic)) != nil,
+                       (try? list.write(to: Self.listFile, options: .atomic)) != nil {
+                        queue.async { [self] in saved = kept; elsewhere = false }
+                    }
+                    then()
+                }
             }
         }
     }
-
     func stop() { session.pause() }
 
     // MARK: What ARKit tells
@@ -109,7 +123,7 @@ final class Room: NSObject, ARSessionDelegate {
         let lens = Lens(matrix: camera.intrinsics, size: size)
         let m = camera.transform
         let pose = Pose(turn: simd_quatf(m), place: Vec3(m.columns.3.x, m.columns.3.y, m.columns.3.z))
-        note(camera.trackingState, frame.timestamp)
+        note(frame)
         onFrame?(CameraFrame(pixels: frame.capturedImage, time: frame.timestamp, lens: lens), pose)
 
         guard let pixels = frame.sceneDepth?.depthMap, frame.timestamp - depthAt > 0.03 else { return }
@@ -127,19 +141,35 @@ final class Room: NSObject, ARSessionDelegate {
         onDepth?(DepthFrame(map: DepthMap(width: width, height: height, metres: metres), time: frame.timestamp, lens: lens, toDepth: Rigid(), exact: true))
     }
 
-    private func note(_ tracking: ARCamera.TrackingState, _ time: Double) {
+    private func note(_ frame: ARFrame) {
+        let time = frame.timestamp
         var now: String
-        switch tracking {
+        switch frame.camera.trackingState {
         case .normal:
             now = "держу комнату"
-            if searching != nil { searching = nil; onBack?(Self.list()) }
+            if searching != nil {
+                // The windows' places come with the room or a moment after it.
+                keep(frame.anchors)
+                let list = Self.list(), since = foundAt ?? time
+                foundAt = since
+                if list.allSatisfy({ transform($0.anchor) != nil }) || time - since > 3 {
+                    searching = nil
+                    saved = list
+                    onBack?(list)
+                } else { now = "вешаю окна на место" }
+            }
         case .notAvailable: now = "комнату не вижу"
         case .limited(.relocalizing): now = "ищу прежнюю комнату, осмотрись"
         case .limited(.excessiveMotion): now = "слишком быстро"
         case .limited(.insufficientFeatures): now = "мало деталей или темно"
         case .limited: now = "осматриваюсь"
         }
-        if let since = searching, time - since > 25 { now = "новая комната"; run(nil) }
+        if let since = searching, foundAt == nil, time - since > 25 {
+            now = "новая комната"
+            elsewhere = true
+            run(nil)
+            onNew?()
+        }
         lock.lock()
         text = now
         lock.unlock()
@@ -169,6 +199,7 @@ final class Room {
     var onFrame: ((CameraFrame, Pose) -> Void)?
     var onDepth: ((DepthFrame) -> Void)?
     var onBack: (([Kept]) -> Void)?
+    var onNew: (() -> Void)?
     let state = ""
     func transform(_ id: UUID) -> simd_float4x4? { nil }
     func start(depth: Bool) {}

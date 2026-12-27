@@ -2,12 +2,13 @@ import UIKit
 
 /// The windows you can open.
 enum Kind: Int, CaseIterable {
-    case menu, youtube, timer, binoculars, settings
+    case menu, web, timer, binoculars, settings, phone // the numbers are saved: new ones go to the end
 
     var size: CGSize {
         switch self {
         case .menu: return CGSize(width: 1280, height: 760)
-        case .youtube: return CGSize(width: 1280, height: 1020)
+        case .web: return CGSize(width: 1280, height: 1020)
+        case .phone: return CGSize(width: 800, height: 1694)
         case .timer: return CGSize(width: 1000, height: 720)
         case .binoculars: return CGSize(width: 1000, height: 500)
         case .settings: return CGSize(width: 1280, height: 760)
@@ -16,11 +17,29 @@ enum Kind: Int, CaseIterable {
 
     var aspect: Float { Float(size.width / size.height) }
 
+    /// These show a web page: its size as the page sees it.
+    var page: CGSize { self == .phone ? CGSize(width: 360, height: 640) : CGSize(width: 720, height: 405) }
+    var isPage: Bool { self == .web || self == .phone }
+    /// The part of the window with the page, from its top. A little frame stays around the page.
+    var pageBox: CGRect { CGRect(x: 0, y: 0, width: size.width, height: (size.width * page.height / page.width).rounded()) }
+    static let frame: CGFloat = 14
+    /// Places on the page that can be touched.
+    var cells: (columns: Int, rows: Int) { self == .phone ? (9, 16) : (16, 9) }
+
+    /// From a place on the window to one on its page, 0...1.
+    func onPage(_ place: Vec2) -> Vec2? {
+        guard isPage else { return nil }
+        let box = pageBox.insetBy(dx: Self.frame, dy: Self.frame)
+        let x = (CGFloat(place.x) * size.width - box.minX) / box.width, y = (CGFloat(place.y) * size.height - box.minY) / box.height
+        return x > -0.02 && x < 1.02 && y > -0.02 && y < 1.02 ? Vec2(Float(x), Float(y)) : nil
+    }
+
     /// Where it appears: metres wide, metres away, degrees to the left, degrees up.
     var home: (width: Float, away: Float, left: Float, up: Float) {
         switch self {
         case .menu: return (0.72, 0.95, 0, -6)
-        case .youtube: return (0.95, 1.15, 0, 4)
+        case .web: return (0.95, 1.15, 0, 4)
+        case .phone: return (0.38, 1.0, 0, 2)
         case .timer: return (0.46, 0.95, 34, 0)
         case .binoculars: return (0.5, 0.95, 0, -24)
         case .settings: return (0.72, 0.95, 0, -4)
@@ -31,10 +50,10 @@ enum Kind: Int, CaseIterable {
 enum WebAction: Hashable { case play, back10, on10, up, down, back, home }
 
 enum Action: Hashable {
-    case open(Kind), close, move, wall, smaller, bigger, gather
+    case open(Kind), site(Site), close, move, wall, smaller, bigger, gather
     case addMinute(Int), resetTimer, runTimer
     case zoom(Int)
-    case speed, colours
+    case speed, colours, larger
     case web(WebAction), touch(Int)
 
     var repeats: Bool {
@@ -66,23 +85,19 @@ struct Line: Equatable {
     var centred = false
 }
 
-/// Everything a window shows. It is drawn again only when something here changes.
+/// Everything a window shows. It is drawn again only when something here changes; the light under
+/// the finger moves all the time, so the shader does that.
 struct Look: Equatable {
     var kind: Kind
     var elements: [Element] = []
     var lines: [Line] = []
-    var over: Int?    // which element is under the finger
-    var fill = 0      // how full it is, 0...20
-    var pressed: Int? // lights up for a moment
     var alarm = false
     var held = false   // in your hand
     var locked = false // hangs on the wall
 }
 
 enum Panel {
-    /// The web page inside the YouTube window.
-    static let webBox = CGRect(x: 0, y: 0, width: 1280, height: 720)
-    static let touchColumns = 16, touchRows = 9
+    static func roundness(_ box: CGRect) -> CGFloat { min(44, box.height / 2.4) }
 
     /// kept: the button the finger was on. At its edge a trembling finger must not jump to the next one.
     static func element(at place: Vec2, in look: Look, kept: Int?) -> Int? {
@@ -99,7 +114,8 @@ enum Panel {
     /// The same row under every window except the menu.
     static func bar(_ kind: Kind, hasWall: Bool, moving: Bool) -> [Element] {
         let size = kind.size, height: CGFloat = 104, gap: CGFloat = 14, left: CGFloat = 36
-        let widths: [CGFloat] = [0.27, 0.25, 0.12, 0.12, 0.24]
+        let narrow = kind == .phone // only signs, no words
+        let widths: [CGFloat] = narrow ? [0.24, 0.19, 0.19, 0.19, 0.19] : [0.27, 0.25, 0.12, 0.12, 0.24]
         let space = size.width - 2 * left - 4 * gap
         var x = left
         let items: [(Action, String, String, Bool, Bool)] = [
@@ -111,7 +127,7 @@ enum Panel {
         return zip(items, widths).map { item, part in
             let box = CGRect(x: x, y: size.height - height - 28, width: space * part, height: height)
             x += space * part + gap
-            return Element(action: item.0, box: box, title: item.1, symbol: item.2, works: item.3, on: item.4)
+            return Element(action: item.0, box: box, title: narrow ? "" : item.1, symbol: item.2, works: item.3, on: item.4)
         }
     }
 
@@ -125,9 +141,9 @@ enum Panel {
         (look.held ? (look.locked ? UIColor.systemGreen : UIColor(red: 0.3, green: 0.72, blue: 1, alpha: 1)) : UIColor(white: 1, alpha: 0.22)).setStroke()
         shape.lineWidth = look.held ? 18 : 3
         shape.stroke()
-        if look.kind == .youtube {
+        if look.kind.isPage {
             UIColor.black.setFill()
-            UIBezierPath(roundedRect: webBox.insetBy(dx: 2, dy: 2), byRoundingCorners: [.topLeft, .topRight], cornerRadii: CGSize(width: 54, height: 54)).fill()
+            UIBezierPath(roundedRect: look.kind.pageBox.insetBy(dx: 2, dy: 2), byRoundingCorners: [.topLeft, .topRight], cornerRadii: CGSize(width: 54, height: 54)).fill()
         }
 
         for line in look.lines {
@@ -135,33 +151,19 @@ enum Panel {
                   colour: UIColor(white: 1, alpha: line.alpha), alignment: line.centred ? .center : .left)
         }
         if look.locked { symbol("lock.fill", at: CGPoint(x: all.maxX - 44, y: all.maxY - 18), size: 22, colour: UIColor(white: 1, alpha: 0.8)) }
-        for (index, element) in look.elements.enumerated() where !element.hidden {
-            draw(element, over: look.over == index, fill: look.over == index ? CGFloat(look.fill) / 20 : 0, pressed: look.pressed == index)
-        }
+        for element in look.elements where !element.hidden { draw(element) }
     }
 
     private static func colour(_ code: UInt32) -> UIColor {
         UIColor(red: CGFloat(code >> 16 & 255) / 255, green: CGFloat(code >> 8 & 255) / 255, blue: CGFloat(code & 255) / 255, alpha: 1)
     }
 
-    private static func draw(_ element: Element, over: Bool, fill: CGFloat, pressed: Bool) {
-        // The button under the finger grows, and fills up from the left while you stay on it.
-        let box = over ? element.box.insetBy(dx: -8, dy: -8) : element.box
-        let shape = UIBezierPath(roundedRect: box, cornerRadius: min(44, box.height / 2.4))
+    private static func draw(_ element: Element) {
+        let box = element.box
+        let shape = UIBezierPath(roundedRect: box, cornerRadius: roundness(box))
         let base = element.colour == 0 ? UIColor(white: 1, alpha: element.on ? 0.42 : 0.17) : colour(element.colour)
         (element.works ? base : UIColor(white: 1, alpha: 0.06)).setFill()
         shape.fill()
-
-        if let context = UIGraphicsGetCurrentContext(), over || pressed {
-            context.saveGState()
-            shape.addClip()
-            UIColor(red: 0.16, green: 0.6, blue: 1, alpha: 0.95).setFill()
-            context.fill(CGRect(x: box.minX, y: box.minY, width: box.width * (pressed ? 1 : fill), height: box.height))
-            context.restoreGState()
-            UIColor.white.setStroke()
-            shape.lineWidth = pressed ? 12 : 7
-            shape.stroke()
-        }
 
         let ink = UIColor(white: 1, alpha: element.works ? 1 : 0.35)
         let tall = box.height > 170
