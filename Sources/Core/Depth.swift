@@ -51,6 +51,17 @@ enum Finger {
     }
 }
 
+extension Finger {
+    /// When nobody knows how far the two cameras are apart: the closest thing around the finger tip.
+    /// A bit off, but always in the same way, and a push only needs the change.
+    static func roughly(along ray: Vec3, in map: DepthMap, lens: Lens, turn: simd_float3x3) -> Float? {
+        guard let place = lens.project(turn * normalize(ray)) else { return nil }
+        let radius = Int(0.05 * lens.focal.x * Float(map.width)) // about 3 degrees
+        guard let found = map.nearest(place, radius: radius), found > near, found < 0.8 else { return nil }
+        return found * length(ray) / max(0.1, -ray.z)
+    }
+}
+
 /// The largest flat surface in front of you, in the view of the picture camera.
 struct Wall: Equatable {
     var point: Vec3  // straight ahead

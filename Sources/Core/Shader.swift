@@ -17,6 +17,7 @@ enum Shader {
         float4 cursor;     // x, y at z = -1, ring 0...1, visible
         float4 show;       // has a picture, has depth, depth colours, pointing
         float4 binoculars; // how many times closer (0 = off), radius, has the closer camera, 0
+        float4 apart;      // view -> depth camera: the shift in metres
     };
 
     struct Pane {
@@ -40,7 +41,7 @@ enum Shader {
     constexpr sampler blocks(filter::nearest, address::clamp_to_edge);
 
     static float2 placeIn(float4 lens, float3 ray) {
-        float z = max(-ray.z, 0.05);
+        float z = max(-ray.z, 0.001);
         return float2(lens.z + lens.x * ray.x / z, lens.w - lens.y * ray.y / z);
     }
 
@@ -61,8 +62,16 @@ enum Shader {
     }
 
     static float metresAt(float3 ray, constant Uniforms &u, texture2d<float> depth) {
-        float2 spot = placeIn(u.depth, u.toDepth * ray);
-        return depth.sample(blocks, spot, level(0.0)).r * inside(spot) * u.show.y;
+        // The two cameras see a close thing at different places: guess the distance of a hand, then correct it.
+        float metres = 0.45;
+        float seen = 0.0;
+        for (int i = 0; i < 3; i++) {
+            float2 spot = placeIn(u.depth, u.toDepth * ray * metres + u.apart.xyz);
+            seen = depth.sample(blocks, spot, level(0.0)).r * inside(spot) * u.show.y;
+            if (seen <= 0.0) break;
+            metres = seen;
+        }
+        return seen;
     }
 
     // Close is warm, far is cold.
