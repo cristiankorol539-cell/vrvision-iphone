@@ -1,0 +1,28 @@
+#!/bin/bash
+# Builds an unsigned VRVision.ipa. Runs on a Mac (GitHub gives one for free).
+# The app is signed later, by AltStore or SideStore, with your own Apple ID.
+set -euo pipefail
+cd "$(dirname "$0")"
+rm -rf build
+app=build/Payload/VRVision.app
+mkdir -p "$app"
+
+xcodebuild -version
+echo "== Maths tests"
+xcrun swiftc -swift-version 5 -O Sources/Core/*.swift Tests/main.swift -o build/tests
+build/tests
+
+echo "== App"
+sdk=$(xcrun --sdk iphoneos --show-sdk-path)
+xcrun --sdk iphoneos swiftc -swift-version 5 -O -parse-as-library -module-name VRVision \
+  -target arm64-apple-ios17.0 -sdk "$sdk" Sources/Core/*.swift Sources/App/*.swift -o "$app/VRVision"
+
+cp Resources/*.png Resources/Info.plist "$app/"
+/usr/libexec/PlistBuddy -c "Add :DTSDKName string iphoneos$(xcrun --sdk iphoneos --show-sdk-version)" "$app/Info.plist"
+/usr/libexec/PlistBuddy -c "Set :CFBundleVersion ${GITHUB_RUN_NUMBER:-1}" "$app/Info.plist"
+plutil -convert binary1 "$app/Info.plist"
+plutil -lint "$app/Info.plist"
+codesign --force --sign - "$app" # an empty signature, only to be replaced
+(cd build && zip -qry VRVision.ipa Payload)
+ls -l build/VRVision.ipa
+echo "BUILD OK"
