@@ -345,7 +345,7 @@ final class World {
 
     // MARK: What the windows show
 
-    private func look(_ kind: Kind) -> Look {
+    func look(_ kind: Kind) -> Look {
         var look = Look(kind: kind)
         let size = kind.size
         func row(_ y: CGFloat, _ height: CGFloat, _ items: [Element]) {
