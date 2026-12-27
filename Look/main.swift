@@ -36,6 +36,7 @@ struct Uniforms {
     var layout = SIMD4<Float>(repeating: 0), optics = SIMD4<Float>(repeating: 0), video = SIMD4<Float>(repeating: 0)
     var depth = SIMD4<Float>(repeating: 0), zoom = SIMD4<Float>(repeating: 0), cursor = SIMD4<Float>(repeating: 0)
     var show = SIMD4<Float>(repeating: 0), binoculars = SIMD4<Float>(repeating: 0)
+    var apart = SIMD4<Float>(repeating: 0)
 }
 struct PaneUniforms { var place = matrix_identity_float3x3, look = SIMD4<Float>(repeating: 0) }
 
