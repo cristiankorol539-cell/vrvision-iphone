@@ -198,12 +198,48 @@ check("a fist does not", !hand(index: 0.9, middle: 0.85).points(already: false, 
 check("a finger pointing away: only with the LiDAR", hand(index: 1.22, middle: 0.95).points(already: false, eased: true)
     && !hand(index: 1.22, middle: 0.95).points(already: false, eased: false))
 
+let touching = HandShape(wrist: Vec2(0, 0), indexBase: Vec2(-0.02, -0.1), indexJoint: Vec2(-0.04, -0.12), indexTip: Vec2(-0.05, -0.12),
+                         middleBase: Vec2(0, -0.1), middleTip: Vec2(0, -0.15), thumbTip: Vec2(-0.06, -0.11), littleBase: Vec2(0.05, -0.08))
+check("closed fingers: \(touching.gap ?? -1)", (touching.gap ?? 9) < 0.42)
+var wideOpen = touching
+wideOpen.thumbTip = Vec2(-0.12, -0.05)
+check("open fingers: \(wideOpen.gap ?? -1)", (wideOpen.gap ?? 0) > 0.65)
+
+// MARK: A window in the hand
+
+func turned(_ angle: Float) -> Vec3 { Vec3(sin(angle), 0, -cos(angle)) }
+/// Moves the hand there slowly and says where the window is then.
+func carry(_ start: [Grip], _ end: [Grip]) -> (direction: Vec3, distance: Float, width: Float) {
+    var grab = Grab(start, window: window), last = (direction: Vec3(0, 0, -1), distance: Float(1), width: Float(0.8))
+    for i in 0...90 { last = grab.update(i == 0 ? start : end, Double(i) / 30) }
+    return last
+}
+let still = carry([Grip(direction: turned(0), distance: 0.4)], [Grip(direction: turned(0), distance: 0.4)])
+check("a still hand: the window stays", near(still.direction, turned(0)) && near(still.distance, 1) && near(still.width, 0.8))
+let aside = carry([Grip(direction: turned(0.1), distance: 0.4)], [Grip(direction: turned(0.5), distance: 0.4)])
+check("the hand goes aside, the window goes along", near(aside.direction, turned(0.4), 0.01) && near(aside.distance, 1, 0.01))
+let pushed = carry([Grip(direction: turned(0), distance: 0.4)], [Grip(direction: turned(0), distance: 0.6)])
+check("pushed away: \(pushed.distance) m", pushed.distance > 1.8 && pushed.distance < 2 && near(pushed.width / pushed.distance, 0.8, 0.01))
+let unknown = carry([Grip(direction: turned(0), distance: nil)], [Grip(direction: turned(0.2), distance: nil)])
+check("no depth: it still goes along", near(unknown.direction, turned(0.2), 0.01) && near(unknown.distance, 1))
+let bigger = carry([Grip(direction: turned(-0.1), distance: 0.4), Grip(direction: turned(0.1), distance: 0.4)],
+                   [Grip(direction: turned(-0.2), distance: 0.4), Grip(direction: turned(0.2), distance: 0.4)])
+check("two hands apart: \(bigger.width) m wide", near(bigger.width, 1.6, 0.05) && near(bigger.direction, turned(0), 0.01))
+
+let plane = Plane(point: Vec3(1, 0, -3), normal: Vec3(0, 0, 1))
+check("the way to the wall", near(plane.away(from: Vec3(0, 0, -1), along: Vec3(0, 0, -1)) ?? 0, 2))
+check("no wall along the wall", plane.away(from: Vec3(0, 0, 0), along: Vec3(1, 0, 0)) == nil && plane.away(from: Vec3(0, 0, 0), along: Vec3(0, 0, 1)) == nil)
+var shift = matrix_identity_float4x4
+shift.columns.3 = SIMD4(1, 2, 3, 1)
+check("a place in the room", near(window.act(shift).centre, window.centre + Vec3(1, 2, 3)) && near(window.act(shift).right, window.right))
+check("walked away and back", near(window.moved(by: Vec3(4, 0, 2)).moved(by: Vec3(-4, 0, -2)).centre, window.centre))
+
 // MARK: Shader
 
 if let device = MTLCreateSystemDefaultDevice() {
     do {
         let library = try device.makeLibrary(source: Shader.source, options: nil)
-        check("shader functions", Set(library.functionNames) == ["screenCorner", "picture", "pane", "cursor"])
+        check("shader functions", Set(library.functionNames) == ["screenCorner", "picture", "pane", "cursor", "remember"])
     } catch { check("shader: \(error)", false) }
 } else {
     print("no graphics here: the shader was not checked")
