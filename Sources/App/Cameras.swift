@@ -12,6 +12,7 @@ struct DepthFrame {
     let time: Double
     let lens: Lens
     let toDepth: Rigid // picture camera -> depth camera
+    let exact: Bool    // false: nobody knows how far the two are apart
 }
 
 enum LidarChoice: String, CaseIterable {
@@ -409,6 +410,6 @@ final class Cameras: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, AVC
             let size = known.intrinsicMatrixReferenceDimensions
             lens = Lens(matrix: known.intrinsicMatrix, size: Vec2(Float(size.width), Float(size.height)))
         }
-        onDepth?(DepthFrame(map: DepthMap(width: width, height: height, metres: metres), time: phoneTime(timestamp), lens: lens, toDepth: toDepth))
+        onDepth?(DepthFrame(map: DepthMap(width: width, height: height, metres: metres), time: phoneTime(timestamp), lens: lens, toDepth: toDepth, exact: toDepth != Rigid()))
     }
 }

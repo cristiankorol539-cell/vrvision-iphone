@@ -8,6 +8,7 @@ final class HandFinder {
         var tip: Vec2     // places in the picture, 0...1, y down
         var inner: Vec2   // on the finger, a bit before the tip: safer for the depth
         var pointing: Bool
+        var hands: [(place: Vec2, closed: Bool)] // place: between the thumb and the index finger
     }
 
     private static let pieces = [
@@ -27,9 +28,10 @@ final class HandFinder {
     private var pointing = false
 
     /// eased: the LiDAR is on, see HandShape.points
-    func look(at pixels: CVPixelBuffer, eased: Bool) -> Found? {
-        let piece = follow ?? Self.pieces[turn % Self.pieces.count]
-        if follow == nil { turn += 1 }
+    /// holding: a hand holds a window. Do not let go at the first doubt, and look for the other hand.
+    func look(at pixels: CVPixelBuffer, eased: Bool, holding: Bool) -> Found? {
+        turn += 1
+        let piece = holding && turn % 3 == 0 ? Self.pieces[0] : follow ?? Self.pieces[turn % Self.pieces.count]
         var hands = shapes(in: pixels, piece: piece)
         // Lost it: it cannot be far, so look at once at the part where hands usually are.
         if hands.isEmpty, follow != nil { hands = shapes(in: pixels, piece: Self.pieces[2]) }
@@ -42,8 +44,13 @@ final class HandFinder {
         }
         pointing = hand.points(already: pointing, eased: eased)
         follow = Self.around(hand, aspect: aspect)
+        if holding, hands.count > 1 { follow = follow!.union(Self.around(hands[0] == hand ? hands[1] : hands[0], aspect: aspect)) }
         func place(_ p: Vec2) -> Vec2 { Vec2(p.x / aspect, p.y) }
-        return Found(tip: place(hand.indexTip), inner: place(hand.indexTip + (hand.indexJoint - hand.indexTip) * 0.35), pointing: pointing)
+        return Found(tip: place(hand.indexTip), inner: place(hand.indexTip + (hand.indexJoint - hand.indexTip) * 0.35), pointing: pointing,
+                     hands: hands.map { shape in
+                         let middle = shape.thumbTip.map { ($0 + shape.indexTip) / 2 } ?? shape.indexTip
+                         return (place(middle), (shape.gap ?? 9) < (holding ? 0.65 : 0.42))
+                     })
     }
 
     private static func around(_ hand: HandShape, aspect: Float) -> CGRect {
@@ -60,9 +67,7 @@ final class HandFinder {
     private func shapes(in pixels: CVPixelBuffer, piece: CGRect) -> [HandShape] {
         CVPixelBufferLockBaseAddress(pixels, .readOnly)
         defer { CVPixelBufferUnlockBaseAddress(pixels, .readOnly) }
-        guard let base = CVPixelBufferGetBaseAddress(pixels) else { return [] }
         let width = CVPixelBufferGetWidth(pixels), height = CVPixelBufferGetHeight(pixels)
-        let rowBytes = CVPixelBufferGetBytesPerRow(pixels)
         let left = Int(piece.minX * CGFloat(width)) / 16 * 16, top = Int(piece.minY * CGFloat(height)) / 2 * 2
         let w = min(width - left, Int(piece.width * CGFloat(width))) / 16 * 16
         let h = min(height - top, Int(piece.height * CGFloat(height))) / 2 * 2
@@ -70,7 +75,18 @@ final class HandFinder {
 
         // The same memory, only a smaller window into it: nothing is copied.
         var made: CVPixelBuffer?
-        CVPixelBufferCreateWithBytes(nil, w, h, kCVPixelFormatType_32BGRA, base + top * rowBytes + left * 4, rowBytes, nil, nil, nil, &made)
+        let format = CVPixelBufferGetPixelFormatType(pixels)
+        if CVPixelBufferGetPlaneCount(pixels) == 2 {
+            guard let light = CVPixelBufferGetBaseAddressOfPlane(pixels, 0), let colour = CVPixelBufferGetBaseAddressOfPlane(pixels, 1) else { return [] }
+            let lightRow = CVPixelBufferGetBytesPerRowOfPlane(pixels, 0), colourRow = CVPixelBufferGetBytesPerRowOfPlane(pixels, 1)
+            var starts: [UnsafeMutableRawPointer?] = [light + top * lightRow + left, colour + top / 2 * colourRow + left]
+            var widths = [w, w / 2], heights = [h, h / 2], rows = [lightRow, colourRow]
+            CVPixelBufferCreateWithPlanarBytes(nil, w, h, format, nil, 0, 2, &starts, &widths, &heights, &rows, nil, nil, nil, &made)
+        } else {
+            guard let base = CVPixelBufferGetBaseAddress(pixels) else { return [] }
+            let rowBytes = CVPixelBufferGetBytesPerRow(pixels)
+            CVPixelBufferCreateWithBytes(nil, w, h, format, base + top * rowBytes + left * 4, rowBytes, nil, nil, nil, &made)
+        }
         guard let cut = made else { return [] }
         let handler = VNImageRequestHandler(cvPixelBuffer: cut, orientation: .up, options: [:])
         guard (try? handler.perform([request])) != nil else { return [] }
@@ -87,7 +103,8 @@ final class HandFinder {
             guard let wrist = at(.wrist) ?? at(.thumbCMC), let indexBase = at(.indexMCP), let indexTip = at(.indexTip),
                   let middleBase = at(.middleMCP), let middleTip = at(.middleTip) ?? at(.middleDIP) ?? at(.middlePIP) else { return nil }
             return HandShape(wrist: wrist, indexBase: indexBase, indexJoint: at(.indexDIP) ?? (indexTip + indexBase) / 2,
-                             indexTip: indexTip, middleBase: middleBase, middleTip: middleTip)
+                             indexTip: indexTip, middleBase: middleBase, middleTip: middleTip,
+                             thumbTip: at(.thumbTip), littleBase: at(.littleMCP))
         }
     }
 }

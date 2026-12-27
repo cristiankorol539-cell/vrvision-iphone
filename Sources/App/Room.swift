@@ -1,0 +1,180 @@
+import Foundation
+import simd
+
+/// A window that waits in the room until you come back.
+struct Kept: Codable {
+    var kind: Int
+    var anchor: UUID
+    var numbers: [Float] // corner, right, down, seen from the anchor
+
+    var quad: Quad? {
+        guard numbers.count == 9 else { return nil }
+        func v(_ i: Int) -> Vec3 { Vec3(numbers[i], numbers[i + 1], numbers[i + 2]) }
+        return Quad(corner: v(0), right: v(3), down: v(6))
+    }
+}
+
+#if canImport(ARKit) && !targetEnvironment(macCatalyst)
+import ARKit
+
+/// Apple's ARKit: knows where you are in the room, also after a walk to the kitchen and back.
+/// It shows the room only through the 1x camera; that is its rule, not ours.
+final class Room: NSObject, ARSessionDelegate {
+    static var works: Bool { ARWorldTrackingConfiguration.isSupported }
+    static var hasDepth: Bool { ARWorldTrackingConfiguration.supportsFrameSemantics(.sceneDepth) }
+    private static let folder = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+    private static let mapFile = folder.appendingPathComponent("room.map")
+    private static let listFile = folder.appendingPathComponent("room.json")
+
+    var onFrame: ((CameraFrame, Pose) -> Void)?
+    var onDepth: ((DepthFrame) -> Void)?
+    var onBack: (([Kept]) -> Void)? // the saved room is found again
+
+    private let session = ARSession()
+    private let queue = DispatchQueue(label: "room", qos: .userInteractive)
+    private let lock = NSLock()
+    private var anchors: [UUID: simd_float4x4] = [:]
+    private var text = "осматриваюсь"
+    private var searching: Double? // since when we look for the saved room
+    private var depth = true
+    private var depthAt = 0.0
+
+    var state: String { lock.lock(); defer { lock.unlock() }; return text }
+    func transform(_ id: UUID) -> simd_float4x4? { lock.lock(); defer { lock.unlock() }; return anchors[id] }
+
+    func start(depth: Bool) {
+        self.depth = depth
+        session.delegate = self
+        session.delegateQueue = queue
+        queue.async { [self] in
+            let map = (try? Data(contentsOf: Self.mapFile)).flatMap { try? NSKeyedUnarchiver.unarchivedObject(ofClass: ARWorldMap.self, from: $0) }
+            run(Self.list().isEmpty ? nil : map)
+        }
+    }
+
+    private static func list() -> [Kept] {
+        (try? Data(contentsOf: listFile)).flatMap { try? JSONDecoder().decode([Kept].self, from: $0) } ?? []
+    }
+
+    private func run(_ map: ARWorldMap?) {
+        let way = ARWorldTrackingConfiguration()
+        way.worldAlignment = .gravity
+        if depth, Self.hasDepth { way.frameSemantics = .sceneDepth }
+        way.initialWorldMap = map
+        searching = map == nil ? nil : ProcessInfo.processInfo.systemUptime
+        session.run(way, options: [.resetTracking, .removeExistingAnchors])
+    }
+
+    func pin(_ transform: simd_float4x4) -> UUID {
+        let anchor = ARAnchor(name: "window", transform: transform)
+        lock.lock()
+        anchors[anchor.identifier] = transform
+        lock.unlock()
+        session.add(anchor: anchor)
+        return anchor.identifier
+    }
+
+    func unpin(_ id: UUID) {
+        lock.lock()
+        anchors[id] = nil
+        lock.unlock()
+        queue.async { [self] in
+            if let anchor = session.currentFrame?.anchors.first(where: { $0.identifier == id }) { session.remove(anchor: anchor) }
+        }
+    }
+
+    /// Remembers the room and the windows in it, for the next time.
+    func save(_ kept: [Kept], then: @escaping () -> Void = {}) {
+        queue.async { [self] in
+            guard searching == nil else { then(); return } // the old room was not found yet: keep it
+            guard !kept.isEmpty else { try? Data("[]".utf8).write(to: Self.listFile, options: .atomic); then(); return }
+            session.getCurrentWorldMap { map, _ in
+                if let map, let data = try? NSKeyedArchiver.archivedData(withRootObject: map, requiringSecureCoding: true),
+                   let list = try? JSONEncoder().encode(kept) {
+                    try? data.write(to: Self.mapFile, options: .atomic)
+                    try? list.write(to: Self.listFile, options: .atomic)
+                }
+                then()
+            }
+        }
+    }
+
+    func stop() { session.pause() }
+
+    // MARK: What ARKit tells
+
+    func session(_ session: ARSession, didUpdate frame: ARFrame) {
+        let camera = frame.camera
+        let size = Vec2(Float(camera.imageResolution.width), Float(camera.imageResolution.height))
+        let lens = Lens(matrix: camera.intrinsics, size: size)
+        let m = camera.transform
+        let pose = Pose(turn: simd_quatf(m), place: Vec3(m.columns.3.x, m.columns.3.y, m.columns.3.z))
+        note(camera.trackingState, frame.timestamp)
+        onFrame?(CameraFrame(pixels: frame.capturedImage, time: frame.timestamp, lens: lens), pose)
+
+        guard let pixels = frame.sceneDepth?.depthMap, frame.timestamp - depthAt > 0.03 else { return }
+        depthAt = frame.timestamp
+        CVPixelBufferLockBaseAddress(pixels, .readOnly)
+        defer { CVPixelBufferUnlockBaseAddress(pixels, .readOnly) }
+        guard let base = CVPixelBufferGetBaseAddress(pixels) else { return }
+        let width = CVPixelBufferGetWidth(pixels), height = CVPixelBufferGetHeight(pixels), rowBytes = CVPixelBufferGetBytesPerRow(pixels)
+        var metres = [Float](repeating: 0, count: width * height)
+        for y in 0..<height {
+            let row = (base + y * rowBytes).assumingMemoryBound(to: Float.self)
+            for x in 0..<width where row[x].isFinite && row[x] > 0.05 { metres[y * width + x] = row[x] }
+        }
+        // ARKit already laid the depth over the picture: the same lens, no shift.
+        onDepth?(DepthFrame(map: DepthMap(width: width, height: height, metres: metres), time: frame.timestamp, lens: lens, toDepth: Rigid(), exact: true))
+    }
+
+    private func note(_ tracking: ARCamera.TrackingState, _ time: Double) {
+        var now: String
+        switch tracking {
+        case .normal:
+            now = "держу комнату"
+            if searching != nil { searching = nil; onBack?(Self.list()) }
+        case .notAvailable: now = "комнату не вижу"
+        case .limited(.relocalizing): now = "ищу прежнюю комнату, осмотрись"
+        case .limited(.excessiveMotion): now = "слишком быстро"
+        case .limited(.insufficientFeatures): now = "мало деталей или темно"
+        case .limited: now = "осматриваюсь"
+        }
+        if let since = searching, time - since > 25 { now = "новая комната"; run(nil) }
+        lock.lock()
+        text = now
+        lock.unlock()
+    }
+
+    func session(_ session: ARSession, didAdd new: [ARAnchor]) { keep(new) }
+    func session(_ session: ARSession, didUpdate changed: [ARAnchor]) { keep(changed) }
+
+    private func keep(_ some: [ARAnchor]) {
+        lock.lock()
+        for one in some where one.name == "window" { anchors[one.identifier] = one.transform }
+        lock.unlock()
+    }
+
+    func session(_ session: ARSession, didFailWithError error: Error) {
+        lock.lock()
+        text = error.localizedDescription
+        lock.unlock()
+    }
+
+    func sessionShouldAttemptRelocalization(_ session: ARSession) -> Bool { true }
+}
+#else
+/// Where there is no ARKit.
+final class Room {
+    static let works = false, hasDepth = false
+    var onFrame: ((CameraFrame, Pose) -> Void)?
+    var onDepth: ((DepthFrame) -> Void)?
+    var onBack: (([Kept]) -> Void)?
+    let state = ""
+    func transform(_ id: UUID) -> simd_float4x4? { nil }
+    func start(depth: Bool) {}
+    func pin(_ transform: simd_float4x4) -> UUID { UUID() }
+    func unpin(_ id: UUID) {}
+    func save(_ kept: [Kept], then: @escaping () -> Void = {}) { then() }
+    func stop() {}
+}
+#endif

@@ -75,6 +75,8 @@ struct Look: Equatable {
     var fill = 0      // how full it is, 0...20
     var pressed: Int? // lights up for a moment
     var alarm = false
+    var held = false   // in your hand
+    var locked = false // hangs on the wall
 }
 
 enum Panel {
@@ -120,8 +122,8 @@ enum Panel {
         (look.alarm ? UIColor(red: 0.75, green: 0.25, blue: 0.05, alpha: 0.92) : UIColor(white: 0.12, alpha: 0.5)).setFill()
         let shape = UIBezierPath(roundedRect: all.insetBy(dx: 2, dy: 2), cornerRadius: 54)
         shape.fill()
-        UIColor(white: 1, alpha: 0.22).setStroke()
-        shape.lineWidth = 3
+        (look.held ? (look.locked ? UIColor.systemGreen : UIColor(red: 0.3, green: 0.72, blue: 1, alpha: 1)) : UIColor(white: 1, alpha: 0.22)).setStroke()
+        shape.lineWidth = look.held ? 18 : 3
         shape.stroke()
         if look.kind == .youtube {
             UIColor.black.setFill()
@@ -132,6 +134,7 @@ enum Panel {
             write(line.text, in: line.box, size: line.size, weight: line.bold ? .bold : .medium,
                   colour: UIColor(white: 1, alpha: line.alpha), alignment: line.centred ? .center : .left)
         }
+        if look.locked { symbol("lock.fill", at: CGPoint(x: all.maxX - 44, y: all.maxY - 18), size: 22, colour: UIColor(white: 1, alpha: 0.8)) }
         for (index, element) in look.elements.enumerated() where !element.hidden {
             draw(element, over: look.over == index, fill: look.over == index ? CGFloat(look.fill) / 20 : 0, pressed: look.pressed == index)
         }

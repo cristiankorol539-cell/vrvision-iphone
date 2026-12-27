@@ -16,6 +16,7 @@ struct VRVisionApp: App {
 
 struct StartView: View {
     @AppStorage("lidar") private var choice = LidarChoice.auto
+    @AppStorage("inRoom") private var inRoom = true
     @AppStorage("twoEyes") private var twoEyes = true
     @AppStorage("eyes") private var eyes = 63.0
     @AppStorage("report") private var report = ""
@@ -28,7 +29,7 @@ struct StartView: View {
 
     var body: some View {
         if running {
-            Goggles(settings: Settings(choice: choice, twoEyes: twoEyes, eyes: Float(eyes))) { result in
+            Goggles(settings: Settings(choice: choice, twoEyes: twoEyes, inRoom: inRoom, eyes: Float(eyes))) { result in
                 report = result
                 copied = false
                 running = false
@@ -66,6 +67,16 @@ struct StartView: View {
                         .foregroundStyle(hasLidar ? Color.green : Color.secondary)
                 }
 
+                if Room.works {
+                    Picker("Окна", selection: $inRoom) {
+                        Text("Окна висят в комнате").tag(true)
+                        Text("Широкая камера 0,5×").tag(false)
+                    }
+                    .pickerStyle(.segmented)
+                    Text(inRoom ? "Повесил окно, ушёл на кухню, вернулся: оно на месте. Живая картинка в середине, по краям комната, какой камера её уже видела."
+                                : "Видно шире, но окна помнят только повороты головы. Когда ходишь, они едут за тобой.")
+                        .font(.footnote).foregroundStyle(.secondary)
+                }
                 Picker("Лидар", selection: $choice) {
                     ForEach(LidarChoice.allCases, id: \.self) { Text($0.title).tag($0) }
                 }
@@ -80,6 +91,8 @@ struct StartView: View {
                 }
                 .buttonStyle(.borderedProminent)
                 Text("Как нажимать: наведи указательный палец на кнопку и держи, пока она не заполнится синим. С лидаром быстрее: ткни в неё, как в настоящую.")
+                    .font(.callout)
+                Text("Как взять окно: сожми на нём большой и указательный пальцы и веди. Рука дальше: окно дальше, двумя руками: больше или меньше. У стены оно само прилипнет, разожми пальцы.")
                     .font(.callout)
                 Text("Выйти: подержи палец на экране одну секунду.").font(.footnote).foregroundStyle(.secondary)
                 Button { browsing = true } label: {
