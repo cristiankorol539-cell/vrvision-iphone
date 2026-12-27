@@ -57,7 +57,9 @@ struct Attitude {
         if inverted == nil {
             let as_is = -q.act(gravity).z
             let other = -q.inverse.act(gravity).z
-            if abs(as_is - other) > 0.3 { inverted = other > as_is }
+            // The phone works gravity out from this very rotation, so the right way gives 1 almost
+            // exactly, and a small difference is enough. Too alike: wait for the head to move.
+            if max(as_is, other) > 0.98, abs(as_is - other) > 0.05 { inverted = other > as_is }
         }
         return Self.zUpToYUp * (inverted == true ? q.inverse : q) * Self.viewToPhone
     }
