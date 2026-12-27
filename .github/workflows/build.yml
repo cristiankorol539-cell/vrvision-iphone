@@ -13,7 +13,7 @@ jobs:
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v7
-      - run: bash -n build.sh && python3 -c "import plistlib; print(plistlib.load(open('Resources/Info.plist', 'rb'))['CFBundleIdentifier'])"
+      - run: bash -n build.sh && bash -n look.sh && python3 -c "import plistlib; print(plistlib.load(open('Resources/Info.plist', 'rb'))['CFBundleIdentifier'])"
   # Free Macs are sometimes scarce, those with Apple chips most of all: take whichever comes first.
   build:
     strategy:
@@ -21,7 +21,7 @@ jobs:
       matrix:
         os: [macos-26-intel, macos-15-intel, macos-26]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 15
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
       - name: Build
@@ -34,6 +34,17 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           files=(build.log)
+          latest=false # a failed build must not take over the link to the newest app
           title="Build ${{ github.run_number }} (${{ matrix.os }}) failed"
-          if [ -f build/VRVision.ipa ]; then files+=(build/VRVision.ipa); title="Build ${{ github.run_number }} (${{ matrix.os }})"; fi
-          gh release create "build-${{ github.run_number }}-${{ matrix.os }}" "${files[@]}" --title "$title" --notes "VRVision.ipa: install with AltStore, SideStore or siboot." --target "$GITHUB_SHA"
+          if [ -f build/VRVision.ipa ]; then files+=(build/VRVision.ipa); latest=true; title="Build ${{ github.run_number }} (${{ matrix.os }})"; fi
+          gh release create "build-${{ github.run_number }}-${{ matrix.os }}" "${files[@]}" --title "$title" --notes "VRVision.ipa: install with AltStore, SideStore or siboot." --target "$GITHUB_SHA" --latest=$latest
+      # Pictures of the running app. Nothing depends on them.
+      - name: Look
+        if: success()
+        continue-on-error: true
+        timeout-minutes: 14
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          bash look.sh 2>&1 | tee look.log
+          gh release upload "build-${{ github.run_number }}-${{ matrix.os }}" look.log look/*.png
