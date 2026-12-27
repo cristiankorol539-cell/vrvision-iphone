@@ -1,0 +1,142 @@
+import Foundation
+import simd
+
+/// Pressing with one finger. With the LiDAR: push the finger forward, like a real button.
+/// Without it (or where it does not see the finger): stay on the button until the ring is full.
+struct Press {
+    enum Way { case none, push, hold }
+    struct Result { var progress: Float = 0; var pressed = false; var way = Way.none }
+
+    static let depth: Float = 0.035 // metres forward
+    static let back: Float = 0.02   // and back again before the next press
+    static let window = 0.7         // seconds: a slow drift is not a push
+    static let settle = 0.12        // first be on the button, then push
+    static let jump: Float = 0.12   // between two measurements: that was not the finger
+    static let blind = 0.3          // seconds without a distance: use the ring instead
+    static let grace = 0.12
+    static let median = 5           // measurements: takes the trembling out of the depth
+    static let deepFor = 3          // measurements in a row
+    static let moved: Float = 0.09  // radians: still the same place
+
+    var holdTime = 0.7
+
+    private var target: Int?
+    private var entered = 0.0
+    private var raw: [Float] = []
+    private var path: [(t: Double, d: Float)] = [] // steadied
+    private var jumps = 0
+    private var deep = 0
+    private var peak: Float?   // pressed by pushing: the furthest place since then
+    private var ringSpent = false // after a press the ring starts again only on another button
+    private var seenAt = -Double.infinity
+    private var holdFrom = 0.0
+    private var holdAt = Vec3(0, 0, -1)
+
+    /// target: the button under the finger. tip: its direction. distance: of the finger tip, if known.
+    mutating func update(t: Double, target: Int?, tip: Vec3, distance: Float?) -> Result {
+        if target != self.target {
+            self.target = target
+            entered = t
+            raw = []
+            path = []
+            jumps = 0
+            deep = 0
+            peak = nil
+            ringSpent = false
+            holdFrom = t
+            holdAt = tip
+        }
+        guard target != nil else { return Result() }
+
+        if let d = distance {
+            if let last = raw.last, abs(d - last) > Self.jump {
+                jumps += 1
+                if jumps < 3 { return Result(progress: 0, pressed: false, way: .push) }
+                raw = [] // it really is somewhere else now: start again, this is no press
+                path = []
+                peak = nil
+                entered = t
+            }
+            jumps = 0
+            deep = path.isEmpty ? 0 : deep
+            raw = Array((raw + [d]).suffix(Self.median))
+            path.append((t, raw.sorted()[raw.count / 2]))
+            path.removeAll { $0.t < t - Self.window }
+            seenAt = t
+            return push(t, now: path[path.count - 1].d)
+        }
+        if t - seenAt < Self.blind { return Result(progress: 0, pressed: false, way: .push) }
+        raw = []
+        path = []
+        peak = nil
+        return hold(t, tip)
+    }
+
+    private mutating func push(_ t: Double, now: Float) -> Result {
+        holdFrom = t
+        var result = Result(progress: 0, pressed: false, way: .push)
+        if let far = peak {
+            if now < far - Self.back { peak = nil; path = [(t, now)]; deep = 0 } else { peak = max(far, now) }
+            return result
+        }
+        let start = path.map(\.d).min() ?? now
+        let way = now - start
+        result.progress = min(1, max(0, way / Self.depth))
+        deep = way >= Self.depth ? deep + 1 : 0
+        if deep >= Self.deepFor, t - entered >= Self.settle {
+            peak = now
+            deep = 0
+            ringSpent = true
+            result.pressed = true
+        }
+        return result
+    }
+
+    private mutating func hold(_ t: Double, _ tip: Vec3) -> Result {
+        var result = Result(progress: 0, pressed: false, way: .hold)
+        if ringSpent { return result }
+        if length(tip - holdAt) > Self.moved { holdFrom = t; holdAt = tip }
+        let part = (t - holdFrom - Self.grace) / (holdTime - Self.grace)
+        result.progress = Float(min(1, max(0, part)))
+        if part >= 1 { result.pressed = true; ringSpent = true }
+        return result
+    }
+}
+
+/// The joints we need, in the picture (x already multiplied by its aspect, y down).
+struct HandShape {
+    var wrist: Vec2
+    var indexBase: Vec2
+    var indexJoint: Vec2 // the last one before the tip
+    var indexTip: Vec2
+    var middleBase: Vec2
+    var middleTip: Vec2
+
+    private func reach(_ tip: Vec2, _ base: Vec2) -> Float { length(tip - wrist) / max(1e-5, length(base - wrist)) }
+
+    /// The index finger alone is stretched out. already: do not let go at the first doubt.
+    /// eased: with the LiDAR a finger may point straight away from the camera and look shorter.
+    func points(already: Bool, eased: Bool) -> Bool {
+        let index = reach(indexTip, indexBase)
+        let ahead = index - reach(middleTip, middleBase)
+        let (long, more): (Float, Float) = eased ? (1.12, 0.15) : (1.27, 0.32)
+        return already ? index > long - 0.08 && ahead > more - 0.1 : index > long && ahead > more
+    }
+}
+
+/// Steady when the finger is still, quick when it moves (one-euro idea).
+struct SteadyDirection {
+    private(set) var value: Vec3?
+    private var time = 0.0
+
+    mutating func add(_ target: Vec3, _ t: Double) -> Vec3 {
+        defer { time = t }
+        guard let from = value, t - time < 0.35 else { value = target; return target }
+        let dt = Float(min(0.2, max(0.005, t - time)))
+        let speed = length(target - from) / dt
+        let k = 1 - exp(-2 * .pi * (1.6 + 5 * speed) * dt)
+        let next = normalize(from + (target - from) * k)
+        value = next
+        return next
+    }
+}
