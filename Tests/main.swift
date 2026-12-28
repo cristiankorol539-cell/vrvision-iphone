@@ -601,7 +601,7 @@ check("after a space the letters come back", typing.press(.space) == " " && typi
 if let device = MTLCreateSystemDefaultDevice() {
     do {
         let library = try device.makeLibrary(source: Shader.source, options: nil)
-        check("shader functions", Set(library.functionNames) == ["screenCorner", "picture", "pane", "cursor", "shots"])
+        check("shader functions", Set(library.functionNames) == ["screenCorner", "picture", "pane", "cursor", "shots", "haze"])
     } catch { check("shader: \(error)", false) }
 } else {
     print("no graphics here: the shader was not checked")
