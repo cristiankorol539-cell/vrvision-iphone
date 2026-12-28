@@ -14,7 +14,11 @@ xcodebuild -version
 echo "== Maths tests"
 xcrun swiftc -swift-version 5 -O Sources/Core/*.swift Tests/main.swift -o build/tests
 # A failed test still lets the app compile, so that one run shows every mistake.
-tests=ok; build/tests || tests=failed
+node Tests/lumix.mjs 18080 > build/lumix.log 2>&1 & camera=$! # a pretended Lumix
+sleep 2
+tests=ok; LUMIX=127.0.0.1:18080 build/tests || tests=failed
+kill $camera || true
+[ $tests = ok ] || cat build/lumix.log
 
 echo "== App"
 sdk=$(xcrun --sdk iphoneos --show-sdk-path)

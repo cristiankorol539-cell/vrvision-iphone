@@ -20,7 +20,7 @@ stamp boot; xcrun simctl boot "$phone"
 xcrun simctl bootstatus "$phone" -b
 stamp install; xcrun simctl install "$phone" "$app" || exit 1
 xcrun simctl privacy "$phone" grant microphone app.vrvision.goggles
-for name in warm call paint chat hold keyboard menu sites settings dark voice cinema game camera; do
+for name in warm call paint lumix chat hold keyboard menu sites settings dark voice cinema game camera; do
   if [ $name = call ]; then # a real call: Chrome plays the friend
     stamp call
     inbox=$(openssl rand -hex 16); secret=$(openssl rand -hex 16)
@@ -33,6 +33,11 @@ for name in warm call paint chat hold keyboard menu sites settings dark voice ci
     cat look/friend.log
     wait $friend
     continue
+  fi
+  if [ $name = lumix ]; then # a pretended camera that shows two older pictures
+    for one in warm paint; do sips -r 270 -z 360 640 -s format jpeg "look/app-$one.png" --out "build/$one.jpg" > /dev/null; done
+    node Tests/lumix.mjs 18080 build/warm.jpg build/paint.jpg > look/lumix.log 2>&1 &
+    export SIMCTL_CHILD_LUMIX=127.0.0.1:18080
   fi
   stamp $name; SIMCTL_CHILD_LOOK=$name xcrun simctl launch --terminate-running-process "$phone" app.vrvision.goggles
   case $name in warm) sleep 20;; page|walk|cinema|voice|keyboard) sleep 13;; *) sleep 8;; esac
