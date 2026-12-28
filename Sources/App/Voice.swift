@@ -78,6 +78,9 @@ final class Voice: NSObject, AVSpeechSynthesizerDelegate {
         runs = false
         speaker.stopSpeaking(at: .immediate)
         saying = nil
+        lock.lock()
+        deaf = false // stopped in the middle of a word
+        lock.unlock()
         renew()
         note("выключена")
         queue.async {
@@ -106,14 +109,14 @@ final class Voice: NSObject, AVSpeechSynthesizerDelegate {
         }
     }
 
-    /// The words so far are dealt with: from now on only new ones.
-    func renew() {
+    /// The words so far are dealt with: from now on only new ones. keep: the last second may hold the beginning of her name.
+    func renew(keep: Bool = false) {
         lock.lock()
         let ended = round, old = request
         round += 1
         request = nil
         beginning = false
-        latest.removeAll()
+        if !keep { latest.removeAll() }
         lock.unlock()
         old?.endAudio()
         queue.async {
@@ -202,6 +205,13 @@ final class Voice: NSObject, AVSpeechSynthesizerDelegate {
         engine = nil
         task?.cancel()
         task = nil
+        // The next microphone may speak another format.
+        lock.lock()
+        round += 1
+        request = nil
+        beginning = false
+        latest.removeAll()
+        lock.unlock()
     }
 
     /// Every bit of sound, on the microphone's own thread.

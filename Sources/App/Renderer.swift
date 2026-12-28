@@ -44,9 +44,17 @@ private final class TextureRing {
     }
 
     func fill(_ bytes: UnsafeRawPointer, rowBytes: Int) {
-        index = (index + 1) % textures.count
-        current.replace(region: MTLRegionMake2D(0, 0, current.width, current.height), mipmapLevel: 0, withBytes: bytes, bytesPerRow: rowBytes)
+        prepare(bytes, rowBytes: rowBytes)
+        advance()
     }
+
+    /// Fills the next one, beside the main thread; nobody looks at it before advance().
+    func prepare(_ bytes: UnsafeRawPointer, rowBytes: Int) {
+        let next = textures[(index + 1) % textures.count]
+        next.replace(region: MTLRegionMake2D(0, 0, next.width, next.height), mipmapLevel: 0, withBytes: bytes, bytesPerRow: rowBytes)
+    }
+
+    func advance() { index = (index + 1) % textures.count }
 }
 
 /// The drawn picture of one window.
@@ -81,7 +89,7 @@ final class Renderer: NSObject, MTKViewDelegate {
     private var checkedAt = 0.0
     private let cache: CVMetalTextureCache
     private var art: [Kind: PaneArt] = [:]
-    private let painter = DispatchQueue(label: "art", qos: .userInitiated)
+    private let painter = DispatchQueue(label: "art", qos: .userInitiated, autoreleaseFrequency: .workItem)
     private var depthTextures: TextureRing?
     private var depthTime = 0.0
     private let empty: MTLTexture
@@ -135,6 +143,7 @@ final class Renderer: NSObject, MTKViewDelegate {
         if now - checkedAt > 2 { // 120 pictures a second, but not in a phone that is already hot
             checkedAt = now
             let hot = ProcessInfo.processInfo.thermalState.rawValue >= ProcessInfo.ThermalState.serious.rawValue
+            world.cool(hot)
             let wanted = hot ? 60 : UIScreen.main.maximumFramesPerSecond
             if view.preferredFramesPerSecond != wanted { view.preferredFramesPerSecond = wanted }
         }
@@ -200,7 +209,7 @@ final class Renderer: NSObject, MTKViewDelegate {
         u.optics = SIMD4(layout.lens, parallax(plays ? 2 : touched.map { length($0.quad.centre) } ?? 1), layout.stereo ? settings.eyes / 2000 : 0, plays ? 1 : 0)
         u.sky = simd_float3x3(head)
         u.place = SIMD4(world.night, world.dusk, Float(now.truncatingRemainder(dividingBy: 1000)), 1.1)
-        u.dark = SIMD4(world.gain, world.gain > 1.6 ? 1 : 0, world.shapes, 0)
+        u.dark = SIMD4(world.gain, world.gain > 1.6 ? 1 : 0, world.shapes, plays ? 0 : world.glow?.lit ?? 0)
         if let pointer {
             let d = back.act(pointer.direction)
             if d.z < -0.1 { u.cursor = SIMD4(d.x / -d.z, d.y / -d.z, pointer.progress, 1) }
@@ -242,7 +251,7 @@ final class Renderer: NSObject, MTKViewDelegate {
             }
             encoder.setFragmentBytes(&w, length: MemoryLayout<PaneUniforms>.stride, index: 1)
             encoder.setFragmentTexture(drawing.textures.current, index: 0)
-            encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+            if quad.corners.contains(where: { back.act($0).z < 0 }) { encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3) } // not behind you
             if pane.kind.isPage {
                 let box = pane.kind.pageBox.insetBy(dx: Kind.frame, dy: Kind.frame)
                 let left = Float(box.minX / size.width), top = Float(box.minY / size.height)
@@ -250,12 +259,15 @@ final class Renderer: NSObject, MTKViewDelegate {
                 let c: Vec3 = quad.corner + quad.right * left + quad.down * top
                 let r: Vec3 = quad.right * wide, d: Vec3 = quad.down * high
                 // The page lies over everything, so it steps back behind a wall or a closer window.
-                let covered = world.hidden(pane.world, pose) || windows.contains { !$0.kind.isPage && $0.kind != .voice && length($0.quad.centre) < away && quad.hit($0.quad.centre) != nil }
+                let part = Quad(corner: c, right: r, down: d) // the keyboard may lie over the buttons
+                let covered = world.hidden(pane.world, pose) || windows.contains { !$0.kind.isPage && $0.kind != .voice && length($0.quad.centre) < away && ($0.kind == .keyboard ? part : quad).hit($0.quad.centre) != nil }
                 if !covered { page = ([c, c + r, c + r + d, c + d].map { back.act($0) }, away, soft, pane.kind.page) }
             }
         }
-        encoder.setRenderPipelineState(cursor)
-        encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+        if u.cursor.w > 0 {
+            encoder.setRenderPipelineState(cursor)
+            encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+        }
         encoder.endEncoding()
 
         let map = EyeMap(layout: layout, size: size, parallax: page.map { parallax($0.away) } ?? 0)
@@ -307,7 +319,7 @@ final class Renderer: NSObject, MTKViewDelegate {
             drawing.ready = false
             drawing.busy = false
             drawing.filled = true
-            drawing.textures.fill(bytes, rowBytes: drawing.canvas.bytesPerRow)
+            drawing.textures.advance()
             if let blit = commands.makeBlitCommandEncoder() {
                 blit.generateMipmaps(for: drawing.textures.current)
                 blit.endEncoding()
@@ -322,6 +334,7 @@ final class Renderer: NSObject, MTKViewDelegate {
             UIGraphicsPushContext(drawing.canvas)
             Panel.draw(look)
             UIGraphicsPopContext()
+            drawing.textures.prepare(bytes, rowBytes: drawing.canvas.bytesPerRow)
             DispatchQueue.main.async { drawing.ready = true }
         }
     }

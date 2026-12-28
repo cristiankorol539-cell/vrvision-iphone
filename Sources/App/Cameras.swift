@@ -242,6 +242,7 @@ final class Cameras: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, AVC
             let error = note.userInfo?[AVCaptureSessionErrorKey] as? NSError
             self?.control.async {
                 guard let self, self.session === made else { return }
+                if error?.code == AVError.Code.mediaServicesWereReset.rawValue { made.startRunning(); return } // not the camera's fault
                 self.notes.append("\(plan.rawValue): \(error?.localizedDescription ?? "камера остановилась")")
                 self.next()
             }

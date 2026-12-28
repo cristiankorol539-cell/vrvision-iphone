@@ -46,7 +46,7 @@ final class World {
     static let sizes: [(name: String, larger: Float)] = [("Как в жизни", 1), ("Крупнее", 1.15), ("Ещё крупнее", 1.3)]
     private static let big: Set<Kind> = [.web, .phone, .settings, .binoculars, .game, .camera] // the menu moves down for them
 
-    private static let passing: Set<Kind> = [.menu, .binoculars, .game, .camera, .voice] // not worth remembering for the next time
+    private static let passing: Set<Kind> = [.menu, .binoculars, .game, .camera, .voice, .keyboard] // not worth remembering for the next time
 
     let settings: Settings
     let motion = Motion()
@@ -54,13 +54,13 @@ final class World {
     private let room = Room()
     private var latestPose: (time: Double, pose: Pose)?
     private var here = Vec3(repeating: 0) // the head, when the finger was seen
-    private var held: (kind: Kind, grab: Grab, hands: Int, seen: Double, docked: Bool)?
+    private var held: (kind: Kind, grab: Grab, hands: Int, seen: Double, docked: Bool, all: Double, past: [(t: Double, goal: Quad, docked: Bool)])?
     private var openAt = -Double.infinity
     private var closedTimes = 0
     private var empty = (at: Vec3(0, 0, -1), since: 0.0)
     private let cameras = Cameras()
     private let finder = HandFinder()
-    private let handQueue = DispatchQueue(label: "hands", qos: .userInitiated)
+    private let handQueue = DispatchQueue(label: "hands", qos: .userInitiated, autoreleaseFrequency: .workItem)
     private let wallQueue = DispatchQueue(label: "wall", qos: .utility)
     private let recorder = Recorder()
     private let darkroom = Darkroom() // only for the hand
@@ -71,6 +71,7 @@ final class World {
     private var latestCloser: CameraFrame?
     private var latestDepth: DepthFrame?
     private var handBusy = false
+    private var warm = false // the phone is hot: half as many looks at the hand are enough
     private var handSeen = 0.0, handLooked = 0.0 // without a hand there is no need to look at every picture
     private var wallAt = 0.0
     private var levels: [Float] = [], levelsAt = 0.0, lighter: Float = 1
@@ -85,6 +86,8 @@ final class World {
     private var swipe = Swipe()
     private var swipes = 0, strangers = 0
     private var swipedAt = -Double.infinity, quietUntil = -Double.infinity
+    private var spent: Vec3? // things have changed under the finger: it must move on before it can press again
+    private var lastKey: Int? // the same letter twice takes longer
     private var falling: (t: Double, from: Vec3, at: Vec2)?
     private var emptySeen = 0.0
     private var tickAt = 0.0, lookAt = 0.0
@@ -138,6 +141,13 @@ final class World {
     private var calls = 0, orders = 0, misses = 0
     private var riddles: [String] = [] // what she did not understand
 
+    // The keyboard
+    private var keyboard = Keyboard(latin: UserDefaults.standard.bool(forKey: "latin"))
+    private var field: Field?     // where the letters go
+    private var fieldAt = 0.0
+    private var menuWaits = false // it comes back after the writing
+    private var again = 0         // the same key, pressed on and on
+
     private var started = CACurrentMediaTime()
     private var drawn = 0, looks = 0, fingers = 0, measured = 0, pushes = 0, holds = 0
     private var closest = Float.infinity
@@ -160,6 +170,12 @@ final class World {
 
     func start() {
         started = CACurrentMediaTime()
+        Web.shared.onField = { [weak self] found, touched in
+            guard let self else { return }
+            self.field = found
+            if touched, found != nil, !self.isOpen(.keyboard) { self.open(.keyboard); self.quietUntil = CACurrentMediaTime() + 0.6 }
+            self.lookAt = 0
+        }
         voice.onWords = { [weak self] text in self?.ear.hear(text, CACurrentMediaTime()) }
         voice.onSpoken = { [weak self] in
             guard let self, self.waits else { return }
@@ -227,7 +243,9 @@ final class World {
         if plays { gallery.stop(); keepBest() }
         Sounds.alarm(false)
         recorder.stop()
+        if attentive { attentive = false; Web.shared.hush(false) } // or the film would stay without sound
         voice.stop()
+        Web.shared.onField = nil
         // The big screen of a film is no place to remember.
         if inRoom { if cinema == nil { room.save(kept, again: true) { [room] in room.stop() } } else { room.stop() } }
         cameras.stop()
@@ -248,14 +266,15 @@ final class World {
     private func take(_ frame: CameraFrame) {
         lock.lock()
         latestFrame = frame
-        let free = !handBusy && (frame.time - handSeen < 3 || frame.time - handLooked > 0.06)
+        let pause = frame.time - handSeen < 3 ? (warm ? 0.03 : 0) : (warm ? 0.12 : 0.06)
+        let free = !handBusy && frame.time - handLooked > pause
         if free { handLooked = frame.time }
         if free { handBusy = true }
         let measure = frame.time - levelsAt > 0.2
         if measure { levelsAt = frame.time }
         lock.unlock()
         if measure {
-            let found = Self.light(frame.pixels)
+            let found = Self.light(frame.pixels).sorted() // only once: it is sorted again for every picture
             lock.lock()
             levels = found
             lock.unlock()
@@ -263,6 +282,8 @@ final class World {
         if free { handQueue.async { self.look(at: frame) } }
         recorder.take(frame)
     }
+
+    func cool(_ hot: Bool) { lock.lock(); warm = hot; lock.unlock() }
 
     /// How light it is, at a thousand places of the picture.
     private static func light(_ pixels: CVPixelBuffer) -> [Float] {
@@ -370,12 +391,13 @@ final class World {
         } else if hold(grips, open, t) { over = nil; fingerAt = t; quietUntil = t + 0.6; return }
         guard let tip, points else {
             if let tip {
-                aim = Pointer(direction: tip, progress: 0, points: false)
+                let doubt = t - fingerAt <= 0.3 && aim?.points == true // one picture without a finger: the ring must not flicker
+                aim = Pointer(direction: tip, progress: doubt ? aim!.progress : 0, points: doubt)
                 // In a quick movement the finger is hard to recognise: a swipe goes on all the same.
                 if swipe.moving { flick(steady.add(tip, t), head, t, onPage: false) }
             }
             if t - fingerAt > 0.3 {
-                if tip == nil { aim = nil }
+                if tip == nil { aim = nil; spent = nil }
                 over = nil
                 fingerDistance = nil
                 _ = press.update(t: t, target: nil, tip: Vec3(0, 0, -1), distance: nil)
@@ -411,31 +433,40 @@ final class World {
             break // the window behind it is covered
         }
         flick(direction, head, t, onPage: page)
-        if swipe.moving || t < quietUntil { target = nil } // the finger is only passing, or a window has just changed under it
+        if let at = spent, length(direction - at) > 0.045 { spent = nil }
+        if swipe.moving || t < quietUntil || spent != nil { target = nil } // the finger is only passing, or a window has just changed under it
         let action = target.flatMap { target in panes.first { $0.kind == target.kind }?.look.elements[target.element].action }
         let number = target.map { $0.kind.rawValue * 1000 + $0.element }
         // On a page the finger also rests before a flick, and after one: a tap there takes a little longer.
         let after = t - swipedAt
-        press.holdTime = Self.speeds[speed].seconds + (after < 3 ? 0.8 : page ? 0.25 : 0)
-        let result = press.update(t: t, target: number, tip: direction, distance: after < 1 ? nil : distance, repeats: action?.repeats ?? false)
+        let types = target?.kind == .keyboard
+        if number != nil, number != lastKey { lastKey = nil }
+        // Shorter than half a second, and the letter beside it gets written.
+        press.holdTime = types ? (lastKey == nil ? 0.25 + Self.speeds[speed].seconds / 2 : 1) : Self.speeds[speed].seconds + (after < 3 ? 0.8 : page ? 0.25 : 0)
+        if target == nil || over == nil || over! != target! { again = 0 }
+        else if again > 0, action == .key(.erase) { press.holdTime = again > 1 ? 0.25 : 0.6 }
+        let result = press.update(t: t, target: number, tip: direction, distance: after < 1 || types ? nil : distance, repeats: action?.repeats ?? false)
         if let target, over == nil || over! != target {
-            if !page { Sounds.touch() }
+            if !page, target.kind != .keyboard { Sounds.touch() }
             over = target
         } else if target == nil { over = nil }
         aim = Pointer(direction: direction, progress: max(result.progress, window || plays ? 0 : callMenu(direction, t)), points: true, ready: page && swipe.ready(t))
         if window || plays { empty = (direction, t) }
         if result.pressed, let action, let target {
+            again += 1
             if result.way == .push { pushes += 1 } else { holds += 1 }
             Sounds.press()
             if glow?.kind == target.kind { glow?.flash = 1 }
             lookAt = 0
             run(action, on: target.kind, direction, t)
+            if types { lastKey = number } else if page || quietUntil > t { spent = direction }
         }
     }
 
     /// A flick over a page scrolls it.
     private func flick(_ direction: Vec3, _ head: Pose, _ t: Double, onPage: Bool) {
-        guard let pane = panes.first(where: { $0.kind.isPage }) else { return }
+        // Hands move quickly while you write, too.
+        guard !isOpen(.keyboard), let pane = panes.first(where: { $0.kind.isPage }) else { return }
         let right = normalize(pane.quad.right), up = -normalize(pane.quad.down), seen = head.turn.inverse.act(direction)
         let place = Vec2(dot(direction, right), dot(direction, up)), view = Vec2(seen.x, seen.y) / max(0.2, -seen.z)
         guard let way = swipe.update(t, place: place, view: view, onPage: onPage) else { return }
@@ -517,7 +548,7 @@ final class World {
         empty.since = t + 3
         Sounds.press()
         if let index = panes.firstIndex(where: { $0.kind == .menu }) {
-            put(index, home(.menu, up: panes.contains { Self.big.contains($0.kind) } ? -44 : nil))
+            put(index, place(for: .menu))
             panes[index].bornAt = CACurrentMediaTime()
         } else { open(.menu) }
         return 0
@@ -529,10 +560,17 @@ final class World {
         closedTimes = grips.isEmpty ? 0 : closedTimes + 1
         if var h = held, let index = panes.firstIndex(where: { $0.kind == h.kind }) {
             if grips.isEmpty {
-                if t - h.seen > (open ? 0.12 : 0.5) { letGo(index, h.docked) }
+                if t - h.seen > (open ? 0.12 : 0.5) {
+                    // The opening fingers pull the window along: back to where it was just before.
+                    if open, let calm = h.past.last(where: { h.seen - $0.t >= 0.1 }), calm.docked == h.docked,
+                       length(normalize(calm.goal.centre - here) - normalize(panes[index].goal.centre - here)) < 0.05 { panes[index].goal = calm.goal }
+                    letGo(index, h.docked)
+                }
                 return true
             }
             h.seen = t
+            // The second hand is often not seen for a moment: wait for it, or the size would jump.
+            if grips.count >= h.hands { h.all = t } else if t - h.all < 0.2 { held = h; return true }
             if grips.count != h.hands {
                 h.grab = Grab(grips, window: panes[index].quad.moved(by: -here))
                 h.hands = grips.count
@@ -550,6 +588,8 @@ final class World {
             panes[index].locked = docked
             if docked != h.docked { lookAt = 0; if docked { Sounds.press() } else { Sounds.touch() } }
             h.docked = docked
+            h.past.append((t: t, goal: panes[index].goal, docked: docked))
+            h.past.removeAll { t - $0.t > 0.3 }
             held = h
             aim = Pointer(direction: grips[0].direction, progress: 0, points: true)
             return true
@@ -561,7 +601,7 @@ final class World {
         panes[index].goal = panes[index].quad // from where you see it
         moving = nil
         lookAt = 0
-        held = (panes[index].kind, Grab(grips, window: panes[index].quad.moved(by: -here)), grips.count, t, false)
+        held = (panes[index].kind, Grab(grips, window: panes[index].quad.moved(by: -here)), grips.count, t, false, t, [])
         lock.lock()
         holding = true
         lock.unlock()
@@ -747,6 +787,21 @@ final class World {
         case .touch:
             guard let index, let place = panes[index].quad.moved(by: -here).hit(direction), let at = kind.onPage(place) else { return }
             Web.shared.touch(at)
+        case .key(let key): write(key, t)
+        }
+    }
+
+    private func write(_ key: Key, _ t: Double) {
+        let latin = keyboard.isLatin, text = keyboard.press(key)
+        if keyboard.isLatin != latin { UserDefaults.standard.set(!latin, forKey: "latin") }
+        fieldAt = t
+        switch key {
+        case .erase: Web.shared.erase()
+        case .enter, .hide:
+            let search = field?.search == true
+            if key == .enter { Web.shared.enter() }
+            if key == .hide || search { close(.keyboard); quietUntil = t + 0.8 }
+        default: if let text { Web.shared.write(text) }
         }
     }
 
@@ -777,7 +832,7 @@ final class World {
                 answer(event, now)
             } else if ear.isLong, !ear.attentive(now) { // a film, or people talking: forget it
                 ear.clear()
-                voice.renew()
+                voice.renew(keep: true)
             }
         }
         let called = voice.runs && ear.attentive(now)
@@ -798,7 +853,7 @@ final class World {
             return
         }
         if text != shown { shown = text; lookAt = 0 }
-        let place = home(.voice), eye = pose(at: now).place
+        let place = home(.voice, up: isOpen(.keyboard) ? -12 : nil), eye = pose(at: now).place
         guard let index = at else { panes.append(Pane(.voice, place, look(.voice))); return }
         if length(normalize(place.centre - eye) - normalize(panes[index].goal.centre - eye)) > 0.12 || length(place.centre - panes[index].goal.centre) > 0.15 { panes[index].goal = place }
     }
@@ -831,7 +886,12 @@ final class World {
             Sounds.press()
             quietUntil = max(quietUntil, now + 0.8) // windows change under a finger that points somewhere
             here = pose(at: now).place
-            for wish in wishes { fulfil(wish, CACurrentMediaTime()) }
+            // The list that is being looked for is not there yet: nothing to choose from.
+            let finds = wishes.contains { if case .find = $0 { return true }; return false }
+            for wish in wishes {
+                if finds, case .pick = wish { continue }
+                fulfil(wish, CACurrentMediaTime())
+            }
             lookAt = 0
         }
     }
@@ -848,7 +908,7 @@ final class World {
         let there = isOpen(kind)
         if let site, Web.shared.site != site || !there { run(.site(site), on: .menu, Vec3(0, 0, -1), CACurrentMediaTime()) } else if !there { open(kind) }
         guard there, kind != .web || cinema == nil, let index = panes.firstIndex(where: { $0.kind == kind }) else { return }
-        put(index, home(kind, up: kind == .menu && panes.contains { Self.big.contains($0.kind) } ? -44 : nil))
+        put(index, place(for: kind))
         panes[index].bornAt = CACurrentMediaTime()
     }
 
@@ -867,6 +927,7 @@ final class World {
         }
         switch wish {
         case .open(let thing):
+            if thing == .keyboard, !panes.contains(where: { $0.kind.isPage }) { reply("Сначала открой страницу"); return }
             show(thing.kind, thing.site)
             tell(thing.site.map { "Открываю \($0.title)" } ?? "Готово")
         case .shut(let thing):
@@ -908,6 +969,12 @@ final class World {
             guard let site = thing.site else { return }
             if Web.shared.site != site || !isOpen(site.kind) { show(site.kind, site) } // one that hangs on the wall stays there
             tell(Web.shared.find(text, in: site) ? "Ищу: \(text)" : "Открываю \(site.title)", 4)
+        case .write(let text):
+            page {
+                Web.shared.write(text) { [weak self] found in
+                    if found == nil { self?.reply("Сначала нажми на поле, куда писать") } else { self?.tell("Пишу: \(text)", 4) }
+                }
+            }
         case .volume: reply("Громкость меняют кнопки на телефоне")
         case .timer(let seconds):
             stopTimer()
@@ -951,7 +1018,7 @@ final class World {
 
     /// A screen of more than three metres over the lake, and nothing else in the way.
     private func startCinema() {
-        for kind in [Kind.settings, .game, .camera, .binoculars] where panes.contains(where: { $0.kind == kind }) { close(kind) }
+        for kind in [Kind.settings, .game, .camera, .binoculars, .keyboard] where panes.contains(where: { $0.kind == kind }) { close(kind) }
         guard let index = panes.firstIndex(where: { $0.kind == .web }) else { return }
         letGoOfAll()
         cinema = (panes[index].goal, panes[index].locked, around)
@@ -978,7 +1045,14 @@ final class World {
     }
 
     func open(_ kind: Kind) {
-        panes.append(Pane(kind, home(kind), look(kind)))
+        if kind == .keyboard { // it takes the menu's place
+            field = nil
+            fieldAt = 0
+            swipe = Swipe()
+            menuWaits = isOpen(.menu)
+            if menuWaits { close(.menu) }
+        }
+        panes.append(Pane(kind, place(for: kind), look(kind)))
         settle(panes.count - 1)
         if kind == .binoculars { cameras.closer(true) }
         if kind.isPage { Web.shared.wake() }
@@ -992,7 +1066,11 @@ final class World {
         if kind == .web { endCinema() }
         if let index = panes.firstIndex(where: { $0.kind == kind }) { loosen(index); panes.remove(at: index) }
         if kind == .binoculars { cameras.closer(false) }
-        if kind.isPage { Web.shared.pause() }
+        if kind.isPage {
+            Web.shared.pause()
+            if isOpen(.keyboard) { close(.keyboard) }
+        }
+        if kind == .keyboard, menuWaits { menuWaits = false; if !isOpen(.menu) { open(.menu) } }
         if kind == .timer, timer.ringing { stopTimer(); timer.left = 300 }
         if kind == .game, plays { gallery.stop(); keepBest() }
         if kind == .camera { photoAt = nil; if filmFrom != nil { recorder.stop(); filmFrom = nil } }
@@ -1005,18 +1083,30 @@ final class World {
     private func gather() {
         endCinema()
         letGoOfAll()
-        let big = panes.contains { Self.big.contains($0.kind) }
         for index in panes.indices where panes[index].kind != .voice {
-            let kind = panes[index].kind
-            put(index, kind == .menu && big ? home(.menu, up: -44) : home(kind))
+            put(index, place(for: panes[index].kind))
             panes[index].bornAt = CACurrentMediaTime()
         }
     }
 
-    private func home(_ kind: Kind, up: Float? = nil) -> Quad {
-        let head = pose(at: CACurrentMediaTime()), look = head.turn.act(Vec3(0, 0, -1))
-        let yaw = atan2(-look.x, -look.z) + kind.home.left * .pi / 180
-        let pitch = (up ?? kind.home.up) * .pi / 180
+    /// Where it belongs, with everything else that is open now.
+    private func place(for kind: Kind) -> Quad {
+        if kind == .menu, panes.contains(where: { Self.big.contains($0.kind) }) { return home(.menu, up: -44) }
+        guard kind == .keyboard, let page = panes.first(where: { $0.kind.isPage }) else { return home(kind) }
+        // Right under the page and closer than it, over its buttons: you see at once what you write.
+        let head = pose(at: CACurrentMediaTime()), quad = page.goal.moved(by: -head.place), usual = kind.home
+        let edge = quad.corner + quad.right / 2 + quad.down * Float(page.kind.pageBox.height / page.kind.size.height)
+        let half = atan(usual.width / kind.aspect / 2 / usual.away), up = (asin(normalize(edge).y) - half) * 180 / .pi - 1
+        let ahead = head.turn.act(Vec3(0, 0, -1)), seen = dot(normalize(quad.centre), ahead) > 0.7
+        return home(kind, up: min(-12, max(-38, up)), ahead: seen ? quad.centre : nil)
+    }
+
+    private func home(_ kind: Kind, up: Float? = nil, ahead: Vec3? = nil) -> Quad {
+        let head = pose(at: CACurrentMediaTime()), look = ahead ?? head.turn.act(Vec3(0, 0, -1))
+        // The phone reaches further down: these stand beside it then.
+        let beside = [Kind.binoculars, .game, .camera].contains(kind) && isOpen(.phone)
+        let yaw = atan2(-look.x, -look.z) + (beside ? -27 : kind.home.left) * .pi / 180
+        let pitch = (up ?? (beside ? -8 : kind.home.up)) * .pi / 180
         let direction = Vec3(-sin(yaw) * cos(pitch), sin(pitch), -cos(yaw) * cos(pitch))
         return .facing(direction, distance: kind.home.away, width: kind.home.width, aspect: kind.aspect).moved(by: head.place)
     }
@@ -1053,6 +1143,7 @@ final class World {
             if now >= at { photoAt = nil; saving = "Сохраняю…"; recorder.photo(); Sounds.picture(); lookAt = 0 }
         }
         listen(now)
+        if now - fieldAt > 0.7, isOpen(.keyboard) { fieldAt = now; Web.shared.askField() } // the page may change it, too
         guard now - lookAt > 0.1 else { return } // clocks and words do not need every picture
         lookAt = now
         for index in panes.indices { panes[index].look = look(panes[index].kind) }
@@ -1142,14 +1233,14 @@ final class World {
             look.lines = [
                 Line(text: "VR Vision", box: CGRect(x: 56, y: 34, width: 600, height: 80), size: 58, bold: true),
                 Line(text: Self.clock.string(from: Date()), box: CGRect(x: 1040, y: 34, width: 200, height: 80), size: 58, bold: true),
-                Line(text: voice.runs ? "Скажи «Байра, открой ютуб» или наведи палец на кнопку и держи" : "Кнопка: наведи палец и держи. Окно: возьми щипком, как планшет", box: CGRect(x: 36, y: 708, width: 1208, height: 44), size: 29, alpha: 0.85, centred: true),
+                Line(text: voice.runs ? "Скажи «Байра, открой ютуб» или наведи палец на кнопку и держи" : "Кнопка: наведи палец и держи. Окно: возьми щипком, как планшет", box: CGRect(x: 36, y: 706, width: 1208, height: 46), size: 34, alpha: 0.9, centred: true),
             ]
             row(122, 150, Site.allCases.map { tile($0) })
             row(288, 150, [
                 button(.open(.game), "Тир", "target", note: gallery.best > 0 ? "Рекорд \(gallery.best)" : isOpen(.game), colour: 0xB3261E),
                 button(.open(.camera), "Камера", "camera.viewfinder", note: filmFrom != nil ? "Снимаю" : isOpen(.camera), colour: 0x6B4FBB),
                 button(.open(.binoculars), "Бинокль", "binoculars.fill", note: isOpen(.binoculars), colour: 0x178F86),
-                button(.open(.timer), "Таймер", "timer", note: timer.endAt != nil ? clockText : isOpen(.timer), colour: 0xE07B18),
+                button(.open(.timer), "Таймер", "timer", note: timer.endAt != nil ? clockText : isOpen(.timer), colour: 0xC96A10),
             ])
             row(454, 150, [
                 button(.around, "Окружение", around == 2 ? "moon.stars.fill" : "mountain.2.fill", note: Self.arounds[around], on: around > 0, colour: around > 0 ? 0x2B4C9B : 0),
@@ -1164,7 +1255,7 @@ final class World {
         case .timer:
             look.alarm = timer.ringing
             look.lines = [Line(text: timer.ringing ? "Время!" : clockText, box: CGRect(x: 0, y: 40, width: size.width, height: 210), size: 168, bold: true, centred: true)]
-            row(270, 130, [button(.addMinute(-1), "−1"), button(.addMinute(1), "+1"), button(.addMinute(5), "+5"), button(.resetTimer, "Сброс")])
+            row(270, 130, [button(.addMinute(-1), "−1 мин"), button(.addMinute(1), "+1 мин"), button(.addMinute(5), "+5 мин"), button(.resetTimer, "Сброс")])
             let title = timer.ringing ? "Стоп" : timer.endAt != nil ? "Пауза" : "Старт"
             row(424, 130, [button(.runTimer, title, timer.endAt == nil && !timer.ringing ? "play.fill" : "pause.fill", colour: 0x2B9E4F, works: timer.ringing || timer.endAt != nil || timer.left > 0)])
         case .binoculars:
@@ -1177,7 +1268,7 @@ final class World {
             let now = CACurrentMediaTime()
             func number(_ text: String, _ title: String, _ x: CGFloat) {
                 look.lines.append(Line(text: text, box: CGRect(x: x, y: 24, width: 300, height: 130), size: 104, bold: true, centred: true))
-                look.lines.append(Line(text: title, box: CGRect(x: x, y: 150, width: 300, height: 44), size: 30, alpha: 0.8, centred: true))
+                look.lines.append(Line(text: title, box: CGRect(x: x, y: 150, width: 300, height: 48), size: 36, alpha: 0.85, centred: true))
             }
             number("\(gallery.score)", gallery.streak > 1 ? "Очки · серия \(gallery.streak)" : "Очки", 36)
             if plays { number("\(Int(gallery.left(now).rounded(.up)))", "Секунд", 350) }
@@ -1186,7 +1277,7 @@ final class World {
             number("\(gallery.best)", "Рекорд", 664)
             if plays { row(212, 130, [button(.shoot, "Хватит", "stop.fill", colour: 0x5C6472)]) }
             else { row(212, 130, [button(.shoot, gallery.shots > 0 ? "Ещё раз" : "Начать", "target", colour: 0xB3261E)]) }
-            look.lines.append(Line(text: "Наведи палец на мишень и резко дёрни руку вверх, как от отдачи", box: CGRect(x: 20, y: 362, width: 960, height: 44), size: 29, alpha: 0.85, centred: true))
+            look.lines.append(Line(text: "Целься пальцем и резко дёрни руку вверх", box: CGRect(x: 20, y: 358, width: 960, height: 50), size: 38, alpha: 0.9, centred: true))
         case .camera:
             let now = CACurrentMediaTime()
             var photo = button(.photo, "Фото", "camera.fill", note: "Через 3 секунды", colour: 0x6B4FBB)
@@ -1201,7 +1292,7 @@ final class World {
                 film = button(.film, String(format: "%d:%02d", seconds / 60, seconds % 60), "stop.fill", note: "Остановить", colour: 0xD9302C)
             }
             row(40, 200, [photo, film])
-            look.lines = [Line(text: saving ?? "Снимается комната, без окон", box: CGRect(x: 20, y: 268, width: 960, height: 50), size: 32, alpha: 0.85, centred: true)]
+            look.lines = [Line(text: saving ?? "Снимается комната, без окон", box: CGRect(x: 20, y: 268, width: 960, height: 50), size: 36, alpha: 0.9, centred: true)]
         case .settings:
             look.lines = [
                 Line(text: "Настройки", box: CGRect(x: 56, y: 34, width: 700, height: 80), size: 58, bold: true),
@@ -1211,11 +1302,29 @@ final class World {
                 button(.speed, "Нажатие", "hand.point.up.left.fill", note: Self.speeds[speed].name),
                 button(.larger, "Картинка", "plus.magnifyingglass", note: inRoom ? Self.sizes[self.size].name : "Только в комнате", works: inRoom),
                 button(.voice, "Байра", "waveform", note: !Voice.allowed ? "Нет доступа" : listens ? "Слушает" : "Выключена", on: voice.runs),
-                button(.colours, "Глубина", "cube.transparent", note: hasLidar ? (colours ? "Включены" : "Выключены") : "Нужен лидар", on: colours, works: hasLidar),
+                button(.colours, "Глубина", "cube.transparent", note: hasLidar ? (colours ? "Включена" : "Выключена") : "Нужен лидар", on: colours, works: hasLidar),
             ])
         case .voice:
-            let text = shown.count > 46 ? "…" + shown.suffix(45) : shown
-            look.lines = [Line(text: text, box: CGRect(x: 20, y: 38, width: 960, height: 60), size: 40, bold: true, centred: true)]
+            let long = shown.count > 40, text = shown.count > 76 ? "…" + shown.suffix(75) : shown
+            look.lines = [Line(text: text, box: CGRect(x: 20, y: long ? 18 : 38, width: 960, height: long ? 96 : 60), size: long ? 36 : 40, bold: true, centred: true)]
+        case .keyboard:
+            let text = field?.shown ?? "", hint = field == nil ? "Нажми на поле на странице" : field!.hint.isEmpty ? "Пиши сюда" : field!.hint
+            look.lines = [Line(text: text.isEmpty ? hint : (text.count > 38 ? "…" + text.suffix(37) : text) + (field == nil ? "" : "|"),
+                               box: CGRect(x: 52, y: 22, width: size.width - 104, height: 80), size: 52, bold: true, alpha: text.isEmpty ? 0.55 : 1)]
+            look.elements = keyboard.keys.map { one in
+                var made = Element(action: .key(one.key), box: one.box)
+                switch one.key {
+                case .text(let letter): made.title = letter.uppercased(); made.letter = true // like on every keyboard: easier to read
+                case .space: made.title = "Пробел"
+                case .erase: made.symbol = "delete.left.fill"; made.letter = true
+                case .enter: made.title = field?.search == true ? "Найти" : "Ввод"; made.symbol = field?.search == true ? "magnifyingglass" : "return"; made.colour = 0x2F6FDE
+                case .shift: made.symbol = keyboard.capital ? "shift.fill" : "shift"; made.on = keyboard.capital; made.letter = true
+                case .language: made.title = keyboard.isLatin ? "РУ" : "EN"
+                case .signs: made.title = keyboard.page == .signs ? (keyboard.isLatin ? "ABC" : "АБВ") : "123"
+                case .hide: made.symbol = "keyboard.chevron.compact.down"; made.letter = true
+                }
+                return made
+            }
         case .web, .phone:
             let box = kind.pageBox, cells = kind.cells
             let cell = CGSize(width: box.width / CGFloat(cells.columns), height: box.height / CGFloat(cells.rows))
@@ -1225,7 +1334,7 @@ final class World {
                 keys.append(button(.web(.on10), "", "goforward.10"))
                 keys.insert(button(.cinema, "Кино", on: cinema != nil), at: 0)
             }
-            keys += [button(.web(.up), "", "arrow.up"), button(.web(.down), "", "arrow.down"), button(.web(.home), "", "house.fill")]
+            keys += [button(.web(.up), "", "arrow.up"), button(.web(.down), "", "arrow.down"), button(.open(.keyboard), "", "keyboard"), button(.web(.home), "", "house.fill")]
             row(box.maxY + 18, kind == .web ? 116 : 104, keys)
             for y in 0..<cells.rows {
                 for x in 0..<cells.columns {
@@ -1234,7 +1343,7 @@ final class World {
                 }
             }
         }
-        if kind != .menu, kind != .voice { look.elements += Panel.bar(kind, hasWall: hasLidar, moving: moving?.kind == kind) }
+        if ![.menu, .voice, .keyboard].contains(kind) { look.elements += Panel.bar(kind, hasWall: hasLidar, moving: moving?.kind == kind) }
         look.held = held?.kind == kind || moving?.kind == kind
         look.locked = panes.first { $0.kind == kind }?.locked ?? false
         return look
@@ -1268,13 +1377,29 @@ final class World {
     private func rehearse() {
         let wanted = ProcessInfo.processInfo.environment["LOOK"] ?? "menu"
         DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [self] in
-            if let kind = ["youtube": Kind.web, "page": .phone, "timer": .timer, "binoculars": .binoculars, "settings": .settings, "walk": .web, "cinema": .web, "game": .game, "camera": .camera][wanted] {
+            if let kind = ["youtube": Kind.web, "page": .phone, "timer": .timer, "binoculars": .binoculars, "settings": .settings, "walk": .web, "cinema": .web, "keyboard": .web, "game": .game, "camera": .camera][wanted] {
                 if kind.isPage { run(.site(kind == .phone ? .tiktok : .youtube), on: .menu, Vec3(0, 0, -1), 0) } else { open(kind) }
             }
             if ["page", "cinema"].contains(wanted) {
                 Web.shared.view.loadHTMLString("<body style='margin:0;background:#063;color:#fff;font:40px sans-serif'><div style='position:absolute;inset:0;border:14px solid #fc0'></div><p style='text-align:center;margin-top:150px'>PAGE <span id=n>0</span></p><script>setInterval(()=>n.textContent++,100)</script>", baseURL: nil)
             }
             if wanted == "voice" { fulfil(.find("рик и морти", .youtube), CACurrentMediaTime()); words.until += 60 }
+            if wanted == "keyboard" { // three kinds of fields: what stands in them afterwards shows whether writing works
+                let box = "position:absolute;box-sizing:border-box;border:2px solid #888;border-radius:12px;padding:10px;font:26px sans-serif;"
+                Web.shared.view.loadHTMLString("""
+                <body style='margin:0;background:#fff'><textarea style='\(box)left:20px;top:20px;width:330px;height:110px'></textarea>
+                <div contenteditable style='\(box)left:370px;top:20px;width:330px;height:110px'></div>
+                <form onsubmit='n.textContent+=" sent "+q.value;return false'><input id=q type=search placeholder='Поиск' style='\(box)left:20px;top:160px;width:680px;height:60px'></form>
+                <p id=n style='\(box)border:0;left:20px;top:240px;width:680px'></p>
+                <script>['focusin','beforeinput','input'].forEach(w=>document.addEventListener(w,e=>{n.textContent+=' '+w[0]+(e.data||'').length}))</script>
+                """, baseURL: nil)
+                let steps: [() -> Void] = [
+                    { Web.shared.touch(Vec2(0.25, 0.18)) }, { Web.shared.write("Привет 👋") }, { Web.shared.erase() }, { Web.shared.write("мир") },
+                    { Web.shared.touch(Vec2(0.75, 0.18)) }, { Web.shared.write("Телеграмм") }, { Web.shared.erase() },
+                    { Web.shared.touch(Vec2(0.5, 0.47)) }, { Web.shared.write("кизару") }, { Web.shared.enter() },
+                ]
+                for (number, step) in steps.enumerated() { DispatchQueue.main.asyncAfter(deadline: .now() + 1.5 + Double(number) * 0.5, execute: step) }
+            }
             if wanted == "sky" { around = 2 }
             if wanted == "cinema" { startCinema(); around = 2 }
             if wanted == "game" { play(CACurrentMediaTime()) }
@@ -1299,9 +1424,10 @@ final class World {
                     lock.unlock()
                     return
                 }
-                if wanted == "menu", let target = pane.look.elements[safe: 1]?.box { // rests on a button
+                if wanted == "keyboard", pane.kind != .keyboard { return }
+                if ["menu", "keyboard"].contains(wanted), let target = pane.look.elements[safe: wanted == "menu" ? 1 : 22]?.box { // rests on a button
                     let x = Float(target.midX / pane.kind.size.width), y = Float(target.midY / pane.kind.size.height)
-                    handle(CACurrentMediaTime(), tip: normalize(pane.quad.corner + pane.quad.right * x + pane.quad.down * y), points: t.truncatingRemainder(dividingBy: 1) < 0.55, distance: nil, took: 0)
+                    handle(CACurrentMediaTime(), tip: normalize(pane.quad.corner + pane.quad.right * x + pane.quad.down * y), points: t.truncatingRemainder(dividingBy: 1) < (wanted == "menu" ? 0.55 : 0.35), distance: nil, took: 0)
                     return
                 }
                 if wanted == "hold" {
@@ -1360,6 +1486,7 @@ private extension Thing {
         case .binoculars: return .binoculars
         case .timer: return .timer
         case .settings: return .settings
+        case .keyboard: return .keyboard
         case .youtube, .tiktok, .instagram, .telegram: return site?.kind ?? .web
         }
     }

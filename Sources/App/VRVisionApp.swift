@@ -75,6 +75,13 @@ struct StartView: View {
                     Text("\(Phone.name) · \(hasLidar ? "лидар есть" : "лидара нет")")
                         .foregroundStyle(hasLidar ? Color.green : Color.secondary)
                 }
+                Button(action: open) {
+                    Text("Начать").font(.title2.bold()).frame(maxWidth: .infinity).padding(.vertical, 8)
+                }
+                .buttonStyle(.borderedProminent)
+                if refused {
+                    Text("Нет доступа к камере. Включи его: Настройки → VR Vision → Камера.").foregroundStyle(.orange)
+                }
 
                 if Room.works {
                     Picker("Окна", selection: $inRoom) {
@@ -102,10 +109,6 @@ struct StartView: View {
                 Toggle("Два глаза (для очков)", isOn: $twoEyes)
                 Stepper("Между глазами: \(eyes.formatted(.number.precision(.fractionLength(0...1)))) мм", value: $eyes, in: 54...74, step: 0.5)
 
-                Button(action: open) {
-                    Text("Начать").font(.title2.bold()).frame(maxWidth: .infinity).padding(.vertical, 8)
-                }
-                .buttonStyle(.borderedProminent)
                 Text("Как нажимать: наведи указательный палец на кнопку и держи, пока она не заполнится синим. С лидаром быстрее: ткни в неё, как в настоящую.")
                     .font(.callout)
                 Text("Как взять окно: сожми на нём большой и указательный пальцы и веди. Рука дальше: окно дальше, двумя руками: больше или меньше. У стены оно само прилипнет, разожми пальцы.")
@@ -120,9 +123,6 @@ struct StartView: View {
                 }
                 .buttonStyle(.bordered)
                 Text("Войди тут один раз, с клавиатурой. В очках откроется та же страница.").font(.footnote).foregroundStyle(.secondary)
-                if refused {
-                    Text("Нет доступа к камере. Включи его: Настройки → VR Vision → Камера.").foregroundStyle(.orange)
-                }
 
                 if !report.isEmpty {
                     Divider()

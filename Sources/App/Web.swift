@@ -18,15 +18,46 @@ enum Site: Int, CaseIterable, Identifiable {
     }
 }
 
+/// The text field on the page that is in use. Of a password only the length is known.
+struct Field: Equatable {
+    var text: String, hint: String
+    var secret: Bool, search: Bool
+    var count: Int
+
+    var shown: String { secret ? String(repeating: "•", count: count) : text }
+
+    /// answer: what PageScript.keys tells, as JSON.
+    init?(_ answer: Any?) {
+        guard let text = answer as? String, let all = try? JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any], all["field"] as? Bool == true else { return nil }
+        let written = all["text"] as? String ?? ""
+        self.text = written
+        hint = all["hint"] as? String ?? ""
+        secret = all["secret"] as? Bool ?? false
+        search = all["search"] as? Bool ?? false
+        count = all["count"] as? Int ?? written.count
+    }
+}
+
+/// In the goggles nothing of the system's keyboard may appear: it would lie over both eyes.
+final class PageView: WKWebView {
+    var inGoggles = false
+    var refuses = false // it came all the same
+
+    override var inputAccessoryView: UIView? { inGoggles ? nil : super.inputAccessoryView }
+    override func becomeFirstResponder() -> Bool { inGoggles && refuses ? false : super.becomeFirstResponder() }
+}
+
 /// The browser of the page window. There is one for the whole app, so what you opened and
 /// where you signed in on the phone's screen is still there in the goggles.
 final class Web: NSObject, WKNavigationDelegate, WKUIDelegate {
     static let shared = Web()
 
-    let view: WKWebView
+    let view: PageView
     private(set) var site = Site(rawValue: UserDefaults.standard.integer(forKey: "site")) ?? .youtube
     private var left: [Site: URL] = [:] // where you were
     private var diedAt = -Double.infinity
+    /// touched: the finger has just chosen it.
+    var onField: ((_ field: Field?, _ touched: Bool) -> Void)?
 
     private override init() {
         let setup = WKWebViewConfiguration()
@@ -36,13 +67,20 @@ final class Web: NSObject, WKNavigationDelegate, WKUIDelegate {
         // A film that takes the whole phone screen would be useless in the goggles.
         let stay = "HTMLVideoElement.prototype.webkitEnterFullscreen = function() {}; HTMLVideoElement.prototype.webkitEnterFullScreen = function() {};"
         setup.userContentController.addUserScript(WKUserScript(source: stay, injectionTime: .atDocumentStart, forMainFrameOnly: false))
-        view = WKWebView(frame: CGRect(origin: .zero, size: Kind.web.page), configuration: setup)
+        view = PageView(frame: CGRect(origin: .zero, size: Kind.web.page), configuration: setup)
         super.init()
         view.navigationDelegate = self
         view.uiDelegate = self
         view.isOpaque = false
         view.backgroundColor = .black
         view.scrollView.contentInsetAdjustmentBehavior = .never
+        NotificationCenter.default.addObserver(self, selector: #selector(systemKeyboard(_:)), name: UIResponder.keyboardWillShowNotification, object: nil)
+    }
+
+    @objc private func systemKeyboard(_ note: Notification) {
+        guard view.inGoggles, !view.refuses, let frame = (note.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? NSValue)?.cgRectValue, frame.height > 20 else { return }
+        view.refuses = true
+        view.endEditing(true)
     }
 
     func wake() {
@@ -128,16 +166,35 @@ final class Web: NSObject, WKNavigationDelegate, WKUIDelegate {
     /// place: 0...1 in the page.
     func touch(_ place: Vec2) {
         let at = spot(place)
-        script("""
-        (function(x,y){
-          var e=document.elementFromPoint(x,y); if(!e) return;
-          var o={bubbles:true,cancelable:true,composed:true,clientX:x,clientY:y,view:window};
-          ['pointerdown','mousedown','pointerup','mouseup','click'].forEach(function(n){
-            e.dispatchEvent(n[0]=='p' ? new PointerEvent(n,o) : new MouseEvent(n,o)); });
-        })(\(at.x),\(at.y))
-        """)
+        keys("touch(\(at.x),\(at.y))") { [weak self] field in
+            if field != nil { self?.onField?(field, true); return }
+            for wait in [0.35, 1.0] { // a sign may open the search a moment later
+                DispatchQueue.main.asyncAfter(deadline: .now() + wait) {
+                    self?.keys("opened()") { if $0 != nil { self?.onField?($0, true) } }
+                }
+            }
+        }
     }
 
+    // MARK: Writing
+
+    func askField() { keys("field()") { [weak self] in self?.onField?($0, false) } }
+    func erase() { keys("erase()") { [weak self] in self?.onField?($0, false) } }
+    func enter() { keys("enter()") { [weak self] in self?.onField?($0, false) } }
+
+    /// done: nil when there is no field to write in.
+    func write(_ text: String, done: ((Field?) -> Void)? = nil) {
+        guard let data = try? JSONEncoder().encode([text]), let safe = String(data: data, encoding: .utf8) else { return }
+        keys("type(\(safe)[0])") { [weak self] in
+            self?.onField?($0, false)
+            done?($0)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) { self?.askField() } // some pages take a moment
+        }
+    }
+
+    private func keys(_ what: String, _ done: @escaping (Field?) -> Void) {
+        view.evaluateJavaScript("\(PageScript.keys).\(what)") { answer, _ in done(Field(answer)) }
+    }
     private func spot(_ place: Vec2) -> (x: Double, y: Double) {
         let x = Double(min(0.98, max(0.02, place.x))), y = Double(min(0.98, max(0.02, place.y)))
         return (x * Double(view.bounds.width), y * Double(view.bounds.height))
@@ -177,6 +234,8 @@ struct WebPage: UIViewRepresentable {
     func makeUIView(context: Context) -> UIView {
         let holder = UIView()
         let page = Web.shared.view
+        page.inGoggles = false
+        page.refuses = false
         page.layer.transform = CATransform3DIdentity
         page.frame = holder.bounds
         page.autoresizingMask = [.flexibleWidth, .flexibleHeight]
@@ -222,6 +281,8 @@ final class WebStage: UIView {
 
     func takePage() {
         let web = Web.shared.view
+        web.endEditing(true)
+        web.inGoggles = true
         web.autoresizingMask = []
         web.layer.transform = CATransform3DIdentity
         web.frame = CGRect(origin: .zero, size: page)
@@ -234,6 +295,13 @@ final class WebStage: UIView {
         page = size
         holder.bounds = CGRect(origin: .zero, size: size)
         Web.shared.view.frame = CGRect(origin: .zero, size: size)
+    }
+
+    private static func inside(_ p: Vec2, _ corners: [Vec2]) -> Bool {
+        corners.indices.allSatisfy { index in
+            let a = corners[index], side = corners[(index + 1) % corners.count] - a, way = p - a
+            return side.x * way.y - side.y * way.x >= 0
+        }
     }
 
     /// corners: of the page, in view space (top left, then clockwise). finger: where it points and how full its ring is.
@@ -263,7 +331,7 @@ final class WebStage: UIView {
             copies.instanceCount = map.layout.stereo ? 2 : 1
             copies.instanceTransform = CATransform3DMakeTranslation(other, 0, 0)
         }
-        if let tip, let at = map.place(tip) {
+        if let tip, let at = map.place(tip), Self.inside(at, places) { // elsewhere the picture under the page has its own
             finger.isHidden = false
             finger.position = CGPoint(x: CGFloat(at.x), y: CGFloat(at.y))
             let size = 1 + CGFloat(progress) * 0.7

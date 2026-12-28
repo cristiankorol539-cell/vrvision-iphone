@@ -8,7 +8,7 @@ final class Recorder {
     /// Called on the main thread when something is saved, or not.
     var onDone: ((Bool) -> Void)?
 
-    private let queue = DispatchQueue(label: "recorder", qos: .userInitiated)
+    private let queue = DispatchQueue(label: "recorder", qos: .userInitiated, autoreleaseFrequency: .workItem)
     private let lock = NSLock()
     private var wantsPhoto = false
     private var films = false
@@ -116,6 +116,13 @@ final class Recorder {
             made.startSession(atSourceTime: at)
             writer = made
             input = track
+        }
+        if writer?.status == .failed { // the disk is full: say it now, not when the film is over
+            lock.lock()
+            films = false
+            lock.unlock()
+            finish()
+            return
         }
         guard input?.isReadyForMoreMediaData == true else { return }
         var picture = pixels

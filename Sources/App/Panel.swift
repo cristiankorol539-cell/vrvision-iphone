@@ -4,6 +4,7 @@ import UIKit
 enum Kind: Int, CaseIterable {
     case menu, web, timer, binoculars, settings, phone, game, camera // the numbers are saved: new ones go to the end
     case voice // what Bayra hears and answers: a line that nobody can touch
+    case keyboard
 
     var size: CGSize {
         switch self {
@@ -16,6 +17,7 @@ enum Kind: Int, CaseIterable {
         case .game: return CGSize(width: 1000, height: 560)
         case .camera: return CGSize(width: 1000, height: 500)
         case .voice: return CGSize(width: 1000, height: 130)
+        case .keyboard: return Keyboard.size
         }
     }
 
@@ -44,11 +46,12 @@ enum Kind: Int, CaseIterable {
         case .menu: return (0.72, 0.95, 0, -6)
         case .web: return (0.95, 1.15, 0, 4)
         case .phone: return (0.38, 1.0, 0, 2)
-        case .timer: return (0.46, 0.95, 34, 0)
+        case .timer: return (0.46, 0.95, 37, 0)
         case .binoculars: return (0.5, 0.95, 0, -24)
         case .settings: return (0.72, 0.95, 0, -4)
         case .game, .camera: return (0.5, 0.95, 0, -24)
         case .voice: return (0.42, 0.85, 0, -23)
+        case .keyboard: return (0.76, 0.8, 0, -18)
         }
     }
 }
@@ -61,11 +64,11 @@ enum Action: Hashable {
     case zoom(Int)
     case speed, colours, larger, around, night, cinema, voice
     case shoot, photo, film
-    case web(WebAction), touch(Int)
+    case web(WebAction), touch(Int), key(Key)
 
     var repeats: Bool {
         switch self {
-        case .smaller, .bigger, .addMinute, .zoom, .web(.up), .web(.down), .web(.back10), .web(.on10): return true
+        case .smaller, .bigger, .addMinute, .zoom, .web(.up), .web(.down), .web(.back10), .web(.on10), .key(.erase), .key(.space), .key(.text): return true
         default: return false
         }
     }
@@ -81,6 +84,7 @@ struct Element: Equatable {
     var on = false
     var colour: UInt32 = 0 // 0 = plain glass
     var hidden = false     // only a place that can be touched
+    var letter = false     // a key: its sign fills it
 }
 
 struct Line: Equatable {
@@ -109,7 +113,7 @@ enum Panel {
     /// kept: the button the finger was on. At its edge a trembling finger must not jump to the next one.
     static func element(at place: Vec2, in look: Look, kept: Int?) -> Int? {
         let point = CGPoint(x: CGFloat(place.x) * look.kind.size.width, y: CGFloat(place.y) * look.kind.size.height)
-        if let kept, look.elements.indices.contains(kept), look.elements[kept].works, gap(look.elements[kept].box) < 20 { return kept }
+        if let kept, look.elements.indices.contains(kept), look.elements[kept].works, gap(look.elements[kept].box) < (look.kind == .keyboard ? 8 : 20) { return kept }
         // A little beside the button still counts: nobody points to the millimetre.
         func gap(_ box: CGRect) -> CGFloat {
             hypot(max(box.minX - point.x, 0, point.x - box.maxX), max(box.minY - point.y, 0, point.y - box.maxY))
@@ -142,7 +146,7 @@ enum Panel {
 
     static func draw(_ look: Look) {
         let all = CGRect(origin: .zero, size: look.kind.size)
-        (look.alarm ? UIColor(red: 0.75, green: 0.25, blue: 0.05, alpha: 0.92) : UIColor(white: 0.12, alpha: 0.5)).setFill()
+        (look.alarm ? UIColor(red: 0.75, green: 0.25, blue: 0.05, alpha: 0.92) : UIColor(white: 0.1, alpha: 0.65)).setFill() // readable in front of a white wall, too
         let shape = UIBezierPath(roundedRect: all.insetBy(dx: 2, dy: 2), cornerRadius: 54)
         shape.fill()
         (look.held ? (look.locked ? UIColor.systemGreen : UIColor(red: 0.3, green: 0.72, blue: 1, alpha: 1)) : UIColor(white: 1, alpha: 0.22)).setStroke()
@@ -173,31 +177,24 @@ enum Panel {
         shape.fill()
 
         let ink = UIColor(white: 1, alpha: element.works ? 1 : 0.35)
-        if box.height > 140, box.height <= 170 { // the menu: a sign, its name, and what is going on
-            symbol(element.symbol, at: CGPoint(x: box.midX, y: box.minY + box.height * 0.33), size: box.height * 0.32, colour: ink)
-            write(element.title, in: CGRect(x: box.minX, y: box.minY + box.height * 0.57, width: box.width, height: 46), size: 34, weight: .bold, colour: ink, alignment: .center)
+        if box.height > 140 { // a tile: a sign, its name, and what is going on
+            let height = box.height, tall = height > 170, low = element.note.isEmpty ? height * 0.08 : 0
+            symbol(element.symbol, at: CGPoint(x: box.midX, y: box.minY + height * 0.27 + low), size: height * 0.28, colour: ink)
+            write(element.title, in: CGRect(x: box.minX, y: box.minY + height * 0.43 + low, width: box.width, height: 54), size: tall ? 40 : 34, weight: .bold, colour: ink, alignment: .center)
             if !element.note.isEmpty {
-                write(element.note, in: CGRect(x: box.minX, y: box.minY + box.height * 0.8, width: box.width, height: 30), size: 23, weight: .medium, colour: ink.withAlphaComponent(0.8), alignment: .center)
+                let usual: CGFloat = tall ? 32 : 30, wide = (element.note as NSString).size(withAttributes: [.font: UIFont.systemFont(ofSize: usual, weight: .medium)]).width
+                write(element.note, in: CGRect(x: box.minX, y: box.minY + height * 0.71, width: box.width, height: 42), size: min(usual, usual * (box.width - 16) / max(1, wide)), weight: .medium, colour: ink, alignment: .center)
             }
             return
         }
-        let tall = box.height > 170
-        if tall {
-            symbol(element.symbol, at: CGPoint(x: box.midX, y: box.minY + box.height * 0.36), size: box.height * 0.3, colour: ink)
-            write(element.title, in: CGRect(x: box.minX, y: box.maxY - box.height * 0.37, width: box.width, height: 60), size: 40, weight: .bold, colour: ink, alignment: .center)
-            if !element.note.isEmpty {
-                write(element.note, in: CGRect(x: box.minX, y: box.maxY - box.height * 0.17, width: box.width, height: 44), size: 28, weight: .medium, colour: ink.withAlphaComponent(0.75), alignment: .center)
-            }
-            return
-        }
-        var textSize = min(40, box.height * 0.4)
+        var textSize = element.letter ? box.height * 0.62 : min(40, box.height * 0.4)
         let title = element.title as NSString
         var width = title.length == 0 ? 0 : title.size(withAttributes: [.font: UIFont.systemFont(ofSize: textSize, weight: .bold)]).width
         var gap: CGFloat = width > 0 && !element.symbol.isEmpty ? 14 : 0
         // In a narrow button everything becomes a little smaller.
-        let fits = min(1, (box.width - 36) / max(1, width + gap + (element.symbol.isEmpty ? 0 : textSize)))
+        let fits = min(1, (box.width - 22) / max(1, width + gap + (element.symbol.isEmpty ? 0 : textSize)))
         textSize *= fits; width *= fits; gap *= fits
-        let picture: CGFloat = element.symbol.isEmpty ? 0 : textSize
+        let picture: CGFloat = element.symbol.isEmpty ? 0 : width == 0 ? min(58, box.height * 0.5) : textSize
         var x = box.midX - (width + picture + gap) / 2
         let lift: CGFloat = element.note.isEmpty ? 0 : 16
         if picture > 0 {

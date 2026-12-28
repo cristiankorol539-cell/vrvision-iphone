@@ -33,7 +33,7 @@ final class Room: NSObject, ARSessionDelegate {
     var onNew: (() -> Void)?         // it is not found: everything starts afresh
 
     private let session = ARSession()
-    private let queue = DispatchQueue(label: "room", qos: .userInteractive)
+    private let queue = DispatchQueue(label: "room", qos: .userInteractive, autoreleaseFrequency: .workItem)
     private let lock = NSLock()
     private var anchors: [UUID: simd_float4x4] = [:]
     private var pins: [UUID: ARAnchor] = [:]
@@ -71,6 +71,7 @@ final class Room: NSObject, ARSessionDelegate {
     private func run(_ map: ARWorldMap?) {
         let way = ARWorldTrackingConfiguration()
         way.worldAlignment = .gravity
+        way.isLightEstimationEnabled = false // nobody asks for it
         if depth, Self.hasDepth { way.frameSemantics = .sceneDepth }
         way.initialWorldMap = map
         searching = map == nil ? nil : ProcessInfo.processInfo.systemUptime
@@ -142,6 +143,8 @@ final class Room: NSObject, ARSessionDelegate {
                 then() // the camera may rest now, the file can wait
                 // Packing the map takes a moment: not on a thread that draws.
                 disk.async { [self] in
+                    // Places of windows that are gone would pile up in the file.
+                    map?.anchors.removeAll { one in one.name == "window" && !kept.contains { $0.anchor == one.identifier } }
                     if let map, let data = try? NSKeyedArchiver.archivedData(withRootObject: map, requiringSecureCoding: true),
                        let list = try? JSONEncoder().encode(kept),
                        (try? data.write(to: Self.mapFile, options: .atomic)) != nil,
