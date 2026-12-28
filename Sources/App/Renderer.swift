@@ -325,7 +325,7 @@ final class Renderer: NSObject, MTKViewDelegate {
             u.show.x = 1
             drew.picture = frame.time
         }
-        let seen = world.shown
+        let seen = world.wholeDepth
         var memory = [SIMD4<Float>](repeating: .zero, count: 13), album = noAlbum, beside = empty // how the room looks in the light
         if let seen, let ready = depthTexture(seen) {
             if let known = world.memory(from: world.pose(at: seen.time), pose, began) {

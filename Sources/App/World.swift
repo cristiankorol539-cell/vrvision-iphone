@@ -220,7 +220,7 @@ final class World {
     var closer: CameraFrame? { lock.lock(); defer { lock.unlock() }; return latestCloser }
     var depth: DepthFrame? { lock.lock(); defer { lock.unlock() }; return latestDepth }
     /// Only to look at, never to measure a finger.
-    var shown: DepthFrame? { lock.lock(); defer { lock.unlock() }; return latestWhole ?? latestDepth }
+    var wholeDepth: DepthFrame? { lock.lock(); defer { lock.unlock() }; return latestWhole ?? latestDepth }
     var hasLidar: Bool { inRoom ? Room.hasDepth && settings.choice != .off : plan?.hasLidar == true }
     /// How much bigger than in life everything looks. The 1x camera sees less than the eye: bigger, it fills more of the view.
     var larger: Float { inRoom ? Self.sizes[size].larger : 1 }
