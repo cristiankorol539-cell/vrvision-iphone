@@ -104,6 +104,10 @@ final class Web: NSObject, WKNavigationDelegate, WKUIDelegate {
         let setup = WKWebViewConfiguration()
         setup.allowsInlineMediaPlayback = true
         setup.mediaTypesRequiringUserActionForPlayback = []
+        // Films without "playsinline" shall stay in the page too. Not in Apple's papers, so only if this iOS has it.
+        if setup.responds(to: NSSelectorFromString("_setInlineMediaPlaybackRequiresPlaysInlineAttribute:")) {
+            setup.setValue(false, forKey: "inlineMediaPlaybackRequiresPlaysInlineAttribute")
+        }
         let version = UIDevice.current.systemVersion.split(separator: ".").prefix(2).joined(separator: ".")
         setup.applicationNameForUserAgent = "Version/\(version) Mobile/15E148 Safari/604.1"
         view = PageView(frame: CGRect(origin: .zero, size: Kind.web.page), configuration: setup)
@@ -115,6 +119,13 @@ final class Web: NSObject, WKNavigationDelegate, WKUIDelegate {
         view.backgroundColor = .black
         view.scrollView.contentInsetAdjustmentBehavior = .never
         NotificationCenter.default.addObserver(self, selector: #selector(systemKeyboard(_:)), name: UIResponder.keyboardWillShowNotification, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(windowCame(_:)), name: UIWindow.didBecomeVisibleNotification, object: nil)
+    }
+
+    /// The system's own player opens in a window of its own, over both eyes: send the film back into the page.
+    @objc private func windowCame(_ note: Notification) {
+        guard view.inGoggles, let came = note.object as? UIWindow, came !== view.window else { return }
+        for one in [view, popup] { one?.closeAllMediaPresentations(completionHandler: {}) }
     }
 
     @objc private func systemKeyboard(_ note: Notification) {
@@ -126,9 +137,7 @@ final class Web: NSObject, WKNavigationDelegate, WKUIDelegate {
     private func prepare() {
         let scripts = view.configuration.userContentController
         scripts.removeAllUserScripts()
-        // A film that takes the whole phone screen would be useless in the goggles.
-        let stay = "HTMLVideoElement.prototype.webkitEnterFullscreen = function() {}; HTMLVideoElement.prototype.webkitEnterFullScreen = function() {};"
-        scripts.addUserScript(WKUserScript(source: stay, injectionTime: .atDocumentStart, forMainFrameOnly: false))
+        scripts.addUserScript(WKUserScript(source: PageScript.stay, injectionTime: .atDocumentStart, forMainFrameOnly: false))
         // iOS lets only real browsers use passkeys. A site that believes in them would offer a way in that always fails: it shall ask for the password.
         let noKeys = """
         (function(){
