@@ -26,6 +26,8 @@
   #log p { margin: 0; max-width: 80%; padding: 9px 13px; border-radius: 16px; background: #262b33; align-self: flex-start; overflow-wrap: anywhere; white-space: pre-wrap; }
   #log p.mine { background: #1f6feb; align-self: flex-end; }
   #log p.mine.wait { opacity: .6; }
+  #log p img { display: block; max-width: 100%; max-height: 46dvh; border-radius: 10px; }
+  #log p img.whole { position: fixed; inset: 0; width: 100%; height: 100%; max-height: none; object-fit: contain; background: #000; border-radius: 0; z-index: 5; }
   #log p.note { background: none; color: #aeb6c2; align-self: center; text-align: center; max-width: 100%; }
   .row { display: flex; gap: 8px; padding: 8px max(12px, env(safe-area-inset-right)) 8px max(12px, env(safe-area-inset-left)); align-items: center; }
   form.row { padding-bottom: max(10px, env(safe-area-inset-bottom)); }
@@ -61,7 +63,7 @@
   <button id="flip" hidden>Другая камера</button>
   <button id="mic" hidden>Микрофон</button>
 </div>
-<form class="row" id="form"><input id="write" autocomplete="off" enterkeyhint="send" placeholder="Сообщение" maxlength="2000"><button class="send">Отправить</button></form>
+<form class="row" id="form"><button type="button" id="photo">Фото</button><input id="file" type="file" accept="image/*" hidden><input id="write" autocomplete="off" enterkeyhint="send" placeholder="Сообщение" maxlength="2000"><button class="send">Отправить</button></form>
 
 <div id="seen" hidden>
   <div class="eye"><video muted playsinline autoplay></video></div>
@@ -183,6 +185,61 @@ const outbox = {
   done(id) { this.all = this.all.filter((m) => m.id !== id); this.save(); },
 };
 
+// ---- Photos. One message of a data channel must stay small, so a photo goes in pieces.
+const pieces = (id, t, data) => {
+  const size = 48000, all = Math.ceil(data.length / size);
+  return Array.from({ length: all }, (_, n) => ({ k: 'piece', id, t, n, all, data: data.slice(n * size, (n + 1) * size) }));
+};
+function collector(done) {
+  let box = null;
+  return (m) => {
+    if (typeof m.id !== 'string' || typeof m.data !== 'string' || !(m.all > 0 && m.all <= 300)) return;
+    if (m.n === 0) box = { id: m.id, parts: [] };
+    if (!box || box.id !== m.id || m.n !== box.parts.length) { box = null; return; } // a piece is missing: it is sent again next time
+    box.parts.push(m.data);
+    if (box.parts.length < m.all) return;
+    const data = box.parts.join('');
+    box = null;
+    if (/^[A-Za-z0-9+/=]+$/.test(data)) done({ id: m.id, t: m.t, data });
+  };
+}
+// They are too big for the small storage where the words lie.
+const photos = {
+  near: new Map(), base: null,
+  open() {
+    return this.base ??= new Promise((ok) => {
+      try {
+        const r = indexedDB.open('vrvision', 1);
+        r.onupgradeneeded = () => r.result.createObjectStore('photos');
+        r.onsuccess = () => ok(r.result);
+        r.onerror = () => ok(null);
+      } catch { ok(null); }
+    });
+  },
+  async put(id, data) { this.near.set(id, data); try { (await this.open())?.transaction('photos', 'readwrite').objectStore('photos').put(data, id); } catch {} },
+  async get(id) {
+    if (this.near.has(id)) return this.near.get(id);
+    const base = await this.open();
+    return base ? new Promise((ok) => { const r = base.transaction('photos').objectStore('photos').get(id); r.onsuccess = () => ok(r.result ?? null); r.onerror = () => ok(null); }) : null;
+  },
+  async tidy(known) { // those whose message is gone
+    try { const store = (await this.open())?.transaction('photos', 'readwrite').objectStore('photos'); const r = store?.getAllKeys(); if (r) r.onsuccess = () => { for (const id of r.result) if (!known.has(id)) store.delete(id); }; } catch {}
+  },
+};
+async function smaller(file) {
+  const picture = await createImageBitmap(file, { imageOrientation: 'from-image' }), part = Math.min(1, 1600 / Math.max(picture.width, picture.height));
+  const canvas = document.createElement('canvas');
+  canvas.width = Math.round(picture.width * part); canvas.height = Math.round(picture.height * part);
+  canvas.getContext('2d').drawImage(picture, 0, 0, canvas.width, canvas.height);
+  return canvas.toDataURL('image/jpeg', 0.86).split(',')[1];
+}
+function shown(data) { // a picture that fills the screen when it is touched
+  const image = new Image();
+  image.src = 'data:image/jpeg;base64,' + data;
+  image.onclick = () => image.classList.toggle('whole');
+  return image;
+}
+
 async function awake() { try { await navigator.wakeLock?.request('screen'); } catch {} }
 function refused(e) {
   return e?.name === 'NotAllowedError' ? 'Доступ запрещён. Разреши камеру и микрофон для этой страницы в настройках браузера.'
@@ -198,7 +255,7 @@ if (guest) friend(hash.slice(0, 32), hash.slice(32)); else if (inApp) app(); els
 // ==================================================================== The friend
 async function friend(inbox, secret) {
   const key = await lock(secret), hostId = 'vrvision-' + inbox;
-  let now = null, talk = 'no', mine = null, side = 'user', waiting = null, busy = false, shown = new Set(), who = kept('vrvision-host') ?? 'VR Vision', faults = 0;
+  let now = null, talk = 'no', mine = null, side = 'user', waiting = null, busy = false, here = new Set(), who = kept('vrvision-host') ?? 'VR Vision', faults = 0;
   const log = JSON.parse(kept('vrvision-log') ?? '[]');
   $('name').textContent = who;
 
@@ -206,13 +263,15 @@ async function friend(inbox, secret) {
   function draw(m) {
     let p = document.getElementById('m' + m.id);
     if (!p) { p = document.createElement('p'); p.id = 'm' + m.id; $('log').append(p); }
-    p.textContent = m.text;
+    if (!m.photo) p.textContent = m.text;
+    else if (!p.firstChild) photos.get(m.id).then((data) => { if (p.firstChild) return; if (data) p.append(shown(data)); else p.textContent = m.text; $('log').scrollTop = $('log').scrollHeight; });
     p.className = m.note ? 'note' : m.mine ? 'mine' + (m.wait ? ' wait' : '') : '';
     $('log').scrollTop = $('log').scrollHeight;
   }
   function note(text) { draw({ id: 'n' + random(4), text, note: true }); }
-  function remember(m) { log.push(m); shown.add(m.id); keep('vrvision-log', JSON.stringify(log.slice(-200))); draw(m); }
-  for (const m of log) { shown.add(m.id); draw(m); }
+  function remember(m) { log.push(m); here.add(m.id); keep('vrvision-log', JSON.stringify(log.slice(-200))); draw(m); }
+  for (const m of log) { here.add(m.id); draw(m); }
+  photos.tidy(new Set(here));
   if (!log.length) note('Здесь можно писать и звонить. Всё идёт напрямую и зашифровано, посередине ничего не хранится.');
 
   $('form').onsubmit = (e) => {
@@ -225,6 +284,29 @@ async function friend(inbox, secret) {
     outbox.add({ id: m.id, text, t: m.t });
     if (!now?.say({ k: 'text', id: m.id, text, t: m.t })) note('Отправится, когда он откроет приложение.');
   };
+
+  $('photo').onclick = () => $('file').click();
+  $('file').onchange = async () => {
+    const file = $('file').files[0];
+    $('file').value = '';
+    if (!file) return;
+    let data;
+    try { data = await smaller(file); } catch { note('Это фото не открылось. Попробуй другое.'); return; }
+    const m = { id: random(8), text: 'Фото', photo: true, t: Date.now(), mine: true, wait: true };
+    await photos.put(m.id, data);
+    remember(m);
+    outbox.add({ id: m.id, t: m.t, photo: true });
+    if (now?.live) for (const piece of pieces(m.id, m.t, data)) now?.say(piece);
+    else note('Отправится, когда он откроет приложение.');
+  };
+  const photo = collector(async (m) => {
+    now?.say({ k: 'ack', id: m.id });
+    if (here.has(m.id)) return;
+    here.add(m.id);
+    await photos.put(m.id, m.data);
+    remember({ id: m.id, text: 'Фото', photo: true, t: m.t, mine: false });
+    beep();
+  });
 
   function buttons() {
     $('call').textContent = talk === 'no' ? 'Позвонить с камерой' : talk === 'in' ? 'Ответить с камерой' : talk === 'out' ? 'Отменить' : 'Завершить';
@@ -351,7 +433,13 @@ async function friend(inbox, secret) {
       if (now !== one) return;
       state(talk === 'on' ? 'Идёт звонок' : 'В сети', true);
       one.say({ k: 'hi', talk });
-      for (const m of outbox.all) one.say({ k: 'text', ...m });
+      (async () => {
+        for (const m of [...outbox.all]) {
+          if (!m.photo) { one.say({ k: 'text', ...m }); continue; }
+          const data = await photos.get(m.id);
+          if (data) for (const piece of pieces(m.id, m.t, data)) one.say(piece); else outbox.done(m.id);
+        }
+      })();
       if (talk === 'out') one.say({ k: 'ring' });
     },
     word(m) {
@@ -361,8 +449,9 @@ async function friend(inbox, secret) {
       }
       if (m.k === 'text' && typeof m.text === 'string' && typeof m.id === 'string') {
         now?.say({ k: 'ack', id: m.id });
-        if (!shown.has(m.id)) { remember({ id: m.id, text: m.text.slice(0, 4000), t: m.t, mine: false }); beep(); }
+        if (!here.has(m.id)) { remember({ id: m.id, text: m.text.slice(0, 4000), t: m.t, mine: false }); beep(); }
       }
+      if (m.k === 'piece') photo(m);
       if (m.k === 'ack') { outbox.done(m.id); const old = log.find((x) => x.id === m.id); if (old) { old.wait = false; keep('vrvision-log', JSON.stringify(log.slice(-200))); draw(old); } }
       if (m.k === 'ring') {
         if (talk === 'out') { now?.say({ k: 'accept' }); begin(); return; }
@@ -519,6 +608,7 @@ function host(tell) {
   async function answer(m) {
     for (const [secret, f] of friends) {
       if (!(await signed(f.key, 'offer', m.payload))) continue;
+      const photo = collector((p) => { to(secret, { k: 'ack', id: p.id }); tell({ k: 'photo', friend: secret, id: p.id, t: Number(p.t) || Date.now(), data: p.data }); });
       const one = connect({
         open(o) {
           if (f.one !== o) return;
@@ -526,7 +616,7 @@ function host(tell) {
           tell({ k: 'online', friend: secret, on: true });
           if (talk === 'out' && partner === secret) o.say({ k: 'ring' });
         },
-        word(w) { word(secret, w); },
+        word(w) { if (w.k === 'piece') photo(w); else word(secret, w); },
         track(track, o) { if (track.kind === 'video') o.seen = track; else o.heard = track; },
         lost(o) {
           if (f.one !== o) return;
@@ -586,14 +676,15 @@ function host(tell) {
       for (const secret of list) if (!friends.has(secret)) friends.set(secret, { key: await lock(secret), one: null });
     },
     // A relay for networks that let nobody through. It is enough if one side has it.
-  relay(urls, username, credential) {
-    ICE.iceServers.length = 1;
-    const list = urls.split(/[\s,]+/).filter((u) => /^turns?:[^\s]+$/.test(u));
-    if (!list.length) return;
-    const relay = { urls: list, username, credential };
-    try { new RTCPeerConnection({ iceServers: [relay] }).close(); ICE.iceServers.push(relay); } catch {} // mistyped: as if there were none
-  },
-  rename(who) { name = who; for (const secret of friends.keys()) to(secret, { k: 'hi', name, talk: talk === 'on' && partner === secret ? 'on' : 'no' }); },
+    relay(urls, username, credential) {
+      ICE.iceServers.length = 1;
+      const list = urls.split(/[\s,]+/).filter((u) => /^turns?:[^\s]+$/.test(u));
+      if (!list.length) return;
+      const relay = { urls: list, username, credential };
+      try { new RTCPeerConnection({ iceServers: [relay] }).close(); ICE.iceServers.push(relay); } catch {} // mistyped: as if there were none
+    },
+    photo(secret, id, data, t) { for (const piece of pieces(id, t, data)) to(secret, piece); },
+    rename(who) { name = who; for (const secret of friends.keys()) to(secret, { k: 'hi', name, talk: talk === 'on' && partner === secret ? 'on' : 'no' }); },
     text(secret, id, text, t) { return to(secret, { k: 'text', id, text, t }); },
     call(secret) {
       if (talk === 'in' && partner === secret) { to(secret, { k: 'accept' }); begin(secret); return; }
@@ -672,6 +763,7 @@ async function own() {
   const made = host((m) => {
     if (m.k === 'online') { online = m.on; $('state').textContent = online ? 'Друг в сети' : 'Жду друга'; $('state').className = online ? 'on' : ''; }
     if (m.k === 'text') line('Друг: ' + m.text);
+    if (m.k === 'photo') { const p = document.createElement('p'); p.append(shown(m.data)); $('log').append(p); }
     if (m.k === 'talk') {
       $('seen').hidden = m.talk !== 'on';
       curtain('');
