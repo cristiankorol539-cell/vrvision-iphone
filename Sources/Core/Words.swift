@@ -119,6 +119,7 @@ enum Words {
         if has("пауз"), !has("таймер") { return .play(shut || has("сними", "снять", "отмен")) }
         if text.contains("со стены") { return .gather }
         if (has("врем") && (has("скольк", "како") || (words.count <= 2 && !has("засек", "засеч")))) || (has("час") && has("котор")) { return .time }
+        if has("люмикс", "лумикс", "lumix", "фотоаппарат"), has("откр", "включ", "покаж", "закр", "убер", "выключ") { return shut ? .shut(.lumix) : .open(.lumix) }
         if has("фото", "сфот", "снимок", "щелкн"), !shut { return has("откр", "включ") ? .open(.camera) : .photo }
         if has("запиш", "запис", "сними", "снима", "съемк") { return .film(!stop) }
         if has("таймер", "засек", "засеч", "будильник", "разбуд", "напомн") {
