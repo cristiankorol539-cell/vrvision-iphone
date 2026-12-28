@@ -534,7 +534,10 @@ final class World {
             }
             let dt = Float(min(0.1, max(0.004, t - now.at)))
             // One wild distance is no reason to leap.
-            if let away = grip.distance { now.away += max(-0.12, min(0.12, away - now.away)) * (1 - exp(-dt / 0.07)) }
+            if let away = grip.distance {
+                let part: Float = 1 - exp(-dt / 0.07), step: Float = max(-0.12, min(0.12, away - now.away))
+                now.away += step * part
+            }
             now.seen = t
             now.at = t
             now.direction = grip.direction
@@ -587,7 +590,8 @@ final class World {
             var m = simd_float4x4(turn)
             m.columns.3 = SIMD4(at - head.place, 1)
             let c = Self.inks[colour % Self.inks.count].colour
-            let rgb = Vec3(Float(c >> 16 & 255), Float(c >> 8 & 255), Float(c & 255)) / 255
+            let red = Float(c >> 16 & 255), green = Float(c >> 8 & 255), blue = Float(c & 255)
+            let rgb = Vec3(red, green, blue) / 255
             return Thread(id: id, points: points, place: back * m, colour: rgb, half: half, away: length(at - head.place))
         }
         var all = sketch.lines.map { seen($0.id, $0.points, $0.turn, $0.place, $0.colour, $0.half) }.sorted { $0.away > $1.away }
@@ -1900,9 +1904,20 @@ final class World {
             if wanted == "paint" { // a spiral, a wave and a box, then all of it falls
                 open(.paint)
                 let at = Vec3(0, 0, -0.9)
-                sketch.add((0..<160).map { i in let a = Float(i) * 0.16; return at + Vec3(0.13 * cos(a) - 0.1, 0.13 * sin(a), Float(i) * 0.0016 - 0.12) }, colour: 1, half: 0.005)
-                sketch.add((0..<120).map { i in let x = Float(i) / 119; return at + Vec3(x * 0.7 - 0.35, 0.24 + 0.05 * sin(x * 20), 0) }, colour: 4, half: 0.011)
-                sketch.add([Vec3(0, 0, 0), Vec3(0.2, 0, 0), Vec3(0.2, 0.2, 0), Vec3(0, 0.2, 0), Vec3(0, 0, 0), Vec3(0, 0, -0.2), Vec3(0.2, 0, -0.2), Vec3(0.2, 0, 0)].map { at + $0 + Vec3(0.12, -0.12, 0) }, colour: 2, half: 0.005)
+                var spiral: [Vec3] = [], wave: [Vec3] = []
+                for i in 0..<160 {
+                    let a = Float(i) * 0.16, x: Float = 0.13 * cos(a) - 0.1, y: Float = 0.13 * sin(a), z: Float = Float(i) * 0.0016 - 0.12
+                    spiral.append(at + Vec3(x, y, z))
+                }
+                for i in 0..<120 {
+                    let part = Float(i) / 119, x: Float = part * 0.7 - 0.35, y: Float = 0.24 + 0.05 * sin(part * 20)
+                    wave.append(at + Vec3(x, y, 0))
+                }
+                sketch.add(spiral, colour: 1, half: 0.005)
+                sketch.add(wave, colour: 4, half: 0.011)
+                let corner: Vec3 = at + Vec3(0.12, -0.12, 0)
+                let box: [Vec3] = [Vec3(0, 0, 0), Vec3(0.2, 0, 0), Vec3(0.2, 0.2, 0), Vec3(0, 0.2, 0), Vec3(0, 0, 0), Vec3(0, 0, -0.2), Vec3(0.2, 0, -0.2), Vec3(0.2, 0, 0)]
+                sketch.add(box.map { corner + $0 }, colour: 2, half: 0.005)
                 sketch.add([at + Vec3(0.05, 0.1, 0.1)], colour: 5, half: 0.02)
             }
             if wanted == "chat" {
