@@ -353,10 +353,10 @@ final class World {
         guard inRoom, blue > 0.001 || dark else { return nil }
         let seen = recall.seen(dark: dark, time), around = seen.wide?.pose ?? head
         let own: Float = nightMode == .memory ? 1 : 0, wide: Float = seen.wide == nil ? 0 : 1
-        var list: [SIMD4<Float>] = [SIMD4<Float>(Float(seen.count), own, blue, wide)] + Album.columns(pose)
-        list += Album.columns(Pose(turn: (around.turn.inverse * head.turn).normalized)).prefix(3)
+        var list: [SIMD4<Float>] = [SIMD4<Float>(Float(seen.count), own, blue, wide)] + RoomAlbum.columns(pose)
+        list += RoomAlbum.columns(Pose(turn: (around.turn.inverse * head.turn).normalized)).prefix(3)
         list.append(Scan.wideLens.numbers)
-        return (list + Album.columns(around) + seen.ways, seen.wide)
+        return (list + RoomAlbum.columns(around) + seen.ways, seen.wide)
     }
 
     // MARK: Camera threads

@@ -23,14 +23,14 @@ final class Recall {
     // Behind the lock.
     private var busy = false, lookedAt = 0.0, loading = false
     private var here: (time: Double, pose: Pose, speed: Vec3)? // in the dark, by our own count
-    private var views: [(layer: Int, shot: Album.Shot)] = []
+    private var views: [(layer: Int, shot: RoomAlbum.Shot)] = []
     private var wide: Wide?, askedAt = 0.0 // only for whoever stands in the dark
     private var now = State()
     private var pictures: MTLTexture?
 
     // Only on the queue.
     private lazy var scan = Scan()
-    private var album = Album()
+    private var album = RoomAlbum()
     private var prints: [(picture: Data, far: Data, across: Int)] = [] // the same pictures, small, for the disk
     private var unsureAt: Double?, doubtAt: Double?
     private var learntAt = 0.0, choseAt = 0.0, snappedAt = 0.0
@@ -161,13 +161,13 @@ final class Recall {
     // MARK: Pictures
 
     private func snap(_ frame: CameraFrame, _ depth: DepthFrame, _ pose: Pose, _ index: Int) {
-        let far = depth.map.metres.map { UInt8(max(0, min(255, $0 / Album.reach * 255))) }
+        let far = depth.map.metres.map { UInt8(max(0, min(255, $0 / RoomAlbum.reach * 255))) }
         guard abs(frame.time - depth.time) < 0.001, var bytes = Self.bytes(frame.pixels) else { return }
         guard let picture = Self.jpeg(&bytes) else { return }
         Self.add(far, across: depth.map.width, to: &bytes)
         guard upload(bytes, index) else { return }
         snappedAt = depth.time
-        album.put(Album.Shot(pose: pose, lens: frame.lens, far: Album.coarse(depth.map), usedAt: depth.time, takenAt: depth.time), at: index)
+        album.put(RoomAlbum.Shot(pose: pose, lens: frame.lens, far: RoomAlbum.coarse(depth.map), usedAt: depth.time, takenAt: depth.time), at: index)
         let print = (picture: picture, far: Data(far), across: depth.map.width)
         if index < prints.count { prints[index] = print } else { prints.append(print) }
     }
@@ -180,14 +180,14 @@ final class Recall {
         guard let first = CVPixelBufferGetBaseAddressOfPlane(pixels, 0), let second = CVPixelBufferGetBaseAddressOfPlane(pixels, 1) else { return nil }
         let wide = CVPixelBufferGetWidthOfPlane(pixels, 0), high = CVPixelBufferGetHeightOfPlane(pixels, 0)
         let rowLight = CVPixelBufferGetBytesPerRowOfPlane(pixels, 0), rowTint = CVPixelBufferGetBytesPerRowOfPlane(pixels, 1)
-        guard wide >= Album.width * 2, high >= Album.height * 2 else { return nil }
+        guard wide >= RoomAlbum.width * 2, high >= RoomAlbum.height * 2 else { return nil }
         let light = first.assumingMemoryBound(to: UInt8.self), tint = second.assumingMemoryBound(to: UInt8.self)
-        var out = [UInt8](repeating: 255, count: Album.width * Album.height * 4)
-        let stepX = wide / Album.width, stepY = high / Album.height
-        for y in 0..<Album.height {
-            let top = y * high / Album.height, rowOut = y * Album.width * 4
-            for x in 0..<Album.width {
-                let left = x * wide / Album.width
+        var out = [UInt8](repeating: 255, count: RoomAlbum.width * RoomAlbum.height * 4)
+        let stepX = wide / RoomAlbum.width, stepY = high / RoomAlbum.height
+        for y in 0..<RoomAlbum.height {
+            let top = y * high / RoomAlbum.height, rowOut = y * RoomAlbum.width * 4
+            for x in 0..<RoomAlbum.width {
+                let left = x * wide / RoomAlbum.width
                 var sum = 0
                 for j in 0..<stepY { for i in 0..<stepX { sum += Int(light[(top + j) * rowLight + left + i]) } }
                 let l = Float(sum) / Float(stepX * stepY), at = (top / 2) * rowTint + (left / 2) * 2
@@ -203,14 +203,14 @@ final class Recall {
     private static func add(_ far: [UInt8], across: Int, to bytes: inout [UInt8]) {
         let down = far.count / max(1, across)
         guard down > 0, far.count == across * down else { return }
-        for y in 0..<Album.height {
-            let row = y * down / Album.height * across
-            for x in 0..<Album.width { bytes[(y * Album.width + x) * 4 + 3] = far[row + x * across / Album.width] }
+        for y in 0..<RoomAlbum.height {
+            let row = y * down / RoomAlbum.height * across
+            for x in 0..<RoomAlbum.width { bytes[(y * RoomAlbum.width + x) * 4 + 3] = far[row + x * across / RoomAlbum.width] }
         }
     }
 
     private static func context(_ raw: UnsafeMutableRawPointer) -> CGContext? {
-        CGContext(data: raw, width: Album.width, height: Album.height, bitsPerComponent: 8, bytesPerRow: Album.width * 4,
+        CGContext(data: raw, width: RoomAlbum.width, height: RoomAlbum.height, bitsPerComponent: 8, bytesPerRow: RoomAlbum.width * 4,
                   space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue)
     }
 
@@ -221,14 +221,14 @@ final class Recall {
     }
 
     private func upload(_ bytes: [UInt8], _ index: Int) -> Bool {
-        guard index < Album.most else { return false }
+        guard index < RoomAlbum.most else { return false }
         if texture == nil {
             let what = MTLTextureDescriptor()
             what.textureType = .type2DArray
             what.pixelFormat = .rgba8Unorm
-            what.width = Album.width
-            what.height = Album.height
-            what.arrayLength = Album.most
+            what.width = RoomAlbum.width
+            what.height = RoomAlbum.height
+            what.arrayLength = RoomAlbum.most
             what.usage = .shaderRead
             what.storageMode = .shared
             let made = MTLCreateSystemDefaultDevice()?.makeTexture(descriptor: what)
@@ -239,8 +239,8 @@ final class Recall {
         guard let texture else { return false }
         bytes.withUnsafeBytes { raw in
             guard let start = raw.baseAddress else { return }
-            texture.replace(region: MTLRegionMake2D(0, 0, Album.width, Album.height), mipmapLevel: 0, slice: index, withBytes: start,
-                            bytesPerRow: Album.width * 4, bytesPerImage: Album.width * Album.height * 4)
+            texture.replace(region: MTLRegionMake2D(0, 0, RoomAlbum.width, RoomAlbum.height), mipmapLevel: 0, slice: index, withBytes: start,
+                            bytesPerRow: RoomAlbum.width * 4, bytesPerImage: RoomAlbum.width * RoomAlbum.height * 4)
         }
         return true
     }
@@ -277,19 +277,19 @@ final class Recall {
         clear()
         scan.restore(saved.pieces)
         for one in saved.shots where one.turn.count == 4 && one.place.count == 3 && one.lens.count == 4 {
-            guard let image = UIImage(data: one.picture)?.cgImage, one.across > 0, one.far.count % one.across == 0, one.far.count >= Album.across * Album.down else { continue }
-            var bytes = [UInt8](repeating: 0, count: Album.width * Album.height * 4)
+            guard let image = UIImage(data: one.picture)?.cgImage, one.across > 0, one.far.count % one.across == 0, one.far.count >= RoomAlbum.across * RoomAlbum.down else { continue }
+            var bytes = [UInt8](repeating: 0, count: RoomAlbum.width * RoomAlbum.height * 4)
             bytes.withUnsafeMutableBytes { raw in
                 guard let start = raw.baseAddress else { return }
-                Self.context(start)?.draw(image, in: CGRect(x: 0, y: 0, width: Album.width, height: Album.height))
+                Self.context(start)?.draw(image, in: CGRect(x: 0, y: 0, width: RoomAlbum.width, height: RoomAlbum.height))
             }
             let far = [UInt8](one.far), index = album.shots.count
             Self.add(far, across: one.across, to: &bytes)
             guard upload(bytes, index) else { return }
-            let map = DepthMap(width: one.across, height: far.count / one.across, metres: far.map { Float($0) / 255 * Album.reach })
+            let map = DepthMap(width: one.across, height: far.count / one.across, metres: far.map { Float($0) / 255 * RoomAlbum.reach })
             let lens = Lens(matrix: simd_float3x3(Vec3(one.lens[0], 0, 0), Vec3(0, one.lens[1], 0), Vec3(one.lens[2], one.lens[3], 1)), size: Vec2(1, 1))
             let turn = simd_quatf(ix: one.turn[0], iy: one.turn[1], iz: one.turn[2], r: one.turn[3]).normalized
-            album.put(Album.Shot(pose: Pose(turn: turn, place: Vec3(one.place[0], one.place[1], one.place[2])), lens: lens, far: Album.coarse(map), usedAt: 0, takenAt: 0), at: index)
+            album.put(RoomAlbum.Shot(pose: Pose(turn: turn, place: Vec3(one.place[0], one.place[1], one.place[2])), lens: lens, far: RoomAlbum.coarse(map), usedAt: 0, takenAt: 0), at: index)
             prints.append((one.picture, one.far, one.across))
         }
     }
@@ -326,7 +326,7 @@ final class Recall {
 
     private func clear() {
         scan.forget()
-        album = Album()
+        album = RoomAlbum()
         prints = []
         unsureAt = nil
         doubtAt = nil
