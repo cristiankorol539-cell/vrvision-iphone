@@ -587,6 +587,65 @@ check("just talking about a story", listen([(0.2, "вкусная байка"), 
 let film = (0..<40).map { (0.2 + Double($0) * 0.3, "Байра открой ютуб" + String(repeating: " бла", count: $0)) }
 check("somebody goes on talking: she does not wait for ever", listen(film, until: 12).first.map { $0.t < 7 } ?? false)
 
+// MARK: Drawing in the air
+
+var sketch = Sketch()
+sketch.floor = 0
+var drawnAt = 0.0
+for i in 0...90 { drawnAt += 1.0 / 30; sketch.draw(Vec3(Float(i) / 90 * 0.6, 1.2, -0.8) + Vec3(0, 0, i % 2 == 0 ? 0.004 : -0.004), drawnAt) } // a trembling hand draws a level line
+sketch.lift(colour: 1, half: 0.005, falls: false)
+check("one line, nothing under the pen", sketch.lines.count == 1 && sketch.live.isEmpty)
+let level = sketch.lines[0]
+check("the trembling is gone", level.points.allSatisfy { abs(level.world($0).z + 0.8) < 0.003 && abs(level.world($0).y - 1.2) < 0.001 })
+check("it is as long as it was drawn", { let x = level.points.map { level.world($0).x }; return x.min()! < 0.02 && x.max()! > 0.5 }())
+sketch.update(1)
+check("it hangs", abs(sketch.lines[0].place.y - 1.2) < 0.001)
+sketch.draw(Vec3(0, 1, -1), 100); sketch.lift(colour: 2, half: 0.005, falls: false)
+check("a short touch leaves a pearl", sketch.lines.count == 2 && sketch.lines[1].points.count == 1)
+sketch.undo()
+check("undo takes the last one", sketch.lines.count == 1)
+sketch.clear(); sketch.undo()
+check("what was cleared comes back", sketch.lines.count == 1)
+let spot = simd_float4x4(rows: [SIMD4(0, 0, 1, 2), SIMD4(0, 1, 0, 0.5), SIMD4(-1, 0, 0, 1), SIMD4(0, 0, 0, 1)])
+var other = Sketch()
+if let data = sketch.saved(from: spot) { other.bringBack(data, to: spot) }
+check("it is the same after saving", other.lines.count == 1 && other.lines[0].points.count == level.points.count && zip(other.lines[0].points, level.points).allSatisfy { length(other.lines[0].world($0) - level.world($1)) < 0.0003 })
+
+// One end is lower: it hits first, the line turns over, bounces and lies still on the floor.
+var wire = Sketch()
+wire.floor = 0
+wire.add((0...60).map { let x = Float($0) / 60; return Vec3(x * 0.5, 1 + x * 0.3, -1) }, colour: 0, half: 0.005, falls: true)
+var firstHit = 0.0, hardest: Float = 0, lowest: Float = 1, fallen = 0.0
+while fallen < 6, wire.lines.first?.falls == true {
+    fallen += 1.0 / 60
+    wire.update(1.0 / 60)
+    let knock = wire.hit()
+    if knock > 0, firstHit == 0 { firstHit = fallen }
+    hardest = max(hardest, knock)
+    if let line = wire.lines.first { lowest = min(lowest, line.points.map { line.world($0).y }.min()!) }
+}
+check("it falls as long as a stone does", near(Float(firstHit), sqrt(2 * 0.995 / 9.81), 0.03))
+check("it hits as hard as a stone", near(hardest, 4.42, 0.25))
+check("it never sinks into the floor", lowest > -0.03)
+check("it comes to rest", fallen < 5 && wire.lines.count == 1)
+let flat = wire.lines[0].points.map { wire.lines[0].world($0).y }
+check("it lies on the floor", flat.max()! < 0.03 && flat.min()! > -0.003)
+check("it keeps its shape", near(length(wire.lines[0].world(wire.lines[0].points[0]) - wire.lines[0].world(wire.lines[0].points[60])), length(Vec3(0.5, 0.3, 0)), 0.002))
+
+// Taken and thrown: it flies away in that direction.
+var thrown = Sketch()
+thrown.floor = 0
+thrown.add([Vec3(0, 1.4, -0.6), Vec3(0.05, 1.4, -0.6), Vec3(0.1, 1.4, -0.6)], colour: 0, half: 0.005)
+let eyeHere = Vec3(0, 1.6, 0)
+check("too far from the hand", !thrown.take(Vec3(0.5, 1.4, -0.6), from: eyeHere, 0))
+check("the hand takes it, even when the depth is not exact", thrown.take(Vec3(0.05, 1.42, -0.68), from: eyeHere, 0))
+for i in 1...12 { thrown.carry(Vec3(0.05, 1.42, -0.68) + Vec3(0, 0.01, -0.06) * Float(i), Double(i) / 30) }
+thrown.release(falls: true)
+check("it flies as fast as the hand", thrown.lines[0].speed.z < -1.2 && thrown.lines[0].speed.z > -2.2)
+for _ in 0..<300 { thrown.update(1.0 / 60) }
+check("and lands further away", thrown.lines.count == 1 && thrown.lines[0].place.z < -1.8 && thrown.lines[0].place.y < 0.05)
+check("the rubber takes only what it touches", !thrown.rub(Vec3(0, 1.4, -0.6), from: eyeHere) && thrown.rub(thrown.lines[0].place, from: eyeHere) && thrown.lines.isEmpty)
+
 // MARK: Messages
 
 var book = ChatBook()

@@ -1,23 +1,28 @@
 // Plays the friend: opens your link in Chrome with a pretended camera, calls, and looks at what arrives.
 // node Tests/call.mjs <link> <picture.png>
 import { spawn } from 'node:child_process';
-import { writeFileSync, rmSync } from 'node:fs';
+import { writeFileSync, rmSync, openSync, readFileSync } from 'node:fs';
 
 const [link, picture] = process.argv.slice(2), sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 rmSync('/tmp/vrvision-friend', { recursive: true, force: true });
 const chrome = spawn(process.env.CHROME ?? '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome', [
   '--headless=new', '--remote-debugging-port=9333', '--user-data-dir=/tmp/vrvision-friend', '--window-size=700,900', '--no-first-run',
   '--use-fake-device-for-media-stream', '--use-fake-ui-for-media-stream', '--autoplay-policy=no-user-gesture-required',
-  '--disable-features=WebRtcHideLocalIpsWithMdns', link,
-], { stdio: 'ignore' });
+  '--disable-features=WebRtcHideLocalIpsWithMdns', '--use-mock-keychain', '--password-store=basic', '--no-default-browser-check', '--disable-gpu', '--mute-audio', link,
+], { stdio: ['ignore', 'ignore', openSync('/tmp/vrvision-friend.log', 'w')] });
 process.on('exit', () => chrome.kill());
-setTimeout(() => { console.log('FRIEND: took too long'); process.exit(1); }, 150000);
+chrome.on('exit', (code, signal) => console.log(`FRIEND: Chrome has ended, ${code} ${signal}`));
+setTimeout(() => {
+  console.log(`FRIEND: took too long\n${readFileSync('/tmp/vrvision-friend.log', 'utf8').slice(0, 3000)}`);
+  process.exit(1);
+}, 170000);
 
 let page;
 while (!page) {
   await sleep(1000);
-  page = await fetch('http://127.0.0.1:9333/json').then((r) => r.json()).then((all) => all.find((p) => p.type === 'page' && p.url.startsWith('http')), () => null);
+  page = await fetch('http://127.0.0.1:9333/json', { signal: AbortSignal.timeout(5000) }).then((r) => r.json()).then((all) => all.find((p) => p.type === 'page' && p.url.startsWith('http')), () => null);
 }
+console.log('FRIEND: Chrome is open');
 const socket = new WebSocket(page.webSocketDebuggerUrl), waits = new Map();
 let number = 0;
 await new Promise((r) => { socket.onopen = r; });
