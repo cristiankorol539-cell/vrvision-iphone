@@ -385,6 +385,23 @@ enum Shader {
         return float4(ink * line, alpha) * u.cursor.w;
     }
 
+    // The dots beside the windows and on your fingers. list[0].x: how many.
+    // Then two for each: x, y at z = -1, radius, parallax; colour, how clear.
+    fragment float4 dots(Corner in [[stage_in]], constant Uniforms &u [[buffer(0)]], constant float4 *list [[buffer(1)]]) {
+        float2 ray = rayAt(in.pos, u).xy;
+        float nose = toNose(in.pos, u);
+        float4 sum = float4(0.0);
+        int count = int(list[0].x);
+        for (int i = 0; i < count; i++) {
+            float4 at = list[1 + i * 2], look = list[2 + i * 2];
+            float away = length(ray - float2(nose * at.w, 0.0) - at.xy) / at.z;
+            if (away > 2.0) continue;
+            float spot = 1.0 - smoothstep(0.85, 1.05, away), shade = (1.0 - smoothstep(0.9, 2.0, away)) * 0.4;
+            sum += float4(look.rgb * spot, spot + shade * (1.0 - spot)) * look.a * (1.0 - sum.a);
+        }
+        return sum;
+    }
+
     // The shooting gallery. marks[0]: the flash (x, y at z = -1, strength), how many follow.
     // Then two for each: middle and radius in view space; gold, how broken (0 = whole), hole, how clear.
     fragment float4 shots(Corner in [[stage_in]],

@@ -45,7 +45,16 @@ func carried(_ aim: Vec3, from: Vec3, to: Vec3) -> Vec3 {
 }
 
 /// A closed hand: its direction from the head, in the room, and how far it is, if known.
-struct Grip: Equatable { var direction: Vec3; var distance: Float? }
+/// firm: the fingers touch. Otherwise they are only close to each other: enough at a dot beside a window.
+struct Grip: Equatable { var direction: Vec3; var distance: Float?; var firm = true }
+
+extension Quad {
+    /// Four dots beside a window, two on each side: there a hand takes it. Outside, because a web page covers everything on it.
+    var handles: [Vec3] {
+        let places: [(Float, Float)] = [(-0.05, 0.25), (-0.05, 0.75), (1.05, 0.25), (1.05, 0.75)]
+        return places.map { corner + right * $0.0 + down * $0.1 }
+    }
+}
 
 /// A window held like a tablet: it goes where the hand goes, also closer and further away.
 /// Two hands make it bigger or smaller.
@@ -97,7 +106,7 @@ struct Grab {
         }
         let direction = steady.add(carried(aim, from: from, to: Self.middle(hands)), t)
         let distance = min(6, max(0.3, away * ratio))
-        // Pushed away it grows, so it always looks the same size: a far window stays readable.
-        return (direction, distance, min(5, max(0.15, width * distance / away * size)))
+        // Pulled closer it looks bigger, pushed away smaller, but only half as much as a real thing: a far window stays readable.
+        return (direction, distance, min(5, max(0.15, width * pow(distance / away, 0.55) * size)))
     }
 }

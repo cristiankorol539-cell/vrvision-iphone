@@ -19,9 +19,11 @@ enum Wish: Equatable {
 enum Words {
     /// The phone may write the name in many ways.
     static let names: Set<String> = ["байра", "байры", "байре", "байру", "байро", "байрам", "байран", "байрат", "баира", "баера", "байера",
-                                     "майра", "пайра", "вайра", "bayra", "baira"]
+                                     "майра", "пайра", "вайра", "bayra", "baira",
+                                     "байер", "байеру", "байере", "байеры", "баер", "баеру", "баере", "баэра", "баэр", "байэра", "байэр", "байр", "баир", "баиру",
+                                     "бойра", "бойера", "буйра", "бейра", "бейера", "бэйра", "байора", "паера", "пайера", "маера", "ваера", "bayer", "byra"]
     /// These are words of their own: they count only when an order follows.
-    static let almost: Set<String> = ["бара", "барра", "байка", "байрон", "бойра", "буйра", "байр", "байрак", "байта", "майора", "байер", "айра", "найра", "бейра"]
+    static let almost: Set<String> = ["бара", "барра", "байка", "байрон", "байрак", "байта", "майора", "айра", "найра"]
 
     private static let sites: [(stem: String, thing: Thing)] = [
         ("ютуб", .youtube), ("ютюб", .youtube), ("ютьюб", .youtube), ("ютаб", .youtube), ("утуб", .youtube), ("youtube", .youtube),
@@ -45,8 +47,8 @@ enum Words {
         let words = plain.split { !$0.isLetter && !$0.isNumber }.map(String.init)
         var joined: [String] = []
         for word in words { // written apart
-            if let last = joined.last, ["тик ток", "ю туб", "you tube", "tik tok", "бай ра", "бой ра", "май ра"].contains(last + " " + word) || (last == "тик" && word.hasPrefix("ток")) {
-                joined[joined.count - 1] = word == "ра" ? "байра" : last + word
+            if let last = joined.last, ["тик ток", "ю туб", "you tube", "tik tok", "бай ра", "бой ра", "май ра", "бай ера", "бай эра", "бай ер", "бой ера"].contains(last + " " + word) || (last == "тик" && word.hasPrefix("ток")) {
+                joined[joined.count - 1] = ["ра", "ера", "эра", "ер"].contains(word) ? "байра" : last + word
             } else { joined.append(word) }
         }
         return joined
