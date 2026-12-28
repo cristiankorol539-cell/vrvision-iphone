@@ -515,6 +515,7 @@ let sayings: [(String, [Wish]?)] = [
     ("Байра напомни через полтора часа", [.timer(5400)]),
     ("Байра таймер на час и десять минут", [.timer(4200)]),
     ("Байра останови таймер", [.stopTimer]),
+    ("Байра выключи будильник", [.stopTimer]),
     ("Байра открой таймер", [.open(.timer)]),
     ("Байра сфотографируй", [.photo]),
     ("Байра сделай фото", [.photo]),
@@ -588,6 +589,8 @@ check("not understood", listen([(0.2, "Байра какая погода")], un
 check("just talking about a story", listen([(0.2, "вкусная байка"), (0.6, "вкусная байка про кота")], until: 5).isEmpty)
 let film = (0..<40).map { (0.2 + Double($0) * 0.3, "Байра открой ютуб" + String(repeating: " бла", count: $0)) }
 check("somebody goes on talking: she does not wait for ever", listen(film, until: 12).first.map { $0.t < 7 } ?? false)
+let letter = (0..<30).map { (0.2 + Double($0) * 0.3, "Байра напиши привет" + String(repeating: " бла", count: $0)) }
+check("a long message is heard to its end", listen(letter, until: 14).first.map { $0.t > 9 } ?? false)
 
 // MARK: Drawing in the air
 
