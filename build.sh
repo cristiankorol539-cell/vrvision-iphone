@@ -7,6 +7,9 @@ rm -rf build
 app=build/Payload/VRVision.app
 mkdir -p "$app"
 
+# On the older machines the newer Xcode is there too, but not chosen. Bayra needs it to fetch the Russian language.
+newer=$(ls -d /Applications/Xcode_26*.app 2>/dev/null | sort -V | tail -1 || true)
+if [ -n "$newer" ] && [ "$(xcodebuild -version | awk 'NR==1 { print int($2) }')" -lt 26 ]; then export DEVELOPER_DIR="$newer/Contents/Developer"; fi
 xcodebuild -version
 echo "== Maths tests"
 xcrun swiftc -swift-version 5 -O Sources/Core/*.swift Tests/main.swift -o build/tests
