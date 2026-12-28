@@ -3,14 +3,17 @@ import CoreImage
 import Photos
 
 /// Photos and films of what the camera sees, without the windows. They go to the Photos app.
-/// A film has no sound: the microphone would make every other sound of the app quiet.
+/// A film has sound while the microphone is on anyway, for Bayra: only for a film it is not switched on.
 final class Recorder {
     /// Called on the main thread when something is saved, or not.
     var onDone: ((Bool) -> Void)?
+    /// A photo for a friend: it goes to him and not to the Photos app.
+    var onSnap: ((Data?) -> Void)?
 
     private let queue = DispatchQueue(label: "recorder", qos: .userInitiated, autoreleaseFrequency: .workItem)
     private let lock = NSLock()
-    private var wantsPhoto = false
+    private var wantsPhoto = false, wantsSnap = false
+    private var heard: (format: AVAudioFormat, t: Double)?
     private var films = false
     private var busy = false
     private var lastAt = 0.0
@@ -20,9 +23,7 @@ final class Recorder {
     // Only on the queue.
     private let darkroom = Darkroom()
     private var stack: NightStack?
-    private var writer: AVAssetWriter?
-    private var input: AVAssetWriterInput?
-    private var adaptor: AVAssetWriterInputPixelBufferAdaptor?
+    private var film: Film?
 
     static var allowed: Bool { PHPhotoLibrary.authorizationStatus(for: .addOnly) == .authorized }
 
@@ -35,7 +36,19 @@ final class Recorder {
     var gain: Float { get { lock.lock(); defer { lock.unlock() }; return light } set { lock.lock(); light = newValue; lock.unlock() } }
 
     func photo() { lock.lock(); wantsPhoto = true; lock.unlock() }
+    func snap() { lock.lock(); wantsSnap = true; lock.unlock() }
     func start() { lock.lock(); films = true; lock.unlock() }
+
+    /// Every bit of sound, on the microphone's thread.
+    func hear(_ sound: AVAudioPCMBuffer, _ time: Double) {
+        let format = sound.format
+        lock.lock()
+        heard = (format, time)
+        let films = self.films
+        lock.unlock()
+        guard films, let sample = Film.sample(sound, time) else { return }
+        queue.async { self.film?.add(sample, time, format) }
+    }
 
     func stop() {
         lock.lock()
@@ -48,8 +61,9 @@ final class Recorder {
     /// Every picture of the camera, on its thread. Never waits: a picture too many is left out.
     func take(_ frame: CameraFrame) {
         lock.lock()
-        let photo = wantsPhoto
+        let photo = wantsPhoto, snap = wantsSnap
         wantsPhoto = false
+        wantsSnap = false
         let film = films && !busy && frame.time - lastAt > 1.0 / 35
         if film { busy = true; lastAt = frame.time }
         let gain = light, dark = gain > 1.5
@@ -57,6 +71,12 @@ final class Recorder {
         let layer = stacks && !stackBusy
         if layer { stackBusy = true }
         lock.unlock()
+        if snap {
+            queue.async {
+                let data = self.darkroom.jpeg(self.darkroom.lifted(CIImage(cvPixelBuffer: frame.pixels), gain))
+                DispatchQueue.main.async { self.onSnap?(data) }
+            }
+        }
         if photo, !dark { queue.async { self.develop(CIImage(cvPixelBuffer: frame.pixels), gain) } }
         if layer { queue.async { self.add(layer: frame.pixels, gain) } }
         guard film else { return }
@@ -95,38 +115,17 @@ final class Recorder {
     }
 
     private func add(_ pixels: CVPixelBuffer, _ time: Double, _ gain: Float) {
-        let at = CMTime(seconds: time, preferredTimescale: 6000)
-        if writer == nil {
-            let file = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID().uuidString).mp4")
-            guard let made = try? AVAssetWriter(outputURL: file, fileType: .mp4) else { fail(); return }
-            let track = AVAssetWriterInput(mediaType: .video, outputSettings: [
-                AVVideoCodecKey: AVVideoCodecType.h264,
-                AVVideoWidthKey: CVPixelBufferGetWidth(pixels),
-                AVVideoHeightKey: CVPixelBufferGetHeight(pixels),
-            ])
-            track.expectsMediaDataInRealTime = true
-            guard made.canAdd(track) else { fail(); return }
-            made.add(track)
-            adaptor = AVAssetWriterInputPixelBufferAdaptor(assetWriterInput: track, sourcePixelBufferAttributes: [
-                kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
-                kCVPixelBufferWidthKey as String: CVPixelBufferGetWidth(pixels),
-                kCVPixelBufferHeightKey as String: CVPixelBufferGetHeight(pixels),
-            ])
-            guard made.startWriting() else { fail(); return }
-            made.startSession(atSourceTime: at)
-            writer = made
-            input = track
-        }
-        if writer?.status == .failed { // the disk is full: say it now, not when the film is over
+        if film == nil {
             lock.lock()
-            films = false
+            let sound = heard.flatMap { time - $0.t < 1 ? $0.format : nil } // the microphone is on
             lock.unlock()
-            finish()
-            return
+            film = Film(FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID().uuidString).mp4"), pixels, time, sound: sound)
         }
-        guard input?.isReadyForMoreMediaData == true else { return }
+        guard let film else { stopNow(); done(false); return }
+        if film.broken { stopNow(); finish(); return } // the disk is full: say it now, not when the film is over
+        guard film.isReady else { return }
         var picture = pixels
-        if gain > 1.15, let pool = adaptor?.pixelBufferPool {
+        if gain > 1.15, let pool = film.pool {
             var next: CVPixelBuffer?
             CVPixelBufferPoolCreatePixelBuffer(nil, pool, &next)
             if let next {
@@ -135,34 +134,26 @@ final class Recorder {
                 picture = next
             }
         }
-        adaptor?.append(picture, withPresentationTime: at)
+        film.add(picture, time)
     }
 
-    private func finish() {
-        guard let writer, let input else { done(false); return }
-        self.writer = nil
-        self.input = nil
-        adaptor = nil
-        let lost = { try? FileManager.default.removeItem(at: writer.outputURL); self.done(false) }
-        guard writer.status == .writing else { lost(); return } // the phone broke it off
-        input.markAsFinished()
-        writer.finishWriting {
-            guard writer.status == .completed else { lost(); return }
-            PHPhotoLibrary.shared().performChanges({
-                let how = PHAssetResourceCreationOptions()
-                how.shouldMoveFile = true
-                PHAssetCreationRequest.forAsset().addResource(with: .video, fileURL: writer.outputURL, options: how)
-            }, completionHandler: { saved, _ in self.done(saved) })
-        }
-    }
-
-    private func fail() {
+    private func stopNow() {
         lock.lock()
         films = false
         lock.unlock()
-        adaptor = nil
-        done(false)
     }
 
+    private func finish() {
+        guard let film else { done(false); return }
+        self.film = nil
+        film.finish { file in
+            guard let file else { self.done(false); return }
+            PHPhotoLibrary.shared().performChanges({
+                let how = PHAssetResourceCreationOptions()
+                how.shouldMoveFile = true
+                PHAssetCreationRequest.forAsset().addResource(with: .video, fileURL: file, options: how)
+            }, completionHandler: { saved, _ in self.done(saved) })
+        }
+    }
     private func done(_ saved: Bool) { DispatchQueue.main.async { self.onDone?(saved) } }
 }

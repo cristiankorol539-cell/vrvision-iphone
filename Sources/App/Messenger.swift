@@ -17,6 +17,7 @@ final class Messenger: ObservableObject {
     private let file = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0].appendingPathComponent("chat.json")
     private let disk = DispatchQueue(label: "chat.disk", qos: .utility)
     private var listening: Task<Void, Never>?
+    private var unsent: [Message] = [] // to Telegram, while there was no internet
     private var started = false
 
     private init() {
@@ -28,6 +29,7 @@ final class Messenger: ObservableObject {
         started = true
         let caller = Caller.shared
         caller.onText = { [weak self] friend, id, text, t in self?.take(Message(id: id, friend: friend, mine: false, text: text, t: t > 0 ? t : Date().timeIntervalSince1970)) }
+        caller.onPhoto = { [weak self] friend, id, data, t in self?.take(data, id, friend, t) }
         caller.onArrived = { [weak self] id in self?.change { $0.arrived(id) } }
         caller.onOnline = { [weak self] friend in self?.book.waiting(friend).forEach { caller.text($0) } } // what was written meanwhile
         caller.welcome(book.friends)
@@ -41,8 +43,10 @@ final class Messenger: ObservableObject {
         var next = book
         what(&next)
         guard next != book else { return }
+        let kept = Set(next.photos.map(\.name)), gone = book.photos.filter { !kept.contains($0.name) }
         book = next
         disk.async { [file] in
+            Album.remove(gone) // the photos go together with their messages
             if let data = try? JSONEncoder().encode(next) { try? data.write(to: file, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication]) }
         }
     }
@@ -52,6 +56,23 @@ final class Messenger: ObservableObject {
         var fresh = false
         change { fresh = $0.add(message) }
         if fresh { onMessage?(message, friend) }
+    }
+
+    /// A photo from a friend's page.
+    private func take(_ data: Data, _ id: String, _ friend: String, _ t: Double) {
+        guard book.friend(friend) != nil, !book.has(id, friend) else { return }
+        disk.async {
+            guard let picture = Album.keep(data) else { return }
+            DispatchQueue.main.async { self.take(Message(id: id, friend: friend, mine: false, text: "Фото", t: t > 0 ? t : Date().timeIntervalSince1970, photo: picture)) }
+        }
+    }
+
+    /// A photo to a friend, wherever he is.
+    func send(photo data: Data, to friend: Friend) {
+        disk.async {
+            guard let picture = Album.keep(data) else { return }
+            DispatchQueue.main.async { self.post(Message(id: Inbox.random(), friend: friend.id, mine: true, text: "Фото", t: Date().timeIntervalSince1970, seen: true, photo: picture), friend) }
+        }
     }
 
     #if targetEnvironment(simulator)
@@ -82,9 +103,12 @@ final class Messenger: ObservableObject {
     func send(_ text: String, to friend: Friend) {
         let words = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !words.isEmpty else { return }
-        let message = Message(id: Inbox.random(), friend: friend.id, mine: true, text: words, t: Date().timeIntervalSince1970, seen: true)
+        post(Message(id: Inbox.random(), friend: friend.id, mine: true, text: words, t: Date().timeIntervalSince1970, seen: true), friend)
+    }
+
+    private func post(_ message: Message, _ friend: Friend) {
         change { $0.add(message) }
-        if friend.telegram == nil { Caller.shared.text(message) } else { Task { await post(message, friend) } }
+        if friend.telegram == nil { Caller.shared.text(message) } else { Task { await toTelegram(message, friend) } }
     }
 
     // MARK: Telegram, over a bot of your own. Its key lies in the phone's keychain.
@@ -177,22 +201,60 @@ final class Messenger: ObservableObject {
 
     private func take(_ news: [TelegramNews.One]) {
         if botTrouble != nil { botTrouble = nil }
+        let again = unsent // the internet is back
+        unsent = []
+        if !again.isEmpty {
+            Task { @MainActor [weak self] in
+                for message in again { if let self, let friend = self.book.friend(message.friend) { await self.toTelegram(message, friend) } }
+            }
+        }
         for one in news {
             UserDefaults.standard.set(one.update + 1, forKey: "botOffset")
             let id = "tg\(one.chat)"
             if one.code == Self.code, one.chat != 0 {
                 change { $0.add(Friend(id: id, name: one.name, telegram: one.chat)) }
                 take(Message(id: "tg\(one.update)", friend: id, mine: false, text: "Теперь мы на связи в Telegram", t: one.t))
-            } else if !one.text.isEmpty { take(Message(id: "tg\(one.update)", friend: id, mine: false, text: one.text, t: one.t)) } // strangers are not in the book
+            } else if !one.text.isEmpty, book.friend(id) != nil { // strangers are not in the book
+                take(Message(id: "tg\(one.update)", friend: id, mine: false, text: one.text, t: one.t))
+                if let photo = one.photo { Task { await fetch(photo, "tg\(one.update)", id) } }
+            }
         }
     }
 
+    /// The words are there already, the photo follows.
+    private func fetch(_ photo: String, _ id: String, _ friend: String) async {
+        guard let key = Self.key, let answer = try? await Self.ask(key, "getFile", ["file_id": photo]), let path = TelegramNews.path(answer),
+              let url = URL(string: "\(Self.host)/file/bot\(key)/\(path)"), let data = try? await URLSession.shared.data(from: url).0, let picture = Album.keep(data) else { return }
+        await MainActor.run { self.change { $0.attach(picture, id, friend) } }
+    }
+
+    private static func send(_ key: String, _ photo: Data, _ chat: Int64) async throws -> Data {
+        guard let url = URL(string: "\(host)/bot\(key)/sendPhoto") else { throw URLError(.badURL) }
+        let edge = "vrvision-\(Inbox.random())", line = "\r\n"
+        var request = URLRequest(url: url, timeoutInterval: 60)
+        request.httpMethod = "POST"
+        request.setValue("multipart/form-data; boundary=\(edge)", forHTTPHeaderField: "Content-Type")
+        let head: [String] = ["--\(edge)", "Content-Disposition: form-data; name=\"chat_id\"", "", "\(chat)",
+                              "--\(edge)", "Content-Disposition: form-data; name=\"photo\"; filename=\"photo.jpg\"", "Content-Type: image/jpeg", "", ""]
+        var body = Data(head.joined(separator: line).utf8)
+        body.append(photo)
+        body.append(Data("\(line)--\(edge)--\(line)".utf8))
+        return try await URLSession.shared.upload(for: request, from: body).0
+    }
+
     @MainActor
-    private func post(_ message: Message, _ friend: Friend) async {
+    private func toTelegram(_ message: Message, _ friend: Friend) async {
         guard let key = Self.key, let chat = friend.telegram else { botTrouble = "Бот отключён"; return }
         do {
-            let data = try await Self.ask(key, "sendMessage", ["chat_id": chat, "text": message.text])
+            let data: Data
+            if let photo = message.photo { data = try await Self.send(key, Data(contentsOf: Album.file(photo)), chat) }
+            else { data = try await Self.ask(key, "sendMessage", ["chat_id": chat, "text": message.text]) }
             if let trouble = TelegramNews.trouble(data) { botTrouble = trouble } else { change { $0.arrived(message.id) } }
-        } catch { botTrouble = error.localizedDescription }
+        } catch {
+            // Only what has certainly not left the phone is sent once more: nobody should get it twice.
+            let never: [URLError.Code] = [.notConnectedToInternet, .cannotFindHost, .cannotConnectToHost, .dnsLookupFailed, .dataNotAllowed, .internationalRoamingOff]
+            if let code = (error as? URLError)?.code, never.contains(code) { unsent.append(message) }
+            botTrouble = error.localizedDescription
+        }
     }
 }

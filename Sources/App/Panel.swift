@@ -79,7 +79,7 @@ enum Action: Hashable {
     case speed, colours, larger, around, night, cinema, voice
     case shoot, photo, film
     case web(WebAction), touch(Int), key(Key)
-    case friend(Int), quick(Int), compose, dictate, send, older, newer, telegram
+    case friend(Int), quick(Int), compose, dictate, send, snap, older, newer, telegram
     case phone, hang, mute, reveal, other
     case tool(Int), ink(Int), thick, falling, undo, wipe
     case lumix(Lumix.Order)
@@ -120,6 +120,7 @@ struct Bubble: Equatable {
     var text: String, note: String
     var box: CGRect
     var mine: Bool
+    var photo: Picture? = nil
 }
 
 /// Everything a window shows. It is drawn again only when something here changes; the light under
@@ -188,6 +189,38 @@ enum Panel {
                                                    attributes: [.font: UIFont.monospacedDigitSystemFont(ofSize: textSize, weight: .medium), .paragraphStyle: style], context: nil)
         return CGSize(width: max(150, size.width.rounded(.up) + 50), height: size.height.rounded(.up) + 28 + 26)
     }
+
+    /// How big a photo is shown, with a line of words below it if there are any.
+    static func bubble(_ photo: Picture, words: Bool) -> CGSize {
+        let wide = CGFloat(max(1, photo.width)), tall = CGFloat(max(1, photo.height))
+        let part = min(600 / wide, 440 / tall)
+        return CGSize(width: max(220, wide * part), height: max(140, tall * part) + (words ? 54 : 0))
+    }
+
+    private static let photos: NSCache<NSString, UIImage> = {
+        let made = NSCache<NSString, UIImage>()
+        made.countLimit = 12
+        return made
+    }()
+    static func image(_ photo: Picture) -> UIImage? {
+        if let old = photos.object(forKey: photo.name as NSString) { return old }
+        guard let found = UIImage(contentsOfFile: Album.file(photo).path) else { return nil }
+        let ready = found.preparingForDisplay() ?? found
+        photos.setObject(ready, forKey: photo.name as NSString)
+        return ready
+    }
+
+    private static func draw(_ photo: Picture, in box: CGRect) {
+        guard let canvas = UIGraphicsGetCurrentContext(), let image = image(photo), image.size.width > 0, image.size.height > 0 else { return }
+        let part = max(box.width / image.size.width, box.height / image.size.height)
+        let size = CGSize(width: image.size.width * part, height: image.size.height * part)
+        canvas.saveGState()
+        UIBezierPath(roundedRect: box, cornerRadius: 26).addClip()
+        canvas.interpolationQuality = .high
+        image.draw(in: CGRect(x: box.midX - size.width / 2, y: box.midY - size.height / 2, width: size.width, height: size.height))
+        canvas.restoreGState()
+    }
+
     static func draw(_ look: Look) {
         let all = CGRect(origin: .zero, size: look.kind.size)
         (look.alarm ? UIColor(red: 0.75, green: 0.25, blue: 0.05, alpha: 0.92) : UIColor(white: 0.1, alpha: 0.65)).setFill() // readable in front of a white wall, too
@@ -205,6 +238,19 @@ enum Panel {
         for bubble in look.bubbles {
             (bubble.mine ? colour(0x1F6FEB) : UIColor(white: 0.28, alpha: 0.95)).setFill()
             UIBezierPath(roundedRect: bubble.box, cornerRadius: 30).fill()
+            if let photo = bubble.photo {
+                var place = bubble.box.insetBy(dx: 5, dy: 5)
+                if !bubble.text.isEmpty {
+                    place.size.height -= 54
+                    write(bubble.text, in: CGRect(x: place.minX + 18, y: place.maxY + 4, width: place.width - 36, height: 44), size: textSize, weight: .medium)
+                }
+                draw(photo, in: place)
+                let note = CGRect(x: place.maxX - 124, y: place.maxY - 46, width: 112, height: 34)
+                UIColor(white: 0, alpha: 0.55).setFill()
+                UIBezierPath(roundedRect: note, cornerRadius: 17).fill()
+                write(bubble.note, in: note.offsetBy(dx: 0, dy: 3), size: 23, weight: .medium, alignment: .center)
+                continue
+            }
             let inside = bubble.box.insetBy(dx: 24, dy: 14)
             write(bubble.text, in: inside, size: textSize, weight: .medium)
             write(bubble.note, in: CGRect(x: inside.minX, y: inside.maxY - 24, width: inside.width, height: 30), size: 23, weight: .medium, colour: UIColor(white: 1, alpha: 0.7), alignment: .right)

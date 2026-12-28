@@ -20,6 +20,8 @@ final class Voice: NSObject, AVSpeechSynthesizerDelegate {
     var onWords: ((String) -> Void)?   // the sentence so far
     var onSpoken: (() -> Void)?        // she has finished speaking
     var onNews: ((String) -> Void)?    // something you should know
+    /// The sound itself, on the microphone's thread, with the moment it began. Set it before the start.
+    var onSound: ((AVAudioPCMBuffer, Double) -> Void)?
     private(set) var runs = false
     private var saying: AVSpeechUtterance?
     private var sayingUntil = 0.0
@@ -200,7 +202,10 @@ final class Voice: NSObject, AVSpeechSynthesizerDelegate {
             try session.setActive(true)
             let engine = AVAudioEngine(), input = engine.inputNode, format = input.outputFormat(forBus: 0)
             guard format.sampleRate > 0, format.channelCount > 0 else { note("микрофон занят"); return }
-            input.installTap(onBus: 0, bufferSize: 2048, format: nil) { [weak self] sound, _ in self?.take(sound) }
+            input.installTap(onBus: 0, bufferSize: 2048, format: nil) { [weak self] sound, when in
+                self?.onSound?(sound, when.isHostTimeValid ? AVAudioTime.seconds(forHostTime: when.hostTime) : CACurrentMediaTime())
+                self?.take(sound)
+            }
             engine.prepare()
             try engine.start()
             self.engine = engine

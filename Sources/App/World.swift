@@ -144,6 +144,8 @@ final class World {
     var penAway: Float? { pen?.away }
 
     private var photoAt: Double?
+    private var snap: (at: Double, friend: String)? // a photo for a friend is about to be taken
+    private var snapTo: String?
     private var filmFrom: Double?
     private var saving: String?
 
@@ -218,8 +220,15 @@ final class World {
             self.ear.wake(CACurrentMediaTime())
         }
         voice.onNews = { [weak self] text in self?.tell("Байра: " + text, 5) }
+        voice.onSound = { [recorder] sound, t in recorder.hear(sound, t) } // the films get it
         if listens, Voice.allowed { voice.start() } else { Voice.onlySound() }
         motion.start()
+        recorder.onSnap = { [weak self] data in
+            guard let self, let data, let friend = self.snapTo.flatMap({ self.messenger.book.friend($0) }) else { return }
+            self.messenger.send(photo: data, to: friend)
+            self.older = 0
+            self.tell("Фото → \(friend.name)", 3)
+        }
         gallery.best = UserDefaults.standard.integer(forKey: "best")
         recorder.onDone = { [weak self] saved in
             guard let self else { return }
@@ -233,6 +242,7 @@ final class World {
         away = NotificationCenter.default.addObserver(forName: UIApplication.willResignActiveNotification, object: nil, queue: .main) { [weak self] _ in
             guard let self else { return }
             self.photoAt = nil
+            self.snap = nil
             if self.filmFrom != nil { self.recorder.stop(); self.filmFrom = nil; self.saving = "Сохраняю…" }
         }
         nightCamera()
@@ -941,7 +951,7 @@ final class World {
         switch action {
         case .open(.keyboard): if isOpen(.keyboard), !toChat { close(.keyboard) } else { openKeyboard(chat: false) }
         case .open(let wanted): toggle(wanted)
-        case .friend, .quick, .compose, .dictate, .send, .older, .newer, .telegram, .phone, .hang, .mute, .reveal, .other: social(action, t)
+        case .friend, .quick, .compose, .dictate, .send, .snap, .older, .newer, .telegram, .phone, .hang, .mute, .reveal, .other: social(action, t)
         case .tool(let wanted): tool = wanted
         case .ink(let wanted): ink = wanted; tool = 0
         case .thick: thick = (thick + 1) % Sketch.widths.count
@@ -1282,6 +1292,11 @@ final class World {
         case .pickUp: if talk == .incoming, let partner = caller.partner { caller.call(partner) } else { reply("Никто не звонит") }
         case .hangUp: if talk == .no { if isOpen(.call) { close(.call) } } else { caller.hang() }
         case .reveal(let on): if talk == .on { caller.reveal(on ? .room : .nothing) } else { reply("Это работает во время звонка") }
+        case .snap(let words):
+            if let (friend, _) = messenger.book.addressed(words) { chatWith = friend.id }
+            guard friend != nil else { reply("Сначала добавь друга на первом экране приложения"); return }
+            snap = nil
+            social(.snap, t)
         case .send: if draft.isEmpty { reply("Нечего отправлять") } else { sendDraft() }
         case .read:
             let news = messenger.book.friends.filter { messenger.book.unread($0.id) > 0 }
@@ -1426,6 +1441,10 @@ final class World {
             ear.wake(CACurrentMediaTime())
             tell("Говори, я запишу", 4)
         case .send: sendDraft()
+        case .snap: // what the camera sees, without the windows. Time to take the hand away, or to think again
+            guard snap == nil, let friend else { snap = nil; return }
+            snap = (t + 3, friend.id)
+            tell("Через 3 секунды сниму комнату и отправлю: \(friend.name)", 3)
         case .older: if let friend { older = min(max(0, messenger.book.with(friend.id).count - 3), older + 3) }
         case .newer: older = max(0, older - 3)
         case .telegram:
@@ -1559,7 +1578,14 @@ final class World {
             if gallery.update(now, eye: head.place, room: { self.space($0, head) }) { keepBest(); Sounds.finish(); lookAt = 0 }
             else if gallery.targets.count > before { Sounds.target() }
         }
-        if photoAt != nil || filmFrom != nil { recorder.gain = lowLight.gain }
+        if photoAt != nil || filmFrom != nil || snap != nil { recorder.gain = lowLight.gain }
+        if let (at, friend) = snap, now >= at {
+            snap = nil
+            snapTo = friend
+            recorder.snap()
+            Sounds.picture()
+            lookAt = 0
+        }
         if let at = photoAt {
             if now >= at { photoAt = nil; saving = "Сохраняю…"; recorder.photo(); Sounds.picture(); lookAt = 0 }
         }
@@ -1717,7 +1743,7 @@ final class World {
                 photo.title = "\(max(1, Int((at - now).rounded(.up))))"
                 photo.note = "Убери руку"
             }
-            var film = button(.film, "Видео", "video.fill", note: "Без звука", colour: 0x5C6472)
+            var film = button(.film, "Видео", "video.fill", note: voice.runs ? "Со звуком" : "Без звука", colour: 0x5C6472)
             if let from = filmFrom {
                 let seconds = Int(now - from)
                 film = button(.film, String(format: "%d:%02d", seconds / 60, seconds % 60), "stop.fill", note: "Остановить", colour: 0xD9302C)
@@ -1860,12 +1886,14 @@ final class World {
         // From the newest upwards, as many as fit.
         var bottom: CGFloat = 584
         for message in book.with(friend.id).dropLast(older).reversed() {
-            let size = bubbles[message.id] ?? Panel.bubble(message.text, widest: 660)
-            bubbles[message.id] = size
+            let caption = message.photo == nil ? message.text : message.text.replacingOccurrences(of: "[фото]", with: "").replacingOccurrences(of: "Фото", with: "").trimmingCharacters(in: .whitespaces)
+            let key = message.id + (message.photo?.name ?? "")
+            let size = bubbles[key] ?? message.photo.map { Panel.bubble($0, words: !caption.isEmpty) } ?? Panel.bubble(message.text, widest: 660)
+            bubbles[key] = size
             let tall = min(size.height, 548)
             guard bottom - tall >= 34 else { break }
             let note = Self.clock.string(from: Date(timeIntervalSince1970: message.t)) + (message.mine ? message.arrived ? " ✓" : " …" : "")
-            look.bubbles.append(Bubble(text: message.text, note: note, box: CGRect(x: message.mine ? left + wide - size.width : left, y: bottom - tall, width: size.width, height: tall), mine: message.mine))
+            look.bubbles.append(Bubble(text: caption, note: note, box: CGRect(x: message.mine ? left + wide - size.width : left, y: bottom - tall, width: size.width, height: tall), mine: message.mine, photo: message.photo))
             bottom -= tall + 12
         }
         if look.bubbles.isEmpty { look.lines.append(Line(text: "Напиши \(friend.name) первым", box: CGRect(x: left, y: 280, width: wide, height: 60), size: 40, alpha: 0.7, centred: true)) }
@@ -1891,6 +1919,7 @@ final class World {
         answers.append((key(.newer, "", "arrow.down", works: older > 0), 1))
         keys(680, answers)
         var last: [(Element, CGFloat)] = [(key(.send, "Отправить", "paperplane.fill", colour: 0x1F6FEB, works: !draft.isEmpty), 3)]
+        last.append((key(.snap, snap.map { "\(max(1, Int(($0.at - CACurrentMediaTime()).rounded(.up))))" } ?? "Фото", "camera.fill", on: snap != nil), 2))
         if friend.telegram == nil { last.append((key(.phone, "Позвонить", "video.fill", colour: 0x2B9E4F, works: talk == .no), 3)) }
         if friend.at != nil { last.append((key(.telegram, "В Telegram", "paperplane", colour: 0x2A9BD8), 3)) }
         keys(764, last)
@@ -1955,6 +1984,13 @@ final class World {
             if wanted == "chat" {
                 messenger.pretend("test1", "Виталий", [(false, "Йо, ты где?"), (true, "Сижу в очках, смотрю ютуб на стене 😎"), (false, "Да ладно! Покажи, как это выглядит. Я сейчас дома, могу созвониться минут через десять"), (true, "Давай, жду")])
                 messenger.pretend("test2", "Максим", [(false, "Привет")])
+                let garden = UIGraphicsImageRenderer(size: CGSize(width: 1200, height: 900)).image { canvas in
+                    for (index, colour) in [UIColor.systemTeal, .systemGreen, .systemYellow, .systemOrange].enumerated() {
+                        colour.setFill()
+                        canvas.fill(CGRect(x: index * 300, y: 0, width: 300, height: 900))
+                    }
+                }
+                if let data = garden.jpegData(compressionQuality: 0.9), let friend = messenger.book.friend("test1") { messenger.send(photo: data, to: friend) }
                 chatWith = "test1"
                 open(.chat)
             }

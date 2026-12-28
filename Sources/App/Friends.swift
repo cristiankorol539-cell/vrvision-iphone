@@ -1,3 +1,4 @@
+import PhotosUI
 import SwiftUI
 import WebKit
 
@@ -119,6 +120,7 @@ private struct ChatView: View {
     let friend: Friend
     @ObservedObject private var messenger = Messenger.shared
     @State private var text = ""
+    @State private var chosen: PhotosPickerItem?
 
     var body: some View {
         VStack(spacing: 0) {
@@ -129,7 +131,9 @@ private struct ChatView: View {
                             HStack {
                                 if message.mine { Spacer(minLength: 80) }
                                 VStack(alignment: .trailing, spacing: 2) {
-                                    Text(message.text).textSelection(.enabled)
+                                    if let photo = message.photo, let image = Panel.image(photo) {
+                                        Image(uiImage: image).resizable().scaledToFit().frame(maxWidth: 340, maxHeight: 260).clipShape(.rect(cornerRadius: 12))
+                                    } else { Text(message.text).textSelection(.enabled) }
                                     if message.mine { Image(systemName: message.arrived ? "checkmark" : "clock").font(.caption2).opacity(0.7) }
                                 }
                                 .padding(.horizontal, 14).padding(.vertical, 9)
@@ -147,12 +151,24 @@ private struct ChatView: View {
                 }
             }
             HStack {
+                PhotosPicker(selection: $chosen, matching: .images) { Image(systemName: "photo") }.buttonStyle(.bordered)
                 TextField("Сообщение", text: $text).textFieldStyle(.roundedBorder).onSubmit(send)
                 Button(action: send) { Image(systemName: "paperplane.fill") }.buttonStyle(.borderedProminent)
             }
             .padding()
         }
         .navigationTitle(friend.name)
+        .onChange(of: chosen) {
+            guard let one = chosen else { return }
+            chosen = nil
+            Task { await show(one) }
+        }
+    }
+
+    @MainActor
+    private func show(_ one: PhotosPickerItem) async {
+        guard let data = try? await one.loadTransferable(type: Data.self) else { return }
+        messenger.send(photo: data, to: friend)
     }
 
     private func send() { messenger.send(text, to: friend); text = "" }

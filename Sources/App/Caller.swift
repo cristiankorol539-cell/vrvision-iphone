@@ -28,6 +28,7 @@ final class Caller: NSObject, WKScriptMessageHandler, WKNavigationDelegate, WKUI
     // On the main thread.
     var onChange: (() -> Void)?
     var onText: ((_ friend: String, _ id: String, _ text: String, _ t: Double) -> Void)?
+    var onPhoto: ((_ friend: String, _ id: String, _ data: Data, _ t: Double) -> Void)?
     var onArrived: ((String) -> Void)?
     var onOnline: ((String) -> Void)?
     var onNeed: (() -> Void)?       // a whole picture, please
@@ -105,7 +106,18 @@ final class Caller: NSObject, WKScriptMessageHandler, WKNavigationDelegate, WKUI
         run("vr.see(\(what != .nothing))")
         onChange?()
     }
-    func text(_ message: Message) { run("vr.text(\(Self.json([message.friend, message.id, message.text])).concat(\(Int(message.t * 1000))))", spread: true) }
+    func text(_ message: Message) {
+        if let photo = message.photo {
+            guard loaded else { return }
+            DispatchQueue.global(qos: .userInitiated).async {
+                guard let data = try? Data(contentsOf: Album.file(photo)).base64EncodedString() else { return }
+                let who = Self.json([message.friend, message.id, data])
+                DispatchQueue.main.async { self.run("vr.photo(... \(who), \(Int(message.t * 1000)))") }
+            }
+            return
+        }
+        run("vr.text(\(Self.json([message.friend, message.id, message.text])).concat(\(Int(message.t * 1000))))", spread: true)
+    }
 
     /// One packed picture of what you see.
     func config(_ text: String) { run("vr.config(\(Self.json([text]))[0])") }
@@ -163,6 +175,9 @@ final class Caller: NSObject, WKScriptMessageHandler, WKNavigationDelegate, WKUI
         case "text":
             guard let friend, let id = news["id"] as? String, let text = news["text"] as? String else { return }
             onText?(friend, id, text, ((news["t"] as? NSNumber)?.doubleValue ?? 0) / 1000)
+        case "photo":
+            guard let friend, let id = news["id"] as? String, let data = (news["data"] as? String).flatMap({ Data(base64Encoded: $0) }) else { return }
+            onPhoto?(friend, id, data, ((news["t"] as? NSNumber)?.doubleValue ?? 0) / 1000)
         case "ack": if let id = news["id"] as? String { onArrived?(id) }
         case "talk":
             talk = Talk(rawValue: news["talk"] as? String ?? "") ?? .no
