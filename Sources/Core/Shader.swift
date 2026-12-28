@@ -18,6 +18,8 @@ enum Shader {
         float4 show;       // has a picture, has depth, depth colours, pointing
         float4 binoculars; // how many times closer (0 = off), radius, has the closer camera, 0
         float4 apart;      // view -> depth camera: the shift in metres; w: the picture comes as light and colour
+        float3x3 sky;      // view now -> the world, y up
+        float4 place;      // how much of the lake at night, how dark the room, seconds, what is nearer stays visible
     };
 
     struct Pane {
@@ -98,6 +100,47 @@ enum Shader {
         return mix(warm, cold, smoothstep(0.2, 0.45, t));
     }
 
+    // 1 where something is nearer than place.w metres: your hands, and what you could bump into.
+    static float nearAt(float3 ray, constant Uniforms &u, texture2d<float> depth) {
+        float2 spot = placeIn(u.depth, u.toDepth * ray * 0.5 + u.apart.xyz);
+        float sum = 0.0;
+        for (int i = 0; i < 9; i++) {
+            float2 beside = float2(float(i % 3 - 1), float(i / 3 - 1)) * float2(0.0045, 0.006);
+            float metres = depth.sample(blocks, spot + beside, level(0.0)).r;
+            sum += metres > 0.05 ? 1.0 - smoothstep(u.place.w - 0.15, u.place.w, metres) : 0.0;
+        }
+        return sum / 9.0 * inside(spot) * u.show.y;
+    }
+
+    static float luck(float3 p) {
+        p = fract(p * 0.3183099 + 0.1) * 17.0;
+        return fract(p.x * p.y * p.z * (p.x + p.y + p.z));
+    }
+
+    static float hills(float a, float k) {
+        return sin(a * 3.0 + k) * 0.5 + sin(a * 7.0 + k * 2.1) * 0.28 + sin(a * 17.0 + k * 3.7) * 0.12 + sin(a * 41.0 + k * 1.3) * 0.05;
+    }
+
+    // A lake at night between mountains, painted by the formula: d is a direction in the world.
+    static float3 skyAt(float3 d, float seconds) {
+        float yaw = atan2(d.x, -d.z), water = step(d.y, 0.0), up = abs(d.y);
+        up += water * 0.012 * sin(seconds * 1.3 + 9.0 * yaw + 2.5 / max(0.05, up));
+        up = clamp(up, 0.0, 1.0);
+        float3 r = float3(d.x, up, d.z);
+        float3 c = mix(float3(0.13, 0.11, 0.24), float3(0.012, 0.022, 0.07), smoothstep(0.0, 0.55, up));
+        c += float3(0.32, 0.14, 0.10) * exp(-up * 9.0);
+        float3 grid = r * 60.0;
+        float chance = luck(floor(grid));
+        float star = step(0.96, chance) * (1.0 - smoothstep(0.05, 0.3, length(fract(grid) - 0.5))) * (0.65 + 0.35 * sin(seconds * 2.0 + chance * 900.0));
+        c += star * smoothstep(0.03, 0.2, up) * (1.0 - 0.7 * water);
+        float moon = dot(normalize(r), normalize(float3(-0.35, 0.42, -0.84)));
+        c += float3(1.0, 0.96, 0.86) * (smoothstep(0.9978, 0.9982, moon) + 0.22 * exp((moon - 1.0) * 60.0));
+        float behind = 0.12 + 0.05 * hills(yaw, 1.0), front = 0.06 + 0.035 * hills(yaw, 4.0);
+        c = mix(c, float3(0.075, 0.075, 0.15), 1.0 - smoothstep(behind - 0.002, behind + 0.002, up));
+        c = mix(c, float3(0.02, 0.025, 0.05), 1.0 - smoothstep(front - 0.002, front + 0.002, up));
+        return mix(c, c * 0.55 + float3(0.0, 0.008, 0.018), water);
+    }
+
     // The live picture. Beyond the camera's edge its own light goes on, softer and darker the further
     // out: always from this very moment, and without a visible border.
     static float3 around(texture2d<float> video, texture2d<float> tint, float2 p, constant Uniforms &u) {
@@ -127,6 +170,13 @@ enum Shader {
         float2 at = placeIn(u.video, u.warp * ray);
         float3 colour = around(video, tint, at, u);
         colour *= u.show.x;
+
+        // Another place around you. Your hands stay in front of it, and everything you could bump into.
+        if (u.place.x > 0.001 || u.place.y > 0.001) {
+            float3 other = colour * (1.0 - u.place.y);
+            if (u.place.x > 0.001) other = mix(other, skyAt(normalize(u.sky * ray), u.place.z), u.place.x);
+            colour = mix(other, colour, nearAt(ray, u, depth));
+        }
 
         if (u.show.z > 0.5) {
             float metres = metresAt(ray, u, depth);
@@ -195,7 +245,8 @@ enum Shader {
             float r = 0.045 * sqrt((float(i) + 0.5) / 20.0), a = float(i) * 2.39996;
             room += seenAt(video, tint, clamp(middle + r * float2(cos(a) * 0.75, sin(a)), 0.0, 1.0), u);
         }
-        room *= u.show.x / 20.0;
+        room *= u.show.x / 20.0 * (1.0 - u.place.y);
+        if (u.place.x > 0.001) room = mix(room, skyAt(normalize(u.sky * ray), u.place.z), u.place.x);
         float glass = smoothstep(0.0, 0.45, colour.a);
         float3 shown = colour.rgb + room * (glass - colour.a) * 1.15;
         return float4(max(shown, colour.rgb), max(glass, colour.a)) * visible;
@@ -213,10 +264,72 @@ enum Shader {
         float filled = step(turn, u.cursor.z) * step(0.001, u.cursor.z);
         float shade = (1.0 - smoothstep(0.05, 0.07, away)) * 0.4;
         float3 blue = float3(0.25, 0.7, 1.0);
-        float line = max(spot * (0.4 + 0.6 * points), rim * points * (0.35 + 0.65 * filled));
-        float3 ink = mix(float3(1.0), blue, rim * filled);
+        float sight = u.optics.w;
+        points = max(points, sight);
+        // In the shooting gallery the ring becomes a sight.
+        float ticks = (1.0 - smoothstep(0.003, 0.006, min(abs(delta.x), abs(delta.y)))) * smoothstep(0.03, 0.034, away) * (1.0 - smoothstep(0.066, 0.07, away));
+        float line = max(max(spot * (0.4 + 0.6 * points), rim * points * (0.35 + 0.65 * max(filled, sight))), ticks * sight);
+        float3 ink = mix(mix(float3(1.0), float3(1.0, 0.27, 0.18), sight), blue, rim * filled);
         float alpha = line + shade * (1.0 - line);
         return float4(ink * line, alpha) * u.cursor.w;
+    }
+
+    // The shooting gallery. marks[0]: the flash (x, y at z = -1, strength), how many follow.
+    // Then two for each: middle and radius in view space; gold, how broken (0 = whole), hole, how clear.
+    fragment float4 shots(Corner in [[stage_in]],
+                          constant Uniforms &u [[buffer(0)]],
+                          constant float4 *marks [[buffer(1)]],
+                          texture2d<float> depth [[texture(1)]]) {
+        float3 ray = rayAt(in.pos, u);
+        float nose = toNose(in.pos, u), metres = metresAt(ray, u, depth);
+        float4 sum = float4(0.0); // the nearest comes first
+        int count = int(marks[0].w);
+        for (int i = 0; i < count; i++) {
+            float4 ball = marks[1 + 2 * i], how = marks[2 + 2 * i];
+            float away = length(ball.xyz);
+            float3 look = ray - float3(nose * u.optics.z / max(0.5, away), 0.0, 0.0), n = ball.xyz / away;
+            float along = dot(look, n);
+            if (along <= 0.0 || ball.w <= 0.001) continue;
+            float3 off = look * (away / along) - ball.xyz;
+            float3 right = normalize(cross(n, float3(0.0, 1.0, 0.0))), up = cross(right, n);
+            float2 p = float2(dot(off, right), dot(off, up)) / ball.w;
+            float d = length(p), fine = 0.0016 * away / ball.w;
+            if (d > 2.6) continue;
+            float4 c = float4(0.0);
+            if (how.z > 0.5) { // a hole in the wall, with cracks
+                float turn = atan2(p.y, p.x), crack = 0.55 + 0.35 * sin(turn * 5.0 + ball.x * 40.0) * sin(turn * 3.0 + ball.y * 30.0);
+                float hole = 1.0 - smoothstep(0.26, 0.32, d), dust = (1.0 - smoothstep(crack - 0.15, crack + 0.1, d)) * 0.55;
+                c = float4(mix(float3(0.62, 0.6, 0.57), float3(0.03), hole), max(hole, dust) * how.w);
+            } else {
+                float broken = how.y;
+                if (broken > 0.0) { // eight pieces fly apart
+                    float turn = (floor(atan2(p.y, p.x) / 0.7853982) + 0.5) * 0.7853982;
+                    p -= float2(cos(turn), sin(turn)) * broken * 1.5;
+                    p.y += broken * broken * 0.8;
+                    float back = (floor(atan2(p.y, p.x) / 0.7853982) + 0.5) * 0.7853982;
+                    d = length(p) + (abs(back - turn) < 0.01 ? 0.0 : 9.0);
+                }
+                float ring = fmod(floor(d * 5.0), 2.0);
+                float3 tone = how.x > 0.5 ? float3(0.98, 0.72, 0.12) : float3(0.86, 0.13, 0.11);
+                float3 paint = mix(tone, float3(0.97, 0.96, 0.93), ring);
+                paint *= 1.0 - 0.18 * smoothstep(-0.6, 1.0, -p.y); // lit from above
+                paint = mix(paint, float3(0.12), smoothstep(0.93 - fine, 0.93 + fine, d));
+                float disc = 1.0 - smoothstep(1.0 - fine, 1.0 + fine, d);
+                float shade = (1.0 - smoothstep(0.9, 1.3, length(p - float2(0.0, -0.08)))) * 0.45 * (1.0 - step(0.001, broken));
+                c = float4(paint * disc / max(0.001, max(disc, shade)), max(disc, shade)) * float4(1.0, 1.0, 1.0, (1.0 - broken) * how.w);
+            }
+            if (metres > 0.1 && metres < away - 0.3) c.a *= 0.25; // your hand, or somebody in between
+            sum += (1.0 - sum.a) * float4(c.rgb * c.a, c.a);
+        }
+        // The flash at the muzzle.
+        if (marks[0].z > 0.0) {
+            float2 delta = ray.xy - float2(nose * u.optics.y, 0.0) - marks[0].xy;
+            float away = length(delta), turn = atan2(delta.y, delta.x);
+            float star = exp(-away * away * 160.0) * (0.65 + 0.35 * sin(turn * 7.0)) + exp(-away * away * 1400.0);
+            sum.rgb += float3(1.0, 0.78, 0.38) * star * marks[0].z;
+            sum.a = min(1.0, sum.a + star * marks[0].z * 0.5);
+        }
+        return sum;
     }
     """
 }
