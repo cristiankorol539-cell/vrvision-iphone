@@ -59,7 +59,9 @@ struct Sketch {
         let dt = Float(min(0.1, max(0.004, t - penAt)))
         penAt = t
         let speed = length(p - pen) / dt
-        pen += (p - pen) * (1 - exp(-2 * .pi * (1.8 + 9 * speed) * dt))
+        let haste: Float = 1.8 + 9 * speed
+        let part: Float = 1 - exp(-2 * Float.pi * haste * dt)
+        pen += (p - pen) * part
         guard length(pen - live[live.count - 1]) > 0.003, live.count < 1500 else { return }
         live.append(pen)
         times.append(t)
@@ -75,7 +77,10 @@ struct Sketch {
         if live.reduce(0, { max($0, length($1 - first)) }) < 0.012 { points = [first] }
         for _ in 0..<2 where points.count > 2 {
             let old = points
-            for i in 1..<old.count - 1 { points[i] = (old[i - 1] + 2 * old[i] + old[i + 1]) / 4 }
+            for i in 1..<old.count - 1 {
+                let beside: Vec3 = old[i - 1] + old[i + 1]
+                points[i] = beside * 0.25 + old[i] * 0.5
+            }
         }
         add(points, colour: colour, half: points.count == 1 ? half * 2.5 : half, falls: falls)
         gone = []
@@ -87,16 +92,19 @@ struct Sketch {
         let middle = points.reduce(Vec3(repeating: 0), +) / Float(points.count)
         var line = Line(id: next, points: points.map { $0 - middle }, colour: colour, half: half, place: middle, falls: falls)
         next += 1
-        let step = max(1, Float(points.count - 1) / 23)
-        line.feelers = stride(from: Float(0), through: Float(points.count - 1) + 0.01, by: step).map { line.points[min(points.count - 1, Int($0.rounded()))] }
-        var heavy = matrix_identity_float3x3 * (half * half * 0.4 + 1e-5)
+        let last = points.count - 1
+        let step: Float = max(1, Float(last) / 23)
+        for at in stride(from: Float(0), through: Float(last) + 0.01, by: step) { line.feelers.append(line.points[min(last, Int(at.rounded()))]) }
+        // The tensor of inertia: every feeler weighs the same.
+        let own: Float = half * half * 0.4 + 1e-5, n = Float(line.feelers.count)
+        var x = Vec3(own, 0, 0), y = Vec3(0, own, 0), z = Vec3(0, 0, own)
         for r in line.feelers {
-            let square = dot(r, r), n = Float(line.feelers.count)
-            heavy = heavy + simd_float3x3(Vec3(square - r.x * r.x, -r.x * r.y, -r.x * r.z) / n,
-                                          Vec3(-r.x * r.y, square - r.y * r.y, -r.y * r.z) / n,
-                                          Vec3(-r.x * r.z, -r.y * r.z, square - r.z * r.z) / n)
+            let square: Float = dot(r, r)
+            x += (Vec3(square, 0, 0) - r * r.x) / n
+            y += (Vec3(0, square, 0) - r * r.y) / n
+            z += (Vec3(0, 0, square) - r * r.z) / n
         }
-        line.lazy = heavy.inverse
+        line.lazy = simd_float3x3(x, y, z).inverse
         lines.append(line)
         while lines.reduce(0, { $0 + $1.points.count }) > Self.most { lines.removeFirst() }
     }
@@ -126,22 +134,27 @@ struct Sketch {
     // MARK: Taking and throwing
 
     mutating func take(_ p: Vec3, from eye: Vec3, _ t: Double, reach: Float = 0.08) -> Bool {
-        let near = lines.indices.map { ($0, lines[$0].nearest(p, from: eye) - lines[$0].half) }.min { $0.1 < $1.1 }
-        guard let near, near.1 < reach else { return false }
-        carried = lines[near.0].id
-        grip = lines[near.0].place - p
+        var found: Int?, closest = reach
+        for index in lines.indices {
+            let away: Float = lines[index].nearest(p, from: eye) - lines[index].half
+            if away < closest { closest = away; found = index }
+        }
+        guard let index = found else { return false }
+        carried = lines[index].id
+        grip = lines[index].place - p
         track = [(t, p)]
-        lines[near.0].falls = false
-        lines[near.0].speed = Vec3(repeating: 0)
-        lines[near.0].spin = Vec3(repeating: 0)
+        lines[index].falls = false
+        lines[index].speed = Vec3(repeating: 0)
+        lines[index].spin = Vec3(repeating: 0)
         return true
     }
 
     mutating func carry(_ p: Vec3, _ t: Double) {
         guard let index = lines.firstIndex(where: { $0.id == carried }) else { carried = nil; return }
         let last = track.last ?? (t, p)
-        let k = 1 - exp(-Float(min(0.1, max(0.004, t - last.t))) / 0.05)
-        let next = last.p + (p - last.p) * k
+        let dt = Float(min(0.1, max(0.004, t - last.t)))
+        let k: Float = 1 - exp(-dt / 0.05)
+        let next: Vec3 = last.p + (p - last.p) * k
         lines[index].place = next + grip
         track.append((t, next))
         track.removeAll { t - $0.t > 0.15 }
@@ -158,7 +171,8 @@ struct Sketch {
             let speed = (b.p - a.p) / Float(b.t - a.t), fast = length(speed)
             lines[index].speed = fast > 7 ? speed * (7 / fast) : speed
             // The hand held it beside its middle: thrown, it turns.
-            let turning = cross(grip, lines[index].speed) / max(0.02, dot(grip, grip) + 0.01) * -0.4
+            let weight: Float = max(0.02, dot(grip, grip) + 0.01)
+            let turning: Vec3 = cross(grip, lines[index].speed) * (-0.4 / weight)
             lines[index].spin = length(turning) > 12 ? turning * (12 / length(turning)) : turning
         }
     }
@@ -209,13 +223,17 @@ struct Sketch {
                 guard into < 0 else { continue }
                 if into < -0.35 { knock = max(knock, -into) }
                 let bounce: Float = into < -0.35 ? 1.4 : 1
-                let push = -bounce * into / (1 + dot(cross(lazy * cross(r, normal), r), normal))
+                let yields: Vec3 = cross(lazy * cross(r, normal), r)
+                let push: Float = -bounce * into / (1 + dot(yields, normal))
                 line.speed += normal * push
                 line.spin += lazy * cross(r, normal * push)
                 // It rubs against the floor.
-                let now = line.speed + cross(line.spin, r), slide = now - normal * dot(now, normal), fast = length(slide)
+                let now: Vec3 = line.speed + cross(line.spin, r)
+                let slide: Vec3 = now - normal * dot(now, normal)
+                let fast: Float = length(slide)
                 guard fast > 1e-4 else { continue }
-                let way = slide / fast, drag = min(0.45 * push, fast / (1 + dot(cross(lazy * cross(r, way), r), way)))
+                let way: Vec3 = slide / fast, turns: Vec3 = cross(lazy * cross(r, way), r)
+                let drag: Float = min(0.45 * push, fast / (1 + dot(turns, way)))
                 line.speed -= way * drag
                 line.spin -= lazy * cross(r, way * drag)
             }
@@ -249,7 +267,7 @@ struct Sketch {
         return try? JSONEncoder().encode(lines.map { line in
             Saved(colour: line.colour, half: line.half, points: line.points.flatMap { point -> [Float] in
                 let p = back * SIMD4(line.world(point), 1)
-                return [p.x, p.y, p.z].map { ($0 * 10_000).rounded() / 10_000 }
+                return [p.x, p.y, p.z].map { (value: Float) -> Float in (value * 10_000).rounded() / 10_000 }
             })
         })
     }
@@ -260,10 +278,12 @@ struct Sketch {
         let new = lines
         lines = []
         for one in old {
-            add(stride(from: 0, to: one.points.count - 2, by: 3).map { i in
-                let p = m * SIMD4(one.points[i], one.points[i + 1], one.points[i + 2], 1)
-                return Vec3(p.x, p.y, p.z)
-            }, colour: one.colour, half: one.half)
+            var points: [Vec3] = []
+            for i in stride(from: 0, to: one.points.count - 2, by: 3) {
+                let p: SIMD4<Float> = m * SIMD4<Float>(one.points[i], one.points[i + 1], one.points[i + 2], 1)
+                points.append(Vec3(p.x, p.y, p.z))
+            }
+            add(points, colour: one.colour, half: one.half)
         }
         lines += new
         version += 1
