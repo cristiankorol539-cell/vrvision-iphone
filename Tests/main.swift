@@ -1,5 +1,7 @@
+import AVFoundation
 import CoreImage
 import Foundation
+import ImageIO
 import Metal
 import simd
 
@@ -678,6 +680,73 @@ check("the link's number is not the secret", Inbox.id("x").count == 32 && Inbox.
 check("the page counts it the same way", Inbox.id("test") == "708648f72f1da50d04ac6e2e0f1a135d")
 let news = TelegramNews.read(Data(#"{"ok":true,"result":[{"update_id":5,"message":{"date":10,"text":"/start abc","chat":{"id":7,"first_name":"Max"}}},{"update_id":6,"message":{"date":11,"photo":[],"chat":{"id":7,"first_name":"Max"}}}]}"#.utf8))
 check("Telegram's news", news?.count == 2 && news?[0].code == "abc" && news?[0].chat == 7 && news?[1].text.isEmpty == false)
+let kinds = TelegramNews.read(Data(#"{"ok":true,"result":[{"update_id":1,"message":{"sticker":{"emoji":"😂"}}},{"update_id":2,"message":{"voice":{"duration":12}}},{"update_id":3,"message":{"photo":[{}],"caption":"смотри"}},{"update_id":4,"message":{"dice":{}}},{"update_id":5}]}"#.utf8))
+check("a sticker, a voice, a photo", kinds?.map(\.text) == ["😂", "[голосовое, 12 с]", "[фото] смотри", "[сообщение, которое видно только в Telegram]", ""])
+check("a photo from Telegram", TelegramNews.read(Data(#"{"ok":true,"result":[{"update_id":1,"message":{"photo":[{"file_id":"small"},{"file_id":"big","file_size":90000}]}}]}"#.utf8))?.first?.photo == "big"
+      && TelegramNews.path(Data(#"{"ok":true,"result":{"file_path":"photos/1.jpg"}}"#.utf8)) == "photos/1.jpg")
+check("messages of the last version can still be read", (try? JSONDecoder().decode(Message.self, from: Data(#"{"id":"a","friend":"b","mine":true,"text":"c","t":1,"arrived":true,"seen":true}"#.utf8)))?.photo == nil
+      && (try? JSONDecoder().decode(Message.self, from: Data(#"{"id":"a","friend":"b","mine":true,"text":"c","t":1,"arrived":true,"seen":true}"#.utf8)))?.text == "c")
+do { // a photo is made smaller, anything else is not taken
+    let canvas = CGContext(data: nil, width: 3000, height: 2000, bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue)!
+    canvas.setFillColor(CGColor(red: 1, green: 0.5, blue: 0, alpha: 1))
+    canvas.fill(CGRect(x: 0, y: 0, width: 3000, height: 2000))
+    let data = NSMutableData()
+    let place = CGImageDestinationCreateWithData(data, "public.png" as CFString, 1, nil)!
+    CGImageDestinationAddImage(place, canvas.makeImage()!, nil)
+    CGImageDestinationFinalize(place)
+    let picture = Album.keep(data as Data)
+    check("a photo is kept, not too big", picture?.width == 1600 && abs((picture?.height ?? 0) - 1067) <= 1)
+    let bytes = picture.flatMap { try? Data(contentsOf: Album.file($0)) }
+    check("it is a JPEG now", bytes?.prefix(2) == Data([0xFF, 0xD8]))
+    check("anything else is no photo", Album.keep(Data("<html>".utf8)) == nil)
+    var book = ChatBook()
+    book.add(Friend(id: "f", name: "Max"))
+    book.add(Message(id: "1", friend: "f", mine: false, text: "[фото]", t: 1))
+    if let picture { book.attach(picture, "1", "f") }
+    check("the photo finds its message", book.with("f").first?.photo == picture && book.photos.count == 1)
+    book.remove("f")
+    check("and goes with it", book.photos.isEmpty)
+    if let picture {
+        Album.remove([picture])
+        check("the file, too", !FileManager.default.fileExists(atPath: Album.file(picture).path))
+    }
+}
+
+/// Films two seconds of grey with a tone and looks at what is in the file.
+func film(soundUntil: Double, seconds: Double) -> (picture: Double, sound: Double)? {
+    let file = FileManager.default.temporaryDirectory.appendingPathComponent("test-\(UUID().uuidString).mp4")
+    let format = AVAudioFormat(standardFormatWithSampleRate: 48000, channels: 1)!, start = 1000.0
+    var pixels: CVPixelBuffer?
+    CVPixelBufferCreate(nil, 640, 480, kCVPixelFormatType_420YpCbCr8BiPlanarFullRange, [kCVPixelBufferIOSurfacePropertiesKey: [String: Any]()] as CFDictionary, &pixels)
+    guard let pixels, let film = Film(file, pixels, start, sound: format) else { return nil }
+    var heard = 0
+    for frame in 0..<Int(seconds * 30) {
+        let t = Double(frame) / 30
+        while Double(heard) / 48000 <= t, Double(heard) / 48000 < soundUntil {
+            let piece = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 1600)!
+            piece.frameLength = 1600
+            for i in 0..<1600 { piece.floatChannelData![0][i] = 0.3 * sinf(Float(heard + i) * 2 * .pi * 440 / 48000) }
+            let at = start + Double(heard) / 48000
+            if let sample = Film.sample(piece, at) { film.add(sample, at, format) }
+            heard += 1600
+        }
+        for _ in 0..<400 where !film.isReady { usleep(5000) }
+        film.add(pixels, start + t)
+    }
+    let ready = DispatchSemaphore(value: 0)
+    var made: URL?
+    film.finish { made = $0; ready.signal() }
+    guard ready.wait(timeout: .now() + 20) == .success, let made else { return nil }
+    let all = AVURLAsset(url: made)
+    defer { try? FileManager.default.removeItem(at: made) }
+    return (all.tracks(withMediaType: .video).first?.timeRange.duration.seconds ?? 0, all.tracks(withMediaType: .audio).first?.timeRange.duration.seconds ?? 0)
+}
+let talkie = film(soundUntil: 9, seconds: 2)
+print("a film with sound: picture \(talkie?.picture ?? -1) s, sound \(talkie?.sound ?? -1) s")
+check("a film has its picture and its sound", (talkie?.picture ?? 0) > 1.8 && (talkie?.sound ?? 0) > 1.8)
+let broken = film(soundUntil: 1, seconds: 5)
+print("the sound ends early: picture \(broken?.picture ?? -1) s, sound \(broken?.sound ?? -1) s")
+check("a film goes on when the microphone is taken away", (broken?.picture ?? 0) > 4.7 && (broken?.sound ?? 0) > 0.7)
 check("Telegram refuses", TelegramNews.read(Data(#"{"ok":false,"description":"Unauthorized"}"#.utf8)) == nil && TelegramNews.trouble(Data(#"{"ok":false,"description":"Unauthorized"}"#.utf8)) == "Unauthorized")
 
 // The camera must not switch to and fro: helped, the same dark room gives a lighter picture.
