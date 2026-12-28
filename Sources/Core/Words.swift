@@ -219,6 +219,7 @@ enum Words {
         if has("озер") { return .around(shut ? 0 : 2) }
         if has("полумрак", "затемн", "приглуш") { return .around(shut ? 0 : 1) }
         if has("комнат", "реальн") { return .around(0) }
+        if has("тепловиз") || (has("лидар") && has("цвет")) { return .night(shut ? 0 : 3) }
         if has("лидар") { return .night(shut ? 0 : 2) }
         if has("ночн", "ночь") { return .night(shut ? 0 : 1) }
         if has("светлее", "посветл", "темно") || says("ярче") { return .night(1) }

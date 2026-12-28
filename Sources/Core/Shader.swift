@@ -15,7 +15,7 @@ enum Shader {
         float4 depth;      // the same for the depth map
         float4 zoom;       // the same for the closer camera
         float4 cursor;     // x, y at z = -1, ring 0...1, visible
-        float4 show;       // has a picture, has depth, depth colours, pointing
+        float4 show;       // has a picture, has depth, depth colours (1 = over the picture, 2 = the LiDAR's shapes at night), pointing
         float4 binoculars; // how many times closer (0 = off), radius, has the closer camera, how plain (1 = hot or sparing, 2 = very hot)
         float4 apart;      // view -> depth camera: the shift in metres; w: the picture comes as light and colour
         float3x3 sky;      // view now -> the world, y up
@@ -231,6 +231,15 @@ enum Shader {
         return mix(mix(d.x, d.y, f.x), mix(d.z, d.w, f.x), f.y);
     }
 
+    // Looks like a thermal camera, but it is the distance: close is hot.
+    static float3 ironOf(float metres) {
+        float t = clamp((metres - 0.4) / 4.1, 0.0, 1.0);
+        float3 c = mix(float3(1.0, 0.95, 0.6), float3(1.0, 0.62, 0.1), smoothstep(0.0, 0.25, t));
+        c = mix(c, float3(0.88, 0.22, 0.3), smoothstep(0.2, 0.5, t));
+        c = mix(c, float3(0.5, 0.14, 0.62), smoothstep(0.45, 0.75, t));
+        return mix(c, float3(0.2, 0.18, 0.6), smoothstep(0.7, 1.0, t));
+    }
+
     // The LiDAR brings its own light: in full darkness it still feels the shapes of things, up to about five metres.
     static float3 shapesAt(float3 ray, constant Uniforms &u, texture2d<float> depth) {
         // Where the LiDAR sits beside the camera a close hand must be looked up at its own distance.
@@ -241,8 +250,8 @@ enum Shader {
         float2 one = (1.0 + 0.6 * min(middle, 4.0)) / float2(depth.get_width(), depth.get_height());
         float4 d = float4(depthAt(depth, p - float2(one.x, 0.0)), depthAt(depth, p + float2(one.x, 0.0)),
                           depthAt(depth, p - float2(0.0, one.y)), depthAt(depth, p + float2(0.0, one.y)));
-        float low = min(min(d.x, d.y), min(d.z, d.w));
-        if (low < 0.05 || middle < 0.05) return float3(0.0);
+        if (middle < 0.05) return float3(0.0);
+        d = select(d, float4(middle), d < float4(0.05));
         float edge = smoothstep(0.08, 0.25, max(max(d.x, d.y), max(d.z, d.w)) / middle - 1.0);
         d = mix(d, 2.0 * middle - d.yxwz, smoothstep(float4(0.05 * middle), float4(0.11 * middle), abs(d - middle))); // across an edge the other side tells the slope
         d = min(max(d, float4(0.9 * middle)), float4(1.1 * middle));
@@ -250,9 +259,24 @@ enum Shader {
         float3 left = float3(at - float2(one.x * k.x, 0.0), -1.0) * d.x, right = float3(at + float2(one.x * k.x, 0.0), -1.0) * d.y;
         float3 above = float3(at + float2(0.0, one.y * k.y), -1.0) * d.z, below = float3(at - float2(0.0, one.y * k.y), -1.0) * d.w;
         float3 n = normalize(cross(right - left, above - below) + float3(0.0, 0.0, 1e-6));
-        float shade = 0.22 + 0.78 * max(0.0, dot(n, normalize(float3(-0.45, 0.6, 0.66))));
-        float reach = exp(-middle * 0.22) * smoothstep(0.0, 0.1, edgeOf(p));
-        return (float3(0.3, 0.95, 0.6) * shade * 0.75 + float3(0.6, 1.0, 0.8) * edge * 0.6) * reach;
+        float shade = (0.38 + 0.62 * max(0.0, dot(n, normalize(float3(-0.45, 0.6, 0.66))))) * 0.85;
+        // The end of what the LiDAR sees fades instead of being torn.
+        float2 far5 = 5.0 / float2(depth.get_width(), depth.get_height());
+        float known = 0.0;
+        for (int i = 0; i < 8; i++) {
+            float a = float(i) * 0.785398;
+            known += depth.sample(blocks, p + far5 * float2(cos(a), sin(a)), level(0.0)).r > 0.05 ? 0.125 : 0.0;
+        }
+        // Where two walls meet: 1 / distance is straight along every plane, so only a corner bends it.
+        float4 e = float4(depth.sample(blocks, p - float2(far5.x, 0.0), level(0.0)).r, depth.sample(blocks, p + float2(far5.x, 0.0), level(0.0)).r,
+                          depth.sample(blocks, p - float2(0.0, far5.y), level(0.0)).r, depth.sample(blocks, p + float2(0.0, far5.y), level(0.0)).r);
+        float4 inv = middle / max(e, float4(0.05)), off = abs(inv - 1.0);
+        float bend = max(abs(inv.x + inv.y - 2.0), abs(inv.z + inv.w - 2.0));
+        float corner = smoothstep(0.022, 0.06, bend) * (1.0 - smoothstep(0.12, 0.2, max(max(off.x, off.y), max(off.z, off.w))));
+        float3 green = mix(float3(0.7, 1.0, 0.45), float3(0.25, 0.95, 0.6), smoothstep(0.4, 2.0, middle));
+        float3 own = u.show.z > 1.5 ? ironOf(middle) : mix(green, float3(0.2, 0.6, 0.75), smoothstep(2.0, 5.0, middle));
+        float reach = exp(-middle * 0.13) * smoothstep(0.0, 0.1, edgeOf(p)) * smoothstep(0.35, 1.0, known);
+        return mix(own * shade, float3(0.85, 1.0, 0.92), min(1.0, edge * 0.75 + corner * 0.3)) * reach;
     }
 
     static float luck(float3 p) {
@@ -356,7 +380,7 @@ enum Shader {
             colour = mix(other, colour, close);
         }
 
-        if (u.show.z > 0.5) {
+        if (u.show.z > 0.5 && u.show.z < 1.5) {
             float metres = metresAt(ray, u, depth);
             if (metres > 0.0) colour = mix(colour, colourOf(metres), 0.55);
         }

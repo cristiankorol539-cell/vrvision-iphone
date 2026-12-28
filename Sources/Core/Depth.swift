@@ -20,6 +20,67 @@ struct DepthMap {
         }
         return best.isFinite ? best : nil
     }
+
+    /// For the eyes only: raw, the LiDAR leaves a black ring around everything. Here each gap gets the nearest distance that is known.
+    /// Never for the finger: there a guess would be a false press.
+    func filled(within most: Int = 14) -> [Float] {
+        let wide = width, high = height, count = wide * high
+        guard metres.count == count, wide > 2, high > 2, metres.contains(where: { !($0 > 0.05) }) else { return metres }
+        var out = metres, away = [Int32](repeating: 0, count: count) // how far the known point is: 3 a step, 4 across a corner
+        out.withUnsafeMutableBufferPointer { o in
+            away.withUnsafeMutableBufferPointer { f in
+                for i in 0..<count where !(o[i] > 0.05) { o[i] = 0; f[i] = 1 << 20 }
+                func look(_ i: Int, _ j: Int, _ step: Int32) {
+                    let d = f[j] + step
+                    if d < f[i] || (d == f[i] && o[j] > o[i]) { f[i] = d; o[i] = o[j] }
+                }
+                for y in 0..<high {
+                    for x in 0..<wide {
+                        let i = y * wide + x
+                        if f[i] == 0 { continue }
+                        if x > 0 { look(i, i - 1, 3) }
+                        if y > 0 {
+                            look(i, i - wide, 3)
+                            if x > 0 { look(i, i - wide - 1, 4) }
+                            if x < wide - 1 { look(i, i - wide + 1, 4) }
+                        }
+                    }
+                }
+                for y in stride(from: high - 1, through: 0, by: -1) {
+                    for x in stride(from: wide - 1, through: 0, by: -1) {
+                        let i = y * wide + x
+                        if f[i] == 0 { continue }
+                        if x < wide - 1 { look(i, i + 1, 3) }
+                        if y < high - 1 {
+                            look(i, i + wide, 3)
+                            if x > 0 { look(i, i + wide - 1, 4) }
+                            if x < wide - 1 { look(i, i + wide + 1, 4) }
+                        }
+                    }
+                }
+                let limit = Int32(most * 3)
+                for i in 0..<count where f[i] > limit { o[i] = 0 } // too far to guess: a window, or the sky
+                // Copied points make stripes: smooth them, but not across the edge of a thing.
+                for _ in 0..<2 {
+                    for y in 1..<(high - 1) {
+                        for x in 1..<(wide - 1) {
+                            let i = y * wide + x, own = o[i]
+                            if f[i] == 0 || own == 0 { continue }
+                            var sum = own, known: Float = 1
+                            for row in -1...1 {
+                                for column in -1...1 where row != 0 || column != 0 {
+                                    let other = o[i + row * wide + column]
+                                    if abs(other - own) < own * 0.08 { sum += other; known += 1 }
+                                }
+                            }
+                            o[i] = sum / known
+                        }
+                    }
+                }
+            }
+        }
+        return out
+    }
 }
 
 enum Finger {
