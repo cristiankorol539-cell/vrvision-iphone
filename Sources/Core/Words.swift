@@ -3,7 +3,7 @@ import Foundation
 /// What can be opened by voice.
 enum Thing: Equatable {
     case menu, youtube, tiktok, instagram, telegram, gmail, x, facebook, twitch, soundcloud, google
-    case game, camera, binoculars, timer, settings, keyboard, call, chat, sites, paint
+    case game, camera, binoculars, timer, settings, keyboard, call, chat, sites, paint, lumix
     var isSite: Bool { [.youtube, .tiktok, .instagram, .telegram, .gmail, .x, .facebook, .twitch, .soundcloud, .google].contains(self) }
 }
 
@@ -35,7 +35,7 @@ enum Words {
         ("гугл", .google), ("google", .google),
     ]
     private static let others: [(stem: String, thing: Thing)] = [
-        ("камер", .camera), ("бинокл", .binoculars), ("таймер", .timer), ("настройк", .settings), ("меню", .menu), ("клавиатур", .keyboard),
+        ("люмикс", .lumix), ("лумикс", .lumix), ("lumix", .lumix), ("фотоаппарат", .lumix), ("монитор", .lumix), ("камер", .camera), ("бинокл", .binoculars), ("таймер", .timer), ("настройк", .settings), ("меню", .menu), ("клавиатур", .keyboard),
         ("чат", .chat), ("сообщени", .chat), ("переписк", .chat), ("мессендж", .chat), ("звон", .call), ("сайт", .sites), ("рисова", .paint), ("порисова", .paint), ("рисун", .paint), ("рисовалк", .paint), ("краск", .paint),
         ("почта", .gmail), ("почту", .gmail), ("почте", .gmail),
     ]
