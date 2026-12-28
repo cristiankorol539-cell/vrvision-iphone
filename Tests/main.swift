@@ -646,6 +646,23 @@ check("somebody goes on talking: she does not wait for ever", listen(film, until
 let letter = (0..<30).map { (0.2 + Double($0) * 0.3, "Байра напиши привет" + String(repeating: " бла", count: $0)) }
 check("a long message is heard to its end", listen(letter, until: 14).first.map { $0.t > 9 } ?? false)
 
+// MARK: Talking
+
+check("whose key it is", Mind.service(for: "gsk_abc") == Mind.groq && Mind.service(for: "sk-or-v1-abc") == Mind.router && Mind.service(for: "") == nil)
+let talkParts = Mind.parts("Сейчас **исправим**! 😄\n>> найди на ютубе смешные видео")
+check("she says it, and does it: \(talkParts)", talkParts.says == "Сейчас исправим!" && talkParts.order == "найди на ютубе смешные видео")
+check("the order is one of ours", Words.wishes(Words.split(talkParts.order)) == [.find("смешные видео", .youtube)])
+check("only talk", Mind.parts("Отлично, а у тебя?").order.isEmpty)
+check("she does not go on for ever", Mind.parts(String(repeating: "Это длинно. ", count: 90)).says.count <= 420)
+check("the AI calls and writes to nobody", !Mind.allows(.phone(["виталий"])) && !Mind.allows(.write("привет")) && !Mind.allows(.send) && !Mind.allows(.tap("купить")) && Mind.allows(.open(.youtube)))
+var talk = Mind()
+let talkLetter = talk.letter("Как дела?", model: "openai/gpt-oss-120b", open: "", clock: "12:00", 0).flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+check("the letter", (talkLetter?["messages"] as? [[String: String]])?.last == ["role": "user", "content": "Как дела?"])
+let talkAnswer = talk.read(Data(#"{"choices":[{"message":{"content":"Лучше всех!"}}]}"#.utf8))
+check("the answer is remembered", talkAnswer?.says == "Лучше всех!" && talk.turns.count == 2 && talk.read(Data("{}".utf8)) == nil)
+_ = talk.letter("Привет", model: "x", open: "", clock: "", 5000)
+check("after a while it is another talk", talk.turns.count == 1)
+
 // MARK: Drawing in the air
 
 var sketch = Sketch()
@@ -842,6 +859,8 @@ _ = typing.press(.signs)
 boxes(typing, "Signs")
 check("a resting finger does not switch back", typing.keys.firstIndex { $0.key == .language } == languageAt && typing.keys.firstIndex { $0.key == .erase } == eraseAt)
 check("after a space the letters come back", typing.press(.space) == " " && typing.page == .latin)
+
+check("the last word: with the spaces after it", ["привет мир".lastWord, "привет ".lastWord, "мир".lastWord, "".lastWord, "  ".lastWord, "да 👋🏽".lastWord] == [3, 7, 3, 0, 2, 1])
 
 // MARK: The big camera
 
