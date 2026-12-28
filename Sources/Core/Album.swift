@@ -3,7 +3,7 @@ import simd
 
 /// The room as it looks in the light: pictures, each with the place it was taken from and how far everything in it is.
 /// The LiDAR knows only distances. From these pictures the shapes it feels in the dark get their colours and patterns back.
-struct Album {
+struct RoomAlbum {
     static let width = 512, height = 384, most = 96
     static let views = 6 // so many are laid over each other at a time
     static let reach: Float = 5 // metres: the distance is kept in one byte
@@ -19,14 +19,14 @@ struct Album {
         func sees(_ place: Vec3) -> Float? {
             let p = pose.turn.inverse.act(place - pose.place)
             guard p.z < -0.3, let at = lens.project(p), at.x > 0.03, at.y > 0.03, at.x < 0.97, at.y < 0.97 else { return nil }
-            let there = far[Int(at.y * Float(Album.down)) * Album.across + Int(at.x * Float(Album.across))]
+            let there = far[Int(at.y * Float(RoomAlbum.down)) * RoomAlbum.across + Int(at.x * Float(RoomAlbum.across))]
             return there > 0.05 && abs(there + p.z) < 0.1 - 0.06 * p.z ? -p.z : nil
         }
 
         /// For the shader: from the room into this picture, its lens, and in which layer it lies.
         func way(_ layer: Int) -> [SIMD4<Float>] {
             let back = pose.turn.inverse
-            return Album.columns(Pose(turn: back, place: back.act(-pose.place))) + [lens.numbers, SIMD4(Float(layer), 0, 0, 0)]
+            return RoomAlbum.columns(Pose(turn: back, place: back.act(-pose.place))) + [lens.numbers, SIMD4(Float(layer), 0, 0, 0)]
         }
     }
 
