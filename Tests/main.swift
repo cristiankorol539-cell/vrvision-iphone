@@ -70,6 +70,26 @@ func scene(wall: Float, finger: Vec3?, thickness: Float = 0.008) -> DepthMap {
     }
     return map
 }
+// The map for the eyes: a thing in front of a wall, a black ring around it, and a hole too big to guess.
+do {
+    var ring = DepthMap(width: 320, height: 240, metres: [Float](repeating: 3, count: 320 * 240))
+    for y in 0..<240 {
+        for x in 0..<320 {
+            let off = hypot(Float(x - 90), Float(y - 120))
+            if off < 30 { ring.metres[y * 320 + x] = 1 } else if off < 46 { ring.metres[y * 320 + x] = x % 2 == 0 ? 0 : .nan }
+            if x > 220, x < 300, y > 60, y < 180 { ring.metres[y * 320 + x] = 0 }
+        }
+    }
+    let whole = ring.filled(), start = Date()
+    check("no black ring", (0..<240).allSatisfy { y in (0..<200).allSatisfy { x in whole[y * 320 + x] > 0.9 && whole[y * 320 + x] < 3.1 } })
+    check("the ring is shared", abs(whole[120 * 320 + 90 + 33] - 1) < 0.01 && abs(whole[120 * 320 + 90 + 43] - 3) < 0.01)
+    check("a big hole stays open", whole[120 * 320 + 260] == 0 && abs(whole[120 * 320 + 224] - 3) < 0.01)
+    check("the finger's map is not touched", ring.metres[120 * 320 + 90 + 36] == 0)
+    for _ in 0..<20 { _ = ring.filled() }
+    print("closing the gaps: \(-start.timeIntervalSinceNow / 20 * 1000) ms")
+    let full = DepthMap(width: 4, height: 3, metres: (1...12).map { Float($0) })
+    check("nothing to close", full.filled() == full.metres)
+}
 for (x, y, z) in [(0.0, 0.0, 0.45), (0.1, -0.08, 0.35), (-0.15, 0.05, 0.6), (0.05, -0.1, 0.25)] as [(Float, Float, Float)] {
     let tip = Vec3(x, y, -z)
     let seen = Finger.distance(along: tip, in: scene(wall: 2.5, finger: tip), lens: narrow, toDepth: toDepth)
@@ -542,6 +562,8 @@ let sayings: [(String, [Wish]?)] = [
     ("Байра включи ночной режим", [.night(1)]),
     ("Байра темно ничего не вижу", [.night(1)]),
     ("Байра включи лидар", [.night(2)]),
+    ("Байра включи тепловизор", [.night(3)]),
+    ("Байра выключи тепловизор", [.night(0)]),
     ("Байра выключи ночь", [.night(0)]),
     ("Байра пауза", [.play(false)]),
     ("Байра поставь на паузу", [.play(false)]),
