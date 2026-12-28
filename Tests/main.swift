@@ -252,7 +252,8 @@ check("a flick up", play([(0, 0, 0), (0.4, 0, 0), (0.6, 0.02, 0.25)]) == [.up])
 check("a flick to the left", play([(0, 0, 0), (0.4, 0, 0), (0.6, -0.25, 0.02)]) == [.left])
 check("the hand goes back: only one swipe", play([(0, 0, 0), (0.4, 0, 0), (0.6, 0, 0.25), (0.7, 0, 0.25), (0.95, 0, 0), (1.2, 0, 0)]) == [.up])
 check("back, and the next flick", play([(0, 0, 0), (0.4, 0, 0), (0.6, 0, 0.25), (0.7, 0, 0.25), (0.95, 0, 0), (1.3, 0, 0), (1.5, 0, 0.25)]) == [.up, .up])
-check("after a rest it goes the other way too", play([(0, 0, 0), (0.4, 0, 0), (0.6, 0, 0.25), (1.3, 0, 0.25), (1.5, 0, 0)]) == [.up, .down])
+check("after a rest it goes the other way too", play([(0, 0, 0), (0.4, 0, 0), (0.6, 0, 0.25), (1.65, 0, 0.25), (1.85, 0, 0)]) == [.up, .down])
+check("a moment up there, then the hand goes back: only one swipe", play([(0, 0, 0), (0.4, 0, 0), (0.6, 0, 0.25), (1.1, 0, 0.25), (1.3, 0, 0)]) == [.up])
 check("calmly to another place in half a second: no swipe", play([(0, 0, 0), (0.4, 0, 0), (0.9, 0, 0.25)]).isEmpty)
 check("slowly to another place: no swipe", play([(0, 0, 0), (0.4, 0, 0), (1.2, 0, 0.3)]).isEmpty)
 check("waving by without a rest: no swipe", play([(0, -0.6, 0), (0.5, 0.6, 0.1), (1.0, -0.6, 0)]).isEmpty)
@@ -266,14 +267,15 @@ check("a trembling finger: no swipe", play([(0, 0, 0), (0.2, 0.02, 0), (0.3, -0.
 /// A hand with its fingers up, this far away, in a camera with this focal length.
 func hand(at away: Float, focal: Float = 0.97, upside: Bool = false) -> HandShape {
     let s = focal / away, up: Float = upside ? 1 : -1
-    return HandShape(wrist: Vec2(0.6, 0.6), indexBase: Vec2(0.6 - 0.035 * s, 0.6 + up * 0.09 * s), indexJoint: Vec2(0.6 - 0.035 * s, 0.6 + up * 0.15 * s),
-                     indexTip: Vec2(0.6 - 0.035 * s, 0.6 + up * 0.17 * s), middleBase: Vec2(0.6, 0.6 + up * 0.09 * s), middleTip: Vec2(0.6, 0.6 + up * 0.17 * s),
-                     littleBase: Vec2(0.6 + 0.035 * s, 0.6 + up * 0.08 * s))
+    func p(_ x: Float, _ y: Float) -> Vec2 { Vec2(0.6 + x * s, 0.6 + up * y * s) }
+    return HandShape(wrist: p(0, 0), indexBase: p(-0.035, 0.09), indexJoint: p(-0.035, 0.15), indexTip: p(-0.035, 0.17),
+                     middleBase: p(0, 0.09), middleTip: p(0, 0.17), littleBase: p(0.035, 0.08))
 }
 check("the size tells the distance", near(Owner.guess(hand(at: 0.5), focal: 0.97), 0.5, 0.03) && near(Owner.guess(hand(at: 1.4), focal: 0.97), 1.4, 0.08))
 func mine(_ shape: HandShape, _ palm: Float?, _ wrist: Float?) -> Bool { Owner.mine(shape, guess: Owner.guess(shape, focal: 0.97), palm: palm, wrist: wrist) }
 check("your own hand", mine(hand(at: 0.45), 0.45, 0.4) && mine(hand(at: 0.7), 0.7, 0.62) && mine(hand(at: 0.5), nil, nil))
 check("the LiDAR missed your hand", mine(hand(at: 0.45), 2.3, 2.3))
+check("the LiDAR missed your stretched arm", mine(hand(at: 0.7), 2.3, 2.3))
 check("somebody across the room", !mine(hand(at: 1.5), 1.5, 1.4) && !mine(hand(at: 1.5), nil, nil))
 check("somebody opposite reaches out to you", !mine(hand(at: 0.7, upside: true), 0.7, 0.8))
 check("your hand hanging down", mine(hand(at: 0.5, upside: true), 0.5, 0.48))
