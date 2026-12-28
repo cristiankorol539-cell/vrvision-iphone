@@ -46,8 +46,6 @@ enum Shader {
     constexpr sampler soft(filter::linear, mip_filter::linear, address::clamp_to_edge);
     constexpr sampler blocks(filter::nearest, address::clamp_to_edge);
 
-    constexpr sampler mirror(filter::linear, address::mirrored_repeat);
-
     constant float3 lightOf = float3(0.299, 0.587, 0.114);
 
     // At night: the dark becomes clear, and a lamp stays a lamp. The same as LowLight.lift.
@@ -220,24 +218,39 @@ enum Shader {
         return mix(c, c * 0.6 + float3(0.0, 0.008, 0.018), water) + (luck(d * 911.0) - 0.5) / 255.0; // the noise hides the steps of 8 bits
     }
 
+    // The camera's picture in 64 x 48 points: the light that goes on beyond its edge is taken from here.
+    fragment float4 haze(Corner in [[stage_in]],
+                         constant Uniforms &u [[buffer(0)]],
+                         texture2d<float> video [[texture(0)]],
+                         texture2d<float> tint [[texture(3)]]) {
+        float2 p = float2(in.pos.x + 1.0, 1.0 - in.pos.y) * 0.5;
+        float3 sum = float3(0.0);
+        for (int i = 0; i < 64; i++) {
+            float2 aside = (float2(float(i % 8), float(i / 8)) - 3.5) / 8.0;
+            sum += rawAt(video, tint, p + aside / float2(64.0, 48.0), u);
+        }
+        return float4(sum / 64.0, 1.0);
+    }
+
     // The live picture. Beyond the camera's edge its own light goes on, softer and darker the further
-    // out: always from this very moment, and without a visible border.
-    static float3 around(texture2d<float> video, texture2d<float> tint, float2 p, constant Uniforms &u) {
+    // out: always from this very moment, without stripes and without a visible border.
+    static float3 around(texture2d<float> video, texture2d<float> tint, texture2d<float> light, float2 p, constant Uniforms &u) {
+        float sharp = smoothstep(0.0, 0.04, edgeOf(p));
+        float3 seen = float3(0.0);
+        if (sharp > 0.0) seen = u.dark.y > 0.5 ? calmAt(video, tint, p, u) : seenAt(video, tint, p, u);
+        if (sharp >= 1.0) return seen;
         float2 rim = clamp(p, 0.0, 1.0);
         float beyond = length((p - rim) * float2(1.0, 0.75)); // round corners
-        if (beyond <= 0.0) return u.dark.y > 0.5 ? calmAt(video, tint, p, u) : seenAt(video, tint, p, u);
-        float2 shake = u.dark.x < 1.01 ? float2(0.0) : float2(luck(float3(p * 911.0, 1.0)), luck(float3(p * 911.0, 2.0))) * 0.006 - 0.003; // or lifted grain grows into stripes
-        p = mix(rim, p, 0.1) + shake; // only the outermost strip is mirrored: no second window appears
-        float wide = clamp(beyond * 0.9, 0.003, 0.07), light = u.apart.w;
+        float wide = 0.02 + min(0.12, beyond * 0.6), coarse = min(2.5, beyond * 14.0);
+        float2 middle = rim + (0.5 - rim) * min(0.3, beyond);
         float3 sum = float3(0.0);
-        for (int i = 0; i < 16; i++) {
-            float part = (float(i) + 0.5) / 16.0, a = float(i) * 2.39996;
-            float2 q = p + wide * sqrt(part) * float2(cos(a) * 0.75, sin(a));
-            float4 c = video.sample(mirror, q, level(0.0));
-            float2 t = tint.sample(mirror, q, level(0.0)).rg - 0.5;
-            sum += (1.1 - part) * (light < 0.5 ? c.rgb : clamp(float3(c.r + 1.402 * t.y, c.r - 0.344 * t.x - 0.714 * t.y, c.r + 1.772 * t.x), 0.0, 1.0));
+        for (int i = 0; i < 12; i++) {
+            float r = wide * sqrt((float(i) + 0.5) / 12.0), a = float(i) * 2.39996;
+            sum += light.sample(soft, middle + r * float2(cos(a) * 0.75, sin(a)), level(coarse)).rgb;
         }
-        return lift(sum / 9.6, u) * exp(-7.0 * beyond * beyond); // 9.6: all the (1.1 - part) together; lifted once, like calmAt
+        float3 glow = lift(sum / 12.0, u) * exp(-7.0 * beyond * beyond);
+        glow = max(glow + (luck(float3(p * 911.0, 1.0)) - 0.5) / 255.0, 0.0); // hides the steps of 8 bits
+        return mix(glow, seen, sharp);
     }
     // The room.
     fragment float4 picture(Corner in [[stage_in]],
@@ -245,7 +258,8 @@ enum Shader {
                             texture2d<float> video [[texture(0)]],
                             texture2d<float> depth [[texture(1)]],
                             texture2d<float> closer [[texture(2)]],
-                            texture2d<float> tint [[texture(3)]]) {
+                            texture2d<float> tint [[texture(3)]],
+                            texture2d<float> light [[texture(4)]]) {
         float3 ray = rayAt(in.pos, u);
 
         // Turned to where the head is now.
@@ -255,7 +269,7 @@ enum Shader {
         float close = elsewhere ? nearAt(ray, u, depth) : 1.0;
         float3 colour = float3(0.0);
         if (close > 0.0 || u.place.x < 0.999) {
-            colour = around(video, tint, placeIn(u.video, u.warp * ray), u) * u.show.x;
+            colour = around(video, tint, light, placeIn(u.video, u.warp * ray), u) * u.show.x;
             if (u.dark.z > 0.001) {
                 float unseen = 1.0 - smoothstep(0.1, 0.4, dot(colour, lightOf)); // only where the camera sees nothing
                 if (unseen > 0.0) colour = max(colour, shapesAt(ray, u, depth) * unseen * u.dark.z);
