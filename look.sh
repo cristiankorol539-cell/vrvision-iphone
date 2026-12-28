@@ -36,7 +36,11 @@ for name in warm call paint chat hold keyboard menu sites settings dark voice ci
   fi
   stamp $name; SIMCTL_CHILD_LOOK=$name xcrun simctl launch --terminate-running-process "$phone" app.vrvision.goggles
   case $name in warm) sleep 20;; page|walk|cinema|voice|keyboard) sleep 13;; *) sleep 8;; esac
-  xcrun simctl io "$phone" screenshot "look/app-$name.png"
+  for _ in 1 2 3 4; do # a slow Mac has not drawn anything yet: the picture is white and small
+    xcrun simctl io "$phone" screenshot "look/app-$name.png"
+    [ "$(stat -f %z "look/app-$name.png")" -gt 200000 ] && break
+    sleep 5
+  done
 done
 xcrun simctl spawn "$phone" log show --last 3m --predicate 'process == "VRVision" AND messageType >= 16' --style compact | tail -40
 ls -l look
