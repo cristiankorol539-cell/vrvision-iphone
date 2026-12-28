@@ -331,14 +331,17 @@ async function friend(inbox, secret) {
     let fresh;
     try { fresh = await navigator.mediaDevices.getUserMedia({ video }); }
     catch (e) {
+      if (!mine) return;
       if (!old || e.name === 'NotAllowedError') throw e;
       old.stop(); // some phones open only one camera at a time
       try { fresh = await navigator.mediaDevices.getUserMedia({ video }); }
       catch { fresh = await navigator.mediaDevices.getUserMedia({ video: await wanted(side) }); which = side; note('Другая камера не открылась, осталась прежняя.'); }
     }
     const track = fresh.getVideoTracks()[0];
+    if (!mine) { track.stop(); return; } // the call ended meanwhile
     side = which;
-    if (talk === 'on') await now?.video?.sender.replaceTrack(track);
+    if (talk === 'on') await now?.video?.sender.replaceTrack(track).catch(() => {});
+    if (!mine) { track.stop(); return; }
     if (old) { mine.removeTrack(old); old.stop(); }
     mine.addTrack(track);
     watch(track);
@@ -352,7 +355,7 @@ async function friend(inbox, secret) {
       if (!mine || !mine.getVideoTracks().includes(track) || faults > 4) return;
       faults += 1;
       await sleep(1000 * faults);
-      if (mine && !document.hidden) await camera(side).then(() => { faults = 0; }, () => {});
+      if (!busy && mine?.getVideoTracks().includes(track) && !document.hidden) await camera(side).then(() => { faults = 0; }, () => {});
     };
   }
 
@@ -469,7 +472,7 @@ async function friend(inbox, secret) {
     },
     view(data) { eyes.take(data); },
     track(track) { if (track.kind === 'audio') hear(track); },
-    lost(one) { if (now === one) { now = null; again?.(); } },
+    lost(one) { if (now === one) { now = null; if (talk === 'in') end(); again?.(); } }, // if he still calls, it rings again
   };
   buttons();
 
@@ -550,9 +553,12 @@ function screenOf(canvas, need, first) {
 }
 
 let tone = null;
+// Without a touch the browser lets nothing ring.
+if (guest) addEventListener('click', () => { try { tone ??= new AudioContext(); if (tone.state !== 'running') tone.resume().catch(() => {}); } catch {} });
 function beep() {
   try {
     tone ??= new AudioContext();
+    if (tone.state !== 'running') { tone.resume().catch(() => {}); return; }
     const o = tone.createOscillator(), g = tone.createGain(), t = tone.currentTime;
     o.frequency.value = 740;
     g.gain.setValueAtTime(0.0001, t); g.gain.exponentialRampToValueAtTime(0.18, t + 0.02); g.gain.exponentialRampToValueAtTime(0.0001, t + 0.35);
@@ -565,7 +571,7 @@ function beep() {
 // Waits for all friends at one address. tell(what): news for whoever shows it.
 function host(tell) {
   const friends = new Map(); // secret -> { key, one }
-  let post = null, name = '', talk = 'no', partner = null, voice = null, muted = false, sees = false, rate = 4_000_000, calm = 0, skipping = true, sent = 0, dropped = 0;
+  let post = null, name = '', talk = 'no', partner = null, voice = null, muted = false, sees = false, rate = 4_000_000, calm = 0, skipping = true, sent = 0, dropped = 0, big = 0, bigAt = 0, askedAt = 0;
   const eyes = document.querySelectorAll('.eye video'), picture = new MediaStream();
   for (const eye of eyes) eye.srcObject = picture;
   const person = (secret) => friends.get(secret);
@@ -639,7 +645,10 @@ function host(tell) {
   function word(secret, m) {
     if (m.k === 'text' && typeof m.text === 'string' && typeof m.id === 'string') { to(secret, { k: 'ack', id: m.id }); tell({ k: 'text', friend: secret, id: m.id, text: m.text.slice(0, 4000), t: Number(m.t) || Date.now() }); }
     if (m.k === 'ack') tell({ k: 'ack', id: m.id });
-    if (m.k === 'hi' && talk === 'on' && partner === secret) { if (m.talk === 'on') attach(); else end(); }
+    if (m.k === 'hi' && talk === 'on' && partner === secret) {
+      if (m.talk === 'on') { skipping = true; to(secret, { k: 'see', on: sees }); attach(); } else end(); // what was lost on the way cannot be built upon
+    }
+    if (m.k === 'hi' && talk === 'in' && partner === secret && m.talk !== 'out') change('no'); // he opened the page anew and calls no more
     if (m.k === 'ring') {
       if (talk === 'out' && partner === secret) { to(secret, { k: 'accept' }); begin(secret); }
       else if (talk === 'no') change('in', secret);
@@ -700,10 +709,12 @@ function host(tell) {
     frame(text, key, time) {
       const view = person(partner)?.one?.view;
       if (talk !== 'on' || !sees || view?.readyState !== 'open') return;
-      const waits = view.bufferedAmount;
-      if (waits > rate / 8 * 0.35) { if (!skipping) { skipping = true; dropped += 1; rate = Math.max(500_000, rate * 0.7); calm = 0; tell({ k: 'rate', rate }); } return; }
-      if (skipping) { if (!key) { if (waits < 20_000) tell({ k: 'need' }); return; } skipping = false; }
+      const waits = view.bufferedAmount, moment = performance.now();
+      // A whole picture is many times bigger: it alone is no sign of a slow line.
+      if (waits > rate / 8 * 0.35 + (moment - bigAt < 1000 ? big : 0)) { if (!skipping) { skipping = true; dropped += 1; rate = Math.max(500_000, rate * 0.7); calm = 0; tell({ k: 'rate', rate }); } return; }
+      if (skipping) { if (!key) { if (waits < 20_000 && moment - askedAt > 300) { askedAt = moment; tell({ k: 'need' }); } return; } skipping = false; }
       const data = from64(text), size = 48_000, all = Math.ceil(data.length / size);
+      if (key) { big = data.length; bigAt = moment; }
       for (let part = 0; part < all; part++) {
         const bit = data.subarray(part * size, (part + 1) * size), box = new Uint8Array(12 + bit.length), head = new DataView(box.buffer);
         head.setUint16(0, part); head.setUint16(2, all); head.setUint8(4, key ? 1 : 0); head.setUint32(8, time);
