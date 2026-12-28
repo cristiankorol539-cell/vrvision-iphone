@@ -326,4 +326,151 @@ enum PageScript {
       return {touch:touch,opened:opened,field:state,type:type,erase:erase,enter:enter};
     })()))
     """
+
+    // BEGIN pull and tidy
+    /// Closed fingers pull the page along: grab(x, y), pull(dx, dy), drop(speed x, speed y), all in points of the page.
+    static let pull = """
+    (window.__vrPull||(window.__vrPull=(function(){
+      var s=null;
+      function size(n,up){ return up?n.clientHeight:n.clientWidth; }
+      function whole(n,up){ return up?n.scrollHeight:n.scrollWidth; }
+      function above(n){ return n.parentElement||(n.getRootNode&&n.getRootNode().host)||null; }
+      function goes(n,up){
+        if(whole(n,up)-size(n,up)<8||size(n,up)<60) return false;
+        var c=getComputedStyle(n), over=up?c.overflowY:c.overflowX;
+        if(n!==document.scrollingElement) return /auto|scroll|overlay/.test(over);
+        var b=getComputedStyle(document.body);
+        return !(/hidden|clip/.test(over)||over==='visible'&&/hidden|clip/.test(up?b.overflowY:b.overflowX));
+      }
+      function more(n,up,go){ // is there still something that way?
+        var p=up?n.scrollTop:n.scrollLeft, room=whole(n,up)-size(n,up);
+        if(/reverse/.test(getComputedStyle(n).flexDirection)&&p<=0) p+=room;
+        return go>0?p<room-3:p>3;
+      }
+      function hold(n,key){ // our own soft movement: the browser's snapping would pull against the finger
+        if(n.__glide) n.__glide.stop();
+        var snap=n.style.scrollSnapType, soft=n.style.scrollBehavior, kind=getComputedStyle(n).scrollSnapType, next=0, last=0;
+        n.style.scrollSnapType='none'; n.style.scrollBehavior='auto';
+        var me={n:n,key:key,snaps:!!kind&&kind!=='none',from:n[key],shown:n[key],goal:n[key]};
+        function follow(){ me.shown+=(me.goal-me.shown)*0.5; n[key]=me.shown; next=requestAnimationFrame(follow); }
+        me.stop=function(){ cancelAnimationFrame(next); clearTimeout(last); n.style.scrollSnapType=snap; n.style.scrollBehavior=soft; if(n.__glide===me) n.__glide=null; };
+        me.glide=function(to,time){
+          cancelAnimationFrame(next);
+          var a=me.shown, t0=performance.now();
+          function step(){ var k=Math.min(1,(performance.now()-t0)/time); n[key]=a+(to-a)*(1-Math.pow(1-k,3)); if(k<1) next=requestAnimationFrame(step); else me.stop(); }
+          next=requestAnimationFrame(step);
+          last=setTimeout(function(){ n[key]=to; me.stop(); },time+150); // also when the page skips its pictures
+        };
+        n.__glide=me;
+        next=requestAnimationFrame(follow);
+        return me;
+      }
+      function send(type,dx,dy){
+        var X=s.x+dx, Y=s.y+dy, one=new Touch({identifier:7,target:s.e,clientX:X,clientY:Y,pageX:X+scrollX,pageY:Y+scrollY,screenX:X,screenY:Y,radiusX:9,radiusY:9,force:1});
+        var on=type==='touchend'?[]:[one];
+        if(!s.e.dispatchEvent(new TouchEvent(type,{bubbles:true,cancelable:true,composed:true,touches:on,targetTouches:on,changedTouches:[one]}))) s.heard=true;
+      }
+      function key(up,go){
+        var k=up?(go>0?'ArrowDown':'ArrowUp'):(go>0?'ArrowRight':'ArrowLeft'), c={ArrowLeft:37,ArrowUp:38,ArrowRight:39,ArrowDown:40}[k];
+        ['keydown','keyup'].forEach(function(w){ (document.activeElement||document.body).dispatchEvent(new KeyboardEvent(w,{key:k,code:k,keyCode:c,which:c,bubbles:true,cancelable:true})); });
+      }
+
+      // The fingers have closed on the page here.
+      function grab(x,y){
+        if(s) drop(0,0);
+        s={e:document.elementFromPoint(x,y)||document.body,x:x,y:y,dx:0,dy:0,mode:'',heard:false};
+        return s.e.tagName;
+      }
+      // They are this far from there now.
+      function pull(dx,dy){
+        if(!s) return '';
+        s.dx=dx; s.dy=dy;
+        if(!s.mode){
+          if(Math.max(Math.abs(dx),Math.abs(dy))<8) return '';
+          s.up=Math.abs(dy)>=Math.abs(dx);
+          var go=(s.up?dy:dx)<0?1:-1, n=s.e;
+          while(n&&!(goes(n,s.up)&&more(n,s.up,go))) n=above(n);
+          if(n){ s.mode='scroll'; s.held=hold(n,s.up?'scrollTop':'scrollLeft'); }
+          else try{ s.seen=s.e.getBoundingClientRect(); s.mode='touch'; send('touchstart',0,0); }catch(e){ s.mode='key'; }
+        }
+        if(s.mode==='scroll') s.held.goal=s.held.from-(s.up?dy:dx);
+        if(s.mode==='touch') send('touchmove',s.up?0:dx,s.up?dy:0); // straight: a crooked finger would open something else
+        return s.mode;
+      }
+      // They have opened. vx, vy: how quick they were, in points a second.
+      function drop(vx,vy){
+        if(!s) return '';
+        var me=s, up=me.up, way=up?me.dy:me.dx, v=-(up?vy:vx), mode=me.mode;
+        if(mode==='scroll'){
+          var h=me.held, n=h.n, part=size(n,up), by=h.goal-h.from;
+          if(h.snaps){ // exactly to the next film, or back
+            var go=Math.abs(v)>250?Math.sign(v):Math.abs(by)>part*0.12?Math.sign(by):0, to=h.from;
+            if(by*go<0) go=0; // the hand went back: changed your mind
+            if(go){
+              var row=n; while(row.children.length===1) row=row.children[0];
+              var zero=n===document.scrollingElement?0:(up?n.getBoundingClientRect().top:n.getBoundingClientRect().left), best=null;
+              for(var i=0;i<row.children.length;i++){
+                var b=row.children[i].getBoundingClientRect(), d=(up?b.top:b.left)-zero+n[h.key]-h.from;
+                if((up?b.height:b.width)>part*0.3&&d*go>part*0.2&&(best===null||Math.abs(d)<Math.abs(best))) best=d;
+              }
+              to=h.from+(best===null?go*part:best);
+            }
+            h.glide(to,300);
+          }else h.glide(h.goal+Math.max(-part*2,Math.min(part*2,v*0.4)),Math.abs(v)>80?750:160);
+        }
+        if(mode==='touch'){
+          send('touchend',up?0:me.dx,up?me.dy:0);
+          setTimeout(function(){
+            var b=me.e.getBoundingClientRect();
+            if(!me.heard&&me.e.isConnected&&Math.abs(way)>50&&Math.hypot(b.top-me.seen.top,b.left-me.seen.left)<8) key(up,way<0?1:-1);
+          },320);
+        }
+        if(mode==='key'&&Math.abs(way)>50) key(up,way<0?1:-1);
+        s=null;
+        return mode;
+      }
+      return {grab:grab,pull:pull,drop:drop};
+    })()))
+    """
+
+    /// Sites put a window "open this in our app" over everything, and its only button leads out of here. Those windows go.
+    static let tidy = """
+    (function(){
+      var ours=/(^|[.])(tiktok|instagram|facebook|youtube|twitch|x|soundcloud|google)[.](com|tv)$/;
+      if(window.__vrTidy||window!==window.top||!ours.test(location.hostname)) return; window.__vrTidy=true;
+      var names='(tiktok|instagram|facebook|twitch|soundcloud|youtube|gmail|x)';
+      var open=new RegExp('^(открыть (в )?(приложени[еия]|'+names+')( '+names+')?|(установить|скачать) приложение|(open|use|get|view|continue|watch) (in |on )?(the )?('+names+' )?app|(open|get) (in )?'+names+'|(in (der )?)?('+names+'[- ])?app (öffnen|nutzen|verwenden|holen)|'+names+' öffnen|(in (der )?)?app öffnen|відкрити (в |у )?(застосун(ок|ку)|'+names+'))$','i');
+      var later=/^(не сейчас|позже|не интересует|остаться в браузере|продолжить в (браузере|веб-версии)|not now|maybe later|no,? thanks|(i.?m |i am )?not interested|(stay|continue) (in|on|with) (the )?(mobile )?(browser|web|website|site)|jetzt nicht|nicht jetzt|später|nein,? danke|kein interesse|(im|mit dem) browser (bleiben|fortfahren)|weiter im browser|не зараз|пізніше|залишитися в браузері)$/i;
+      var known='section[data-e2e=bottom-cta-container],.smart-kap-popup__confirm,[data-e2e=fyp-launch-popup-confirm],[data-key-interaction=cta_open_app],button[class*=ButtonCTAOpenApp]';
+      function words(n){ return (n.innerText||n.getAttribute('aria-label')||'').replace(/ +/g,' ').trim(); }
+      function shown(n){ return n.getClientRects().length>0; }
+      // The outermost box that holds nothing but this.
+      function whole(n){
+        var most=words(n).length+170;
+        for(var p=n.parentElement;p&&p!==document.body&&p!==document.documentElement;p=p.parentElement){
+          if(p.querySelector('video,main,article,input,textarea,[role=main],[contenteditable]')||words(p).length>most) break;
+          n=p;
+        }
+        return n;
+      }
+      function away(n){
+        whole(n).style.setProperty('display','none','important');
+        if(document.body.style.overflow==='hidden') document.body.style.overflow=''; // the page was locked under it
+      }
+      function look(){
+        document.querySelectorAll(known).forEach(function(n){ if(shown(n)) away(n); });
+        var all=Array.prototype.filter.call(document.querySelectorAll('button,a,[role=button]'),function(n){ var l=(n.textContent||'').length; return l>2&&l<50; });
+        all.forEach(function(n){
+          if(!open.test(words(n))||!shown(n)) return;
+          var box=whole(n), out=all.filter(function(m){ return box.contains(m)&&later.test(words(m)); })[0];
+          if(out) out.click(); else away(n);
+        });
+      }
+      var timer=0;
+      function soon(){ if(!timer) timer=setTimeout(function(){ timer=0; try{ look(); }catch(e){} },700); }
+      new MutationObserver(soon).observe(document.documentElement,{childList:true,subtree:true});
+      soon();
+    })()
+    """
+    // END pull and tidy
 }

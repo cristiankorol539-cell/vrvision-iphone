@@ -16,8 +16,12 @@ struct Press {
     static let median = 5           // measurements: takes the trembling out of the depth
     static let deepFor = 3          // measurements in a row
     static let moved: Float = 0.09  // radians: still the same place
+    static let movedOnPage: Float = 0.055 // a page has no buttons we know of: only the place counts
+    static let patience = 0.2       // seconds beside the button, or unseen: nobody holds a finger perfectly still
 
     var holdTime = 0.7
+    /// The finger has just left the button and may come back: the ring waits.
+    var waits: Bool { leftAt != nil }
 
     private var target: Int?
     private var entered = 0.0
@@ -29,19 +33,37 @@ struct Press {
     private var ringSpent = false // after a press the ring starts again only on another button
     private var holdFrom = 0.0
     private var holdAt = Vec3(0, 0, -1)
+    private var pushAt = Vec3(0, 0, -1)
+    private var leftAt: Double?
+    private var lastAt = 0.0, step = 0.0
+    private var shown: Float = 0
 
     /// target: the button under the finger. tip: its direction. distance: of the finger tip, if known.
     /// repeats: goes on pressing while the finger stays (plus and minus).
-    mutating func update(t: Double, target: Int?, tip: Vec3, distance: Float?, repeats: Bool = false) -> Result {
+    /// roams: the target is a whole page, so another place on it is another button.
+    mutating func update(t: Double, target: Int?, tip: Vec3, distance: Float?, repeats: Bool = false, roams: Bool = false) -> Result {
+        let gap = max(0, t - lastAt)
+        lastAt = t
+        step = min(0.1, gap)
         if target != self.target {
+            if self.target != nil, !ringSpent, shown > 0.15, t - (leftAt ?? t) < Self.patience {
+                if leftAt == nil { leftAt = t }
+                holdFrom += gap
+                return Result(progress: shown, pressed: false, way: .hold)
+            }
             self.target = target
             entered = t
             forget()
             ringSpent = false
             holdFrom = t
             holdAt = tip
-        }
+            pushAt = tip
+            shown = 0
+        } else if gap > 0.1 { holdFrom += gap - 0.05 } // not seen for a moment: that time does not count
+        leftAt = nil
         guard target != nil else { return Result() }
+        // Wandering over the page, the hand comes closer and goes away: that is no push.
+        if roams, length(tip - pushAt) > 0.035 { forget(); entered = t; pushAt = tip }
 
         var pushed = Result()
         if let d = distance {
@@ -54,8 +76,9 @@ struct Press {
                 pushed = measure(t, d)
             }
         }
-        if pushed.pressed { return pushed }
-        var held = hold(t, tip)
+        if pushed.pressed { holdAt = tip; shown = 0; return pushed }
+        var held = hold(t, tip, roams)
+        shown = held.pressed ? 0 : held.progress
         if held.pressed, repeats { ringSpent = false; holdFrom = t }
         // A push shows only when it is well on its way: the trembling of the depth must not flicker.
         if pushed.progress > 0.4, pushed.progress > held.progress { held.progress = pushed.progress }
@@ -97,13 +120,19 @@ struct Press {
         return result
     }
 
-    private mutating func hold(_ t: Double, _ tip: Vec3) -> Result {
+    private mutating func hold(_ t: Double, _ tip: Vec3, _ roams: Bool) -> Result {
         var result = Result(progress: 0, pressed: false, way: .hold)
-        if ringSpent { return result }
-        if length(tip - holdAt) > Self.moved { holdFrom = t; holdAt = tip }
+        if ringSpent {
+            guard roams, length(tip - holdAt) > 0.04 else { return result }
+            ringSpent = false
+            holdFrom = t
+            holdAt = tip
+        }
+        if length(tip - holdAt) > (roams ? Self.movedOnPage : Self.moved) { holdFrom = t; holdAt = tip }
+        holdAt += (tip - holdAt) * Float(min(1, step * 0.7)) // an arm gets tired and sinks slowly
         let part = (t - holdFrom - Self.grace) / (holdTime - Self.grace)
         result.progress = Float(min(1, max(0, part)))
-        if part >= 1 { result.pressed = true; ringSpent = true }
+        if part >= 1 { result.pressed = true; ringSpent = true; holdAt = tip }
         return result
     }
 }

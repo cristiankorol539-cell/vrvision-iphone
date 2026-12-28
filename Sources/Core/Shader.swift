@@ -67,6 +67,30 @@ enum Shader {
         return clamp(float3(c.r + 1.402 * t.y, c.r - 0.344 * t.x - 0.714 * t.y, c.r + 1.772 * t.x), 0.0, 1.0);
     }
 
+    static float lightAt(texture2d<float> video, float2 p, constant Uniforms &u) {
+        float4 c = video.sample(soft, p, level(0.0));
+        return u.apart.w < 0.5 ? dot(c.rgb, lightOf) : c.r;
+    }
+
+    // Clearer edges: every point goes a little away from its four neighbours. Where they already differ strongly
+    // it does less, so nothing gets a white border, and in the dark nothing at all: there it would be grain.
+    // fine: how far the next point of the screen is in the picture.
+    static float3 crispAt(texture2d<float> video, texture2d<float> tint, float2 p, float2 fine, constant Uniforms &u) {
+        float3 c = rawAt(video, tint, p, u);
+        float strength = 0.14 * (1.0 - clamp((u.dark.x - 1.0) * 2.0, 0.0, 1.0));
+        if (strength <= 0.0) return c;
+        float2 pixel = 1.0 / float2(video.get_width(), video.get_height());
+        float2 one = clamp(fine, pixel, pixel * 2.5);
+        float own = lightAt(video, p, u);
+        float a = lightAt(video, p + float2(one.x, 0.0), u), b = lightAt(video, p - float2(one.x, 0.0), u);
+        float d = lightAt(video, p + float2(0.0, one.y), u), e = lightAt(video, p - float2(0.0, one.y), u);
+        float low = min(own, min(min(a, b), min(d, e))), high = max(own, max(max(a, b), max(d, e)));
+        float room = sqrt(clamp(min(low, 1.0 - high) / max(high, 0.02), 0.0, 1.0));
+        float w = -strength * room * smoothstep(0.012, 0.05, high - low); // an even wall has only grain
+        float next = clamp((own + (a + b + d + e) * w) / (1.0 + 4.0 * w), 0.0, 1.0);
+        return clamp(c + (next - own), 0.0, 1.0);
+    }
+
     static float3 seenAt(texture2d<float> video, texture2d<float> tint, float2 p, constant Uniforms &u) {
         return lift(rawAt(video, tint, p, u), u);
     }
@@ -234,10 +258,10 @@ enum Shader {
 
     // The live picture. Beyond the camera's edge its own light goes on, softer and darker the further
     // out: always from this very moment, without stripes and without a visible border.
-    static float3 around(texture2d<float> video, texture2d<float> tint, texture2d<float> light, float2 p, constant Uniforms &u) {
+    static float3 around(texture2d<float> video, texture2d<float> tint, texture2d<float> light, float2 p, float2 fine, constant Uniforms &u) {
         float sharp = smoothstep(0.0, 0.04, edgeOf(p));
         float3 seen = float3(0.0);
-        if (sharp > 0.0) seen = u.dark.y > 0.5 ? calmAt(video, tint, p, u) : seenAt(video, tint, p, u);
+        if (sharp > 0.0) seen = u.dark.y > 0.5 ? calmAt(video, tint, p, u) : lift(crispAt(video, tint, p, fine, u), u);
         if (sharp >= 1.0) return seen;
         float2 rim = clamp(p, 0.0, 1.0);
         float beyond = length((p - rim) * float2(1.0, 0.75)); // round corners
@@ -261,6 +285,7 @@ enum Shader {
                             texture2d<float> tint [[texture(3)]],
                             texture2d<float> light [[texture(4)]]) {
         float3 ray = rayAt(in.pos, u);
+        float2 at = placeIn(u.video, u.warp * ray), fine = fwidth(at); // asked for before anything branches
 
         // Turned to where the head is now.
         // Another place around you: your hands stay in front of it, and everything you could bump into.
@@ -269,7 +294,7 @@ enum Shader {
         float close = elsewhere ? nearAt(ray, u, depth) : 1.0;
         float3 colour = float3(0.0);
         if (close > 0.0 || u.place.x < 0.999) {
-            colour = around(video, tint, light, placeIn(u.video, u.warp * ray), u) * u.show.x;
+            colour = around(video, tint, light, at, fine, u) * u.show.x;
             if (u.dark.z > 0.001) {
                 float unseen = 1.0 - smoothstep(0.1, 0.4, dot(colour, lightOf)); // only where the camera sees nothing
                 if (unseen > 0.0) colour = max(colour, shapesAt(ray, u, depth) * unseen * u.dark.z);

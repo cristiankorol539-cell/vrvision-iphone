@@ -277,6 +277,22 @@ struct Sketch {
         })
     }
 
+    /// The room's places have got other numbers: the drawing stays where you see it.
+    mutating func recount(_ m: simd_float4x4) {
+        let turn = simd_quatf(m)
+        for i in lines.indices {
+            let p: SIMD4<Float> = m * SIMD4<Float>(lines[i].place, 1)
+            lines[i].place = Vec3(p.x, p.y, p.z)
+            lines[i].turn = (turn * lines[i].turn).normalized
+            lines[i].speed = turn.act(lines[i].speed)
+            lines[i].spin = turn.act(lines[i].spin)
+        }
+        if let old = floor { floor = old + m.columns.3.y }
+        live = []
+        times = []
+        version += 1
+    }
+
     /// The old drawing goes under what you have drawn meanwhile.
     mutating func bringBack(_ data: Data, to m: simd_float4x4) {
         guard let old = try? JSONDecoder().decode([Saved].self, from: data) else { return }
