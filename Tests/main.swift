@@ -717,11 +717,52 @@ boxes(typing, "Signs")
 check("a resting finger does not switch back", typing.keys.firstIndex { $0.key == .language } == languageAt && typing.keys.firstIndex { $0.key == .erase } == eraseAt)
 check("after a space the letters come back", typing.press(.space) == " " && typing.page == .latin)
 
+// MARK: The big camera
+
+func livePacket(_ more: Int, lies: Bool = false) -> Data {
+    var data = Data(repeating: 7, count: 32 + more)
+    data[30] = UInt8((lies ? more + 9 : more) / 256); data[31] = UInt8((lies ? more + 9 : more) % 256)
+    return data + Data([0xFF, 0xD8]) + Data(repeating: 1, count: 300) + Data([0xFF, 0xD9]) + Data([0, 0, 0])
+}
+check("a live picture is found", Lumix.jpeg(livePacket(148))?.count == 304)
+check("also when the head tells a wrong length", Lumix.jpeg(livePacket(300, lies: true))?.count == 304)
+check("not in nonsense", Lumix.jpeg(Data(repeating: 3, count: 900)) == nil && Lumix.jpeg(Data([0xFF, 0xD8])) == nil)
+check("half a picture is none", Lumix.jpeg(livePacket(148).prefix(400)) == nil)
+check("answers of the camera", Lumix.result("<camrply><result>ok</result></camrply>") == "ok" && Lumix.result("ok_under_research_no_msg,G85,remote") == "ok_under_research_no_msg" && Lumix.result("err_busy") == "err_busy")
+check("its battery", Lumix.tag("batt", "<state><batt>2/3</batt></state>") == "2/3" && Lumix.tag("rec", "<state></state>") == nil)
+check("the end of a reply", LumixLink.complete(Data("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok".utf8)) && !LumixLink.complete(Data("HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nok".utf8)))
+if let test = ProcessInfo.processInfo.environment["LUMIX"]?.split(separator: ":"), test.count == 2 { // the pretended camera of build.sh
+    let link = LumixLink(host: String(test[0]), port: UInt16(test[1]) ?? 80, identity: "TEST")
+    func waits(_ seconds: Double, _ what: () -> Bool) -> Bool {
+        let from = Date()
+        while Date().timeIntervalSince(from) < seconds { if what() { return true }; usleep(20_000) }
+        return false
+    }
+    link.begin()
+    check("the camera asks first", waits(3) { link.state.phase == .confirm })
+    check("then it is connected", waits(6) { link.state.phase == .live })
+    check("pictures come", waits(6) { (link.picture?.number ?? 0) > 20 })
+    check("its state is read", waits(5) { link.state.battery == "2/3" && link.state.minutes == "71" } && !link.state.silent)
+    link.order(.film)
+    check("it films", waits(3) { link.state.filming })
+    link.order(.photo)
+    check("a refusal is told", waits(3) { !link.state.note.isEmpty })
+    link.order(.stop)
+    check("it stops filming", waits(3) { !link.state.filming && link.state.note.isEmpty })
+    print("the pretended camera: \(link.rate) pictures a second")
+    link.end()
+    check("switched off", link.state.phase == .off && link.picture == nil)
+    link.begin()
+    check("and on again", waits(8) { (link.picture?.number ?? 0) > 5 })
+    link.end()
+    usleep(300_000)
+}
+
 // MARK: Shader
 if let device = MTLCreateSystemDefaultDevice() {
     do {
         let library = try device.makeLibrary(source: Shader.source, options: nil)
-        check("shader functions", Set(library.functionNames) == ["screenCorner", "picture", "pane", "cursor", "shots", "haze", "dots"])
+        check("shader functions", Set(library.functionNames) == ["screenCorner", "picture", "pane", "cursor", "shots", "haze", "dots", "threadCorner", "threadLight"])
     } catch { check("shader: \(error)", false) }
 } else {
     print("no graphics here: the shader was not checked")
