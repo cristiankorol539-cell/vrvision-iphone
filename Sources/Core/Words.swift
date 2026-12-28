@@ -15,6 +15,9 @@ enum Wish: Equatable {
     case timer(Int), stopTimer, photo, film(Bool), shoot
     case phone([String]), snap([String]), pickUp, hangUp, reveal(Bool), read, send // calls and messages; whose name it is, only the list of friends knows
     case time, help, thanks, quiet
+    case tap(String), marks(Bool), enter, erase(Bool) // on the page: what to press, numbers on all that can be pressed; erase everything, or the last word
+    case flow(Bool), like, mute(Bool)
+    case power(Bool), fullPower // power(false) only tells how much is left, power(true) saves it
 }
 
 /// Understands spoken Russian orders: by the beginnings of words, so the endings do not matter.
@@ -46,6 +49,12 @@ enum Words {
         "шестнадцать": 16, "семнадцать": 17, "восемнадцать": 18, "девятнадцать": 19, "двадцать": 20, "тридцать": 30, "сорок": 40,
         "пятьдесят": 50, "шестьдесят": 60, "семьдесят": 70, "восемьдесят": 80, "девяносто": 90, "сто": 100,
     ]
+    /// Words that change nothing in an order.
+    private static let filler: Set<String> = ["пожалуйста", "мне", "ну", "а", "давай", "теперь", "сейчас", "тогда", "там"]
+    private static let press: Set<String> = ["нажми", "нажимай", "жми", "кликни", "тапни"]
+    /// «Нажми на газ», «нажми сюда»: that is no button of a page.
+    private static let vague: Set<String> = ["газ", "газу", "курок", "тормоз", "тормоза", "педаль", "спуск", "рану", "полную", "сюда", "туда", "отсюда", "здесь", "тут", "ко",
+                                             "это", "эту", "этот", "него", "нее", "них", "его", "ее", "меня", "себя", "любую", "сильнее", "сильней", "крепче", "быстрее", "быстрей", "лайк"]
 
     /// Lower case, no signs, е for ё.
     static func split(_ text: String) -> [String] {
@@ -74,13 +83,30 @@ enum Words {
 
     /// «Открой ютуб и включи кино» are two orders, «найди Рик и Морти» is one.
     static func wishes(_ words: [String]) -> [Wish] {
-        if let whole = wish(words), case .write = whole { return [whole] }
-        let parts = words.split { ["и", "потом", "затем"].contains($0) }
+        let whole = wish(words)
+        if let whole, case .write = whole { return [whole] }
+        let parts = words.split { ["и", "потом", "затем"].contains($0) }.map { Array($0) }
         if parts.count > 1 {
-            let each = parts.compactMap { wish(Array($0)) }
+            // «Нажми принять и закрыть» is one button.
+            if let whole, case .tap = whole, parts.dropFirst().contains(where: { $0[0].hasSuffix("ть") || $0[0].hasSuffix("ться") }) { return [whole] }
+            // «Таймер на час и десять»: a number alone is an order only when nothing else is said.
+            let each = parts.compactMap { part -> Wish? in number(part) == nil ? wish(part) : nil }
             if each.count == parts.count { return each }
         }
-        return wish(words).map { [$0] } ?? []
+        return whole.map { [$0] } ?? []
+    }
+
+    /// «Двадцать три», «14»: from 1 to 99, and nothing else is said.
+    private static func number(_ words: [String]) -> Int? {
+        var each: [Int] = []
+        for word in words {
+            if let value = Int(word) { each.append(value); continue }
+            guard let value = numbers[word] else { return nil }
+            each.append(Int(value))
+        }
+        if each.count == 2, (20...90).contains(each[0]), each[0] % 10 == 0, (1...9).contains(each[1]) { each = [each[0] + each[1]] }
+        guard each.count == 1, (1...99).contains(each[0]) else { return nil }
+        return each[0]
     }
 
     static func wish(_ words: [String]) -> Wish? {
@@ -96,6 +122,64 @@ enum Words {
             let text = words[(at + 1)...].joined(separator: " ")
             return text.isEmpty ? .open(.keyboard) : .write(text)
         }
+        let count = [("перв", 1), ("втор", 2), ("трет", 3), ("четверт", 4), ("пятое", 5), ("пятый", 5)].first { has($0.0) }?.1
+
+        // Something on the page, by its words or by its number: «нажми войти», «нажми на 14».
+        let asked = words.filter { $0 != "пожалуйста" }
+        if let verb = asked.first(where: { !filler.contains($0) }), press.contains(verb) {
+            let rest = target(asked, verb)
+            let one = rest.count == 1 ? rest[0] : ""
+            if ["ввод", "энтер", "ентер", "enter"].contains(one) { return .enter }
+            if ["лайк", "нравится"].contains(one) { return .like }
+            if let number = number(rest) { return .pick(number) }
+            if let count, one != "вторник", !one.isEmpty || has("видео", "ролик") { return .pick(count) }
+            // «Нажми на паузу» is an order of its own, see below.
+            let own = has("пауз", "воспроизв") || ["плей", "стоп", "назад", "отправить"].contains(one)
+            if !own { return isButton(rest) ? .tap(rest.joined(separator: " ")) : nil }
+        }
+        // The rest of the orders about the page: only when nothing else is said.
+        func only(_ allowed: String...) -> Bool { words.allSatisfy { allowed.contains($0) || filler.contains($0) || site($0) != nil } }
+        let bare = words.filter { !filler.contains($0) }
+        let one = bare.count == 1 ? bare[0] : ""
+        if let number = number(words) { return .pick(number) }
+        if let first = bare.first, ["открой", "выбери"].contains(first), let number = number(Array(bare.dropFirst())) { return .pick(number) }
+        if says("номер", "номером", "цифра", "цифру") {
+            let around: Set<String> = ["номер", "номером", "цифра", "цифру", "на", "под", "видео", "ролик", "кнопка", "кнопку", "ссылка", "ссылку", "открой", "включи", "выбери", "запусти", "поставь", "покажи"]
+            if let number = number(bare.filter { !around.contains($0) }) { return .pick(number) }
+        }
+        if says("номера", "номерки", "цифры", "циферки") || has("пронумер") {
+            let away = shut || says("скрой", "не")
+            if only("номера", "номерки", "цифры", "циферки", "покажи", "показывай", "включи", "дай", "поставь", "верни", "пронумеруй", "все", "кнопки", "кнопок", "ссылки", "ссылок", "страницу", "на", "странице", "экране",
+                    "не", "убери", "спрячь", "скрой", "выключи", "отключи", "закрой"), !says("не") || says("показывай") { return .marks(!away) }
+        }
+        if ["ввод", "энтер", "ентер", "enter", "искать"].contains(one) { return .enter }
+        if text == "нравится" { return .like }
+        if says("лайк", "лайкни"), only("лайк", "лайкни", "поставь", "ставь", "это", "этот", "этому", "ему", "видео", "ролик", "ролику", "на", "в", "под") { return .like }
+        if says("сотри", "стереть", "удали", "очисти"), only("сотри", "стереть", "удали", "очисти", "последнее", "это", "слово", "все", "весь", "текст", "поле", "строку", "ввода") {
+            if says("слово", "последнее") { return .erase(false) }
+            if says("все", "весь", "текст", "поле", "строку") { return .erase(true) }
+            if ["сотри", "стереть"].contains(one) { return .erase(false) }
+        }
+        let enough = has("перестан", "останов", "прекрат", "выключ", "отключ") || says("не", "хватит", "стоп")
+        if has("листа", "автолист", "автопрокр", "прокрутк", "прокручив") || says("ленту", "лента") {
+            let fits = only("листай", "листать", "листание", "автолистание", "автопрокрутка", "автопрокрутку", "прокрутка", "прокрутку", "прокручивай", "прокручивать", "крути", "крутить", "ленту", "лента",
+                            "сама", "сам", "само", "авто", "автоматически", "дальше", "вниз", "вверх", "назад", "видео", "страницу", "включи", "больше", "не", "надо", "нужно",
+                            "хватит", "стоп", "перестань", "останови", "прекрати", "выключи", "отключи")
+            if fits, enough { return .flow(false) }
+            if fits, !says("вверх", "назад"), has("авто") || says("сама", "сам", "само") { return .flow(true) }
+        }
+        if says("звук", "звука", "заглуши"), only("звук", "звука", "заглуши", "без", "выключи", "отключи", "убери", "выруби", "включи", "верни", "вруби", "сделай", "видео", "ролик", "на", "в") {
+            if says("без", "заглуши", "выключи", "отключи", "убери", "выруби") { return .mute(true) }
+            if says("включи", "верни", "вруби") { return .mute(false) }
+        }
+        let saves = has("эконом", "энергосбер"), battery = has("заряд", "батаре")
+        if saves || (battery && says("береги", "побереги")) {
+            let fits = only("экономь", "экономить", "экономия", "экономию", "экономии", "энергосбережение", "энергосбережения", "береги", "побереги", "режим", "заряд", "заряда", "батарею", "батареи", "батарейку",
+                            "включи", "выключи", "отключи", "убери", "не", "надо", "нужно", "хватит")
+            if fits { return shut || says("не", "хватит") ? .fullPower : .power(true) }
+        }
+        if battery, only("сколько", "какой", "какая", "заряд", "заряда", "зарядка", "зарядки", "батарея", "батареи", "батарейки", "осталось", "процентов", "процент", "у", "меня", "телефона", "телефоне", "в", "на", "хватит", "покажи", "скажи") { return .power(false) }
+
         if has("спасиб"), words.count <= 3 { return .thanks }
         if has("отдыха", "замолч", "помолч", "молч", "выключис", "отключис") || says("спи", "отмена") || (says("не") && (has("слуша") || says("надо", "нужно"))) { return .quiet }
         if has("умее", "помощ", "помоги", "команды") { return .help }
@@ -106,7 +190,9 @@ enum Words {
         }
         // «Не закрывай» and «всё, кроме…»: better nothing than the opposite.
         if says("кроме") { return nil }
-        if let at = words.firstIndex(of: "не"), at + 1 < words.count, ["закр", "убир", "выкл", "откл", "откр", "вкл", "сним", "останав"].contains(where: { words[at + 1].hasPrefix($0) }) { return nil }
+        if let at = words.firstIndex(of: "не"), at + 1 < words.count, ["закр", "убир", "выкл", "откл", "откр", "вкл", "сним", "останав", "наж", "жми", "клик", "став", "стир", "удал"].contains(where: { words[at + 1].hasPrefix($0) }) { return nil }
+        // «Сними лайк» is no film.
+        if has("лайк"), has("сними", "снять") { return nil }
         if let at = words.firstIndex(where: { word in word.hasPrefix("позвон") || word == "звони" }) { return .phone(Array(words[(at + 1)...])) }
         if has("трубк", "звон", "вызов") {
             if shut || has("полож", "сброс", "сбрас", "заверш", "законч", "отклон", "прекрат") || (has("трубк") && has("повес")) { return .hangUp }
@@ -146,6 +232,7 @@ enum Words {
             let much = seconds(words, alone: 1) ?? 10
             return .skip(has("назад", "отмот") ? -much : much)
         }
+        if has("листа", "пролист"), enough { return nil }
         if has("листа", "пролист") { return .scroll(down: !(has("назад") || says("вверх", "выше"))) }
         // «Сделай ютуб побольше» is about its size, «открой ютуб» is not.
         if !shut, !has("откр", "включ", "запус", "вруб"), let change = change(words) { return change }
@@ -158,7 +245,6 @@ enum Words {
             }
             return .open(thing)
         }
-        let count = [("перв", 1), ("втор", 2), ("трет", 3), ("четверт", 4), ("пятое", 5), ("пятый", 5)].first { has($0.0) }?.1
         if let count, !shut { return .pick(count) }
 
         if has("пауз", "останов") || says("стоп", "хватит") || (shut && has("видео", "ролик", "музык")) { return .play(false) }
@@ -184,10 +270,11 @@ enum Words {
 
     /// Perhaps more is coming: «поставь таймер на…», «найди…».
     static func unfinished(_ words: [String], _ wishes: [Wish]) -> Bool {
-        let hanging: Set<String> = ["на", "и", "в", "во", "по", "к", "про", "с", "за", "для", "через", "мне"]
+        let hanging: Set<String> = ["на", "и", "в", "во", "по", "к", "про", "с", "за", "для", "через", "мне", "нажми", "жми", "кликни", "кнопку", "ссылку", "номер", "цифру"]
         return words.last.map(hanging.contains) == true || wishes.contains { wish in
             if case .find = wish { return true }
             if case .write = wish { return true }
+            if case .pick(let number) = wish { return number >= 20 && number % 10 == 0 } // «двадцать…»
             return wish == .open(.timer) || wish == .shut(nil)
         }
     }
@@ -210,6 +297,22 @@ enum Words {
         if has("ближе", "поближ", "приблиз", "придвин") { return .nearer }
         if has("дальше", "подальш", "отодвин", "отдали") { return .further }
         return nil
+    }
+
+    /// What to press: «нажми на кнопку подписаться на канал» -> «подписаться на канал».
+    private static func target(_ words: [String], _ verb: String) -> [String] {
+        let after = words.drop { $0 != verb }.dropFirst()
+        var rest = after.filter { word in !["кнопк", "кнопоч", "ссылк"].contains { word.hasPrefix($0) } }
+        while let word = rest.first, ["на", "по", "мне", "там", "давай", "надпись", "слово"].contains(word) { rest.removeFirst() }
+        if rest.count > 1, ["номер", "цифру", "цифра"].contains(rest[0]), number(Array(rest.dropFirst())) != nil { rest.removeFirst() }
+        return Array(rest)
+    }
+
+    /// Not «на курок», not «пять раз» and not a whole speech.
+    private static func isButton(_ rest: [String]) -> Bool {
+        if rest.count > 5 || rest.contains(where: { vague.contains($0) }) { return false }
+        if rest.count <= 2, rest.last == "раз" { return false }
+        return !rest.allSatisfy { $0 == "и" || Int($0) != nil || numbers[$0] != nil } // no words at all
     }
 
     private static func site(_ word: String) -> Thing? { sites.first { word.hasPrefix($0.stem) }?.thing }

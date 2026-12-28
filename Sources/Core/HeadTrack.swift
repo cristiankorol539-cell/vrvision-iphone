@@ -22,15 +22,37 @@ struct HeadTrack {
         guard let first = samples.first, let last = samples.last else { return simd_quatf(ix: 0, iy: 0, iz: 0, r: 1) }
         if t <= first.t || samples.count == 1 { return first.q }
         if t >= last.t {
-            // Predict from the last ~40 ms: a longer base is less noisy than two neighbours.
-            let base = samples.last { last.t - $0.t >= Self.predictFrom } ?? first
-            let ahead = min(t - last.t, Self.maxAhead)
-            return Self.turn(from: base.q, to: last.q, by: Float(1 + ahead / (last.t - base.t)))
+            // Predict from the last ~40 ms, in two halves: a head that is slowing down is followed less far,
+            // or the room would swing on for a moment when it stops.
+            let early = samples.last { last.t - $0.t >= Self.predictFrom } ?? first
+            let middle = samples.last { last.t - $0.t >= Self.predictFrom / 2 } ?? first
+            let ahead = Float(min(t - last.t, Self.maxAhead)), gap = Float(last.t - middle.t)
+            let late: Vec3 = Self.spin(from: middle.q, to: last.q) / gap
+            let speed: Float = length(late)
+            if speed < 1e-4 { return last.q }
+            let way: Vec3 = late / speed
+            var change: Float = 0
+            if middle.t > early.t {
+                let before: Vec3 = Self.spin(from: early.q, to: middle.q) / Float(middle.t - early.t)
+                change = min(0, (speed - dot(before, way)) / gap)
+            }
+            let goes: Float = max(0, speed + change * (gap + ahead) / 2)
+            return (simd_quatf(angle: goes * ahead, axis: way) * last.q).normalized
         }
         var i = samples.count - 1
         while samples[i - 1].t > t { i -= 1 }
         let a = samples[i - 1], b = samples[i]
         return Self.turn(from: a.q, to: b.q, by: Float((t - a.t) / (b.t - a.t)))
+    }
+
+    /// The turn from a to b: its axis, as long as its angle.
+    static func spin(from a: simd_quatf, to b: simd_quatf) -> Vec3 {
+        var delta = b * a.inverse
+        if delta.real < 0 { delta = simd_quatf(vector: -delta.vector) }
+        let size: Float = length(delta.imag)
+        if size < 1e-7 { return Vec3(repeating: 0) }
+        let angle: Float = 2 * atan2(size, delta.real)
+        return delta.imag * (angle / size)
     }
 
     /// by: 0 = a, 1 = b, more than 1 = further in the same direction.

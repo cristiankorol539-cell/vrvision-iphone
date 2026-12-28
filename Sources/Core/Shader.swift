@@ -16,7 +16,7 @@ enum Shader {
         float4 zoom;       // the same for the closer camera
         float4 cursor;     // x, y at z = -1, ring 0...1, visible
         float4 show;       // has a picture, has depth, depth colours, pointing
-        float4 binoculars; // how many times closer (0 = off), radius, has the closer camera, 0
+        float4 binoculars; // how many times closer (0 = off), radius, has the closer camera, how plain (1 = hot or sparing, 2 = very hot)
         float4 apart;      // view -> depth camera: the shift in metres; w: the picture comes as light and colour
         float3x3 sky;      // view now -> the world, y up
         float4 place;      // how much of the lake at night, how dark the room, seconds, what is nearer stays visible
@@ -72,23 +72,31 @@ enum Shader {
         return u.apart.w < 0.5 ? dot(c.rgb, lightOf) : c.r;
     }
 
+    // One dot of the screen covers about two by two of the camera: four looks inside it instead of one, or fine edges
+    // and thin lines flicker as soon as the head turns.
     // Clearer edges: every point goes a little away from its four neighbours. Where they already differ strongly
     // it does less, so nothing gets a white border, and in the dark nothing at all: there it would be grain.
     // fine: how far the next point of the screen is in the picture.
     static float3 crispAt(texture2d<float> video, texture2d<float> tint, float2 p, float2 fine, constant Uniforms &u) {
         float3 c = rawAt(video, tint, p, u);
-        float strength = 0.14 * (1.0 - clamp((u.dark.x - 1.0) * 2.0, 0.0, 1.0));
-        if (strength <= 0.0) return c;
+        float day = 1.0 - clamp((u.dark.x - 1.0) * 2.0, 0.0, 1.0);
+        if (day <= 0.0 || u.binoculars.w > 1.5) return c;
         float2 pixel = 1.0 / float2(video.get_width(), video.get_height());
         float2 one = clamp(fine, pixel, pixel * 2.5);
-        float own = lightAt(video, p, u);
+        float plain = dot(c, lightOf), own = plain;
+        if (u.binoculars.w < 0.5) {
+            float2 q = one * 0.375, r = one * 0.125;
+            float four = lightAt(video, p + float2(q.x, r.y), u) + lightAt(video, p - float2(q.x, r.y), u);
+            four += lightAt(video, p + float2(-r.x, q.y), u) + lightAt(video, p + float2(r.x, -q.y), u);
+            own = mix(plain, four * 0.25, day);
+        }
         float a = lightAt(video, p + float2(one.x, 0.0), u), b = lightAt(video, p - float2(one.x, 0.0), u);
         float d = lightAt(video, p + float2(0.0, one.y), u), e = lightAt(video, p - float2(0.0, one.y), u);
         float low = min(own, min(min(a, b), min(d, e))), high = max(own, max(max(a, b), max(d, e)));
         float room = sqrt(clamp(min(low, 1.0 - high) / max(high, 0.02), 0.0, 1.0));
-        float w = -strength * room * smoothstep(0.012, 0.05, high - low); // an even wall has only grain
+        float w = -0.16 * day * room * smoothstep(0.012, 0.05, high - low); // an even wall has only grain
         float next = clamp((own + (a + b + d + e) * w) / (1.0 + 4.0 * w), 0.0, 1.0);
-        return clamp(c + (next - own), 0.0, 1.0);
+        return clamp(c + (next - plain), 0.0, 1.0);
     }
 
     static float3 seenAt(texture2d<float> video, texture2d<float> tint, float2 p, constant Uniforms &u) {
@@ -108,6 +116,48 @@ enum Shader {
             total += weight;
         }
         return lift(sum / total, u);
+    }
+
+    // Enlarged, in the binoculars: a smooth curve through the dots of the camera instead of straight lines (Catmull-Rom, five looks).
+    static float3 largeAt(texture2d<float> video, texture2d<float> tint, float2 p, constant Uniforms &u) {
+        float3 c = rawAt(video, tint, p, u);
+        if (u.binoculars.w > 0.5 || u.dark.x > 1.5) return c;
+        float2 size = float2(video.get_width(), video.get_height());
+        float2 mid = floor(p * size - 0.5) + 0.5, f = p * size - mid;
+        float2 w0 = f * (f * (1.0 - 0.5 * f) - 0.5);
+        float2 w1 = f * f * (1.5 * f - 2.5) + 1.0;
+        float2 w2 = f * (f * (2.0 - 1.5 * f) + 0.5);
+        float2 w3 = f * f * (0.5 * f - 0.5);
+        float2 both = w1 + w2, before = (mid - 1.0) / size, after = (mid + 2.0) / size, between = (mid + w2 / both) / size;
+        float sum = lightAt(video, between, u) * both.x * both.y;
+        sum += lightAt(video, float2(between.x, before.y), u) * both.x * w0.y;
+        sum += lightAt(video, float2(before.x, between.y), u) * w0.x * both.y;
+        sum += lightAt(video, float2(after.x, between.y), u) * w3.x * both.y;
+        sum += lightAt(video, float2(between.x, after.y), u) * both.x * w3.y;
+        float total = both.x * both.y + both.x * w0.y + w0.x * both.y + w3.x * both.y + both.x * w3.y;
+        return clamp(c + (sum / total - dot(c, lightOf)), 0.0, 1.0);
+    }
+
+    // The room a little livelier, as the eye sees it: dark corners show more, bright places keep their drawing, and things stand out
+    // from what is around them. That comes from the tiny picture, smoothed so far that nothing of its squares is left. Not at night.
+    static float3 livelyAt(float3 c, texture2d<float> light, float2 p, constant Uniforms &u) {
+        float day = (1.0 - clamp((u.dark.x - 1.0) * 2.0, 0.0, 1.0)) * (1.0 - clamp(u.dark.z, 0.0, 1.0));
+        if (day <= 0.0) return c;
+        float2 aside = float2(0.5 / 16.0, 0.5 / 12.0); // half a square of level 2, which has 16 x 12 of them
+        float3 sum = light.sample(soft, p + aside, level(2.0)).rgb + light.sample(soft, p - aside, level(2.0)).rgb;
+        sum += light.sample(soft, p + float2(aside.x, -aside.y), level(2.0)).rgb + light.sample(soft, p + float2(-aside.x, aside.y), level(2.0)).rgb;
+        float base = dot(sum, lightOf) * 0.25, y = dot(c, lightOf), off = y - base;
+        float push = 0.35 * (1.0 - smoothstep(0.0, 0.4, base)) * (1.0 - smoothstep(0.15, 0.7, y)); // only what is dark itself
+        push -= 0.22 * smoothstep(0.5, 1.0, base) * smoothstep(0.4, 0.8, y); // only what is bright itself
+        push += 0.4 * off / (1.0 + 2.0 * abs(off)); // more than that, and dark things get a glow around them
+        float next = y + day * y * (1.0 - y) * push; // black stays black and white stays white
+        // More colour where there is little of it, and hardly any for skin.
+        float most = max(c.r, max(c.g, c.b)), least = min(c.r, min(c.g, c.b));
+        float rich = (most - least) / max(most, 0.004);
+        float skin = smoothstep(0.0, 0.08, c.r - c.g) * smoothstep(0.0, 0.04, c.g - c.b);
+        float more = 1.0 + day * 0.10 * (1.0 - 0.5 * rich) * (1.0 - 0.6 * skin);
+        float grows = mix(1.0, next / max(y, 0.004), 0.6);
+        return clamp(float3(next) + (c - float3(y)) * (grows * more), 0.0, 1.0);
     }
 
     // More than 0: that far inside the picture.
@@ -262,7 +312,7 @@ enum Shader {
         float sharp = smoothstep(0.0, 0.04, edgeOf(p));
         float3 seen = float3(0.0);
         if (sharp > 0.0) seen = u.dark.y > 0.5 ? calmAt(video, tint, p, u) : lift(crispAt(video, tint, p, fine, u), u);
-        if (sharp >= 1.0) return seen;
+        if (sharp >= 1.0) return livelyAt(seen, light, p, u);
         float2 rim = clamp(p, 0.0, 1.0);
         float beyond = length((p - rim) * float2(1.0, 0.75)); // round corners
         float wide = 0.02 + min(0.12, beyond * 0.6), coarse = min(2.5, beyond * 14.0);
@@ -274,7 +324,7 @@ enum Shader {
         }
         float3 glow = lift(sum / 12.0, u) * exp(-7.0 * beyond * beyond);
         glow = max(glow + (luck(float3(p * 911.0, 1.0)) - 0.5) / 255.0, 0.0); // hides the steps of 8 bits
-        return mix(glow, seen, sharp);
+        return livelyAt(mix(glow, seen, sharp), light, rim, u);
     }
     // The room.
     fragment float4 picture(Corner in [[stage_in]],
@@ -317,7 +367,8 @@ enum Shader {
             float glass = 1.0 - smoothstep(u.binoculars.y - 0.005, u.binoculars.y, away);
             if (glass > 0.0) {
                 float3 near = float3(ray.xy / u.binoculars.x, -1.0);
-                float3 seen = seenAt(video, tint, clamp(placeIn(u.video, u.warp * near), 0.0, 1.0), u) * u.show.x;
+                float2 there = clamp(placeIn(u.video, u.warp * near), 0.0, 1.0);
+                float3 seen = livelyAt(lift(largeAt(video, tint, there, u), u), light, there, u) * u.show.x;
                 if (u.binoculars.z > 0.5) {
                     float2 spot = placeIn(u.zoom, u.toZoom * near);
                     seen = mix(seen, lift(closer.sample(soft, clamp(spot, 0.0, 1.0), level(0.0)).rgb, u), inside(spot));
@@ -337,7 +388,7 @@ enum Shader {
                          texture2d<float> content [[texture(0)]],
                          texture2d<float> depth [[texture(1)]],
                          texture2d<float> video [[texture(2)]],
-                         texture2d<float> tint [[texture(3)]]) {
+                         texture2d<float> light [[texture(4)]]) {
         float3 ray = rayAt(in.pos, u);
         float3 q = w.place * (ray - float3(toNose(in.pos, u) * w.look.x, 0.0, 0.0));
         float2 at = q.xy / (abs(q.z) < 1e-4 ? 1e-4 : q.z);
@@ -372,11 +423,12 @@ enum Shader {
         float3 room = float3(0.0);
         if (glass > colour.a) {
             float2 middle = placeIn(u.video, u.warp * ray);
-            for (int i = 0; i < 20; i++) {
-                float r = 0.045 * sqrt((float(i) + 0.5) / 20.0), a = float(i) * 2.39996;
-                room += seenAt(video, tint, clamp(middle + r * float2(cos(a) * 0.75, sin(a)), 0.0, 1.0), u);
+            // From the tiny picture: it is blurred already, so fewer looks give the same glass, and each of them costs next to nothing.
+            for (int i = 0; i < 12; i++) {
+                float r = 0.04 * sqrt((float(i) + 0.5) / 12.0), a = float(i) * 2.39996;
+                room += lift(light.sample(soft, clamp(middle + r * float2(cos(a) * 0.75, sin(a)), 0.0, 1.0), level(0.0)).rgb, u);
             }
-            room *= u.show.x / 20.0 * (1.0 - u.place.y);
+            room *= u.show.x / 12.0 * (1.0 - u.place.y);
             if (u.place.x > 0.001) room = mix(room, skyAt(normalize(u.sky * ray), u.place.z), u.place.x);
         }
         float3 shown = colour.rgb + room * (glass - colour.a) * 1.15;

@@ -46,7 +46,7 @@ func carried(_ aim: Vec3, from: Vec3, to: Vec3) -> Vec3 {
 
 /// A closed hand: its direction from the head, in the room, and how far it is, if known.
 /// firm: the fingers touch. Otherwise they are only close to each other: enough at a dot beside a window.
-struct Grip: Equatable { var direction: Vec3; var distance: Float?; var firm = true }
+struct Grip: Equatable { var direction: Vec3; var distance: Float?; var firm = true; var tight = true }
 
 extension Quad {
     /// Four dots beside a window, two on each side: there a hand takes it. Outside, because a web page covers everything on it.

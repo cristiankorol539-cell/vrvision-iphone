@@ -85,3 +85,11 @@ struct Keyboard: Equatable {
         return nil
     }
 }
+
+extension String {
+    /// So many letters go with the last word, with the spaces after it.
+    var lastWord: Int {
+        let back = reversed(), word = back.drop { $0 == " " }
+        return count - word.drop { $0 != " " }.count
+    }
+}

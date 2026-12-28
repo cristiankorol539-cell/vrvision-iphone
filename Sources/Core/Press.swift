@@ -46,7 +46,7 @@ struct Press {
         lastAt = t
         step = min(0.1, gap)
         if target != self.target {
-            if self.target != nil, !ringSpent, shown > 0.15, t - (leftAt ?? t) < Self.patience {
+            if self.target != nil, ringSpent || shown > 0.15, t - (leftAt ?? t) < Self.patience {
                 if leftAt == nil { leftAt = t }
                 holdFrom += gap
                 return Result(progress: shown, pressed: false, way: .hold)
