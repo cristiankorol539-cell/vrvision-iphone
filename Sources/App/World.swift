@@ -47,7 +47,7 @@ final class World {
     static let sizes: [(name: String, larger: Float)] = [("Как в жизни", 1), ("Крупнее", 1.15), ("Ещё крупнее", 1.3)]
     private static let big: Set<Kind> = [.web, .phone, .settings, .binoculars, .game, .camera, .chat, .call, .sites] // the menu moves down for them
 
-    private static let passing: Set<Kind> = [.menu, .binoculars, .game, .camera, .voice, .keyboard, .chat, .call, .sites] // not worth remembering for the next time
+    private static let passing: Set<Kind> = [.menu, .binoculars, .game, .camera, .voice, .keyboard, .chat, .call, .sites, .paint] // not worth remembering for the next time
 
     let settings: Settings
     let motion = Motion()
@@ -130,6 +130,16 @@ final class World {
     private var kick = Kick()
     private var flash = (direction: Vec3(0, 0, -1), t: -Double.infinity)
     private var kicks = 0
+
+    // Drawing in the air
+    private var sketch = Sketch()
+    private var pen: (seen: Double, away: Float, at: Double, direction: Vec3)? // the closed fingers, and how far they are
+    private var penTimes = 0, penKnock = 0.0
+    private var tool = 0, ink = 0, thick = 1, falls = false
+    private var easel: UUID? // the place in the room that keeps the drawing
+    static let inks: [(name: String, colour: UInt32)] = [("Белый", 0xF4F4F0), ("Красный", 0xF23B3B), ("Жёлтый", 0xFFC928), ("Зелёный", 0x3BD16F), ("Синий", 0x3D8BFF), ("Розовый", 0xF25CC8)]
+    /// For the ring: it stands where the fingers are.
+    var penAway: Float? { pen?.away }
 
     private var photoAt: Double?
     private var filmFrom: Double?
@@ -270,6 +280,7 @@ final class World {
         Web.shared.onField = nil
         part()
         // The big screen of a film is no place to remember.
+        saveDrawing()
         if inRoom { if cinema == nil { room.save(kept, again: true) { [room] in room.stop() } } else { room.stop() } }
         cameras.stop()
         motion.stop()
@@ -415,6 +426,7 @@ final class World {
         handTime += (took - handTime) * (looks == 1 ? 1 : 0.05)
         if plays {
             if let tip, points || t - fingerAt < 0.3, let aim = kick.update(t, direction: tip, head: head.turn, distance: distance) { fire(aim, t) }
+        } else if paint(grips, open, t) { over = nil; fingerAt = t; quietUntil = t + 0.4; return
         } else if hold(grips, open, t) { over = nil; fingerAt = t; quietUntil = t + 0.6; return }
         guard let tip, points else {
             if let tip {
@@ -508,6 +520,106 @@ final class World {
         swipedAt = t
         Sounds.touch()
         Web.shared.swipe(way, at: at)
+    }
+
+    // MARK: Drawing in the air
+
+    /// While the paint box is open, closed fingers are the pen (or the hand, or the rubber). True while they are busy with it.
+    private func paint(_ all: [Grip], _ open: Bool, _ t: Double) -> Bool {
+        guard isOpen(.paint), held == nil else { if pen != nil { putDown(opened: false) }; return false }
+        if var now = pen {
+            guard let grip = all.min(by: { length($0.direction - now.direction) < length($1.direction - now.direction) }), length(grip.direction - now.direction) < 0.5 else {
+                if t - now.seen > (open ? 0.06 : 0.3) { putDown(opened: open); openAt = t }
+                return true
+            }
+            let dt = Float(min(0.1, max(0.004, t - now.at)))
+            // One wild distance is no reason to leap.
+            if let away = grip.distance { now.away += max(-0.12, min(0.12, away - now.away)) * (1 - exp(-dt / 0.07)) }
+            now.seen = t
+            now.at = t
+            now.direction = grip.direction
+            pen = now
+            let p = here + grip.direction * now.away
+            switch tool {
+            case 0: sketch.draw(p, t)
+            case 1: sketch.carry(p, t)
+            default: if sketch.rub(p, from: here) { Sounds.touch(); lookAt = 0 }
+            }
+            aim = Pointer(direction: grip.direction, progress: 0, points: true)
+            return true
+        }
+        guard let grip = all.first(where: \.firm), t - openAt < 1.5, handleAt(grip.direction) == nil,
+              !panes.contains(where: { $0.kind != .voice && $0.quad.moved(by: -here).scaled(1.12).hit(grip.direction) != nil }) else { penTimes = 0; return false }
+        penTimes += 1
+        guard penTimes >= 2 else { return true }
+        penTimes = 0
+        let away = grip.distance ?? 0.5, p = here + grip.direction * away
+        if tool == 1, !sketch.take(p, from: here, t) { return true }
+        pen = (t, away, t, grip.direction)
+        if tool == 0 { sketch.draw(p, t) }
+        Sounds.touch()
+        return true
+    }
+
+    private func putDown(opened: Bool) {
+        pen = nil
+        if tool == 0 { sketch.lift(colour: ink, half: Sketch.widths[thick], falls: falls, opened: opened) }
+        if tool == 1 { sketch.release(falls: falls) }
+        lookAt = 0
+        if easel == nil, inRoom, let line = sketch.lines.last {
+            var m = matrix_identity_float4x4
+            m.columns.3 = SIMD4(line.place, 1)
+            easel = room.pin(m)
+        }
+    }
+
+    struct Thread {
+        let id: Int // 0: it is being drawn
+        let points: [Vec3], place: simd_float4x4
+        let colour: Vec3, half: Float, away: Float
+    }
+
+    /// All lines, seen from the head, the farthest first.
+    func threads(_ head: Pose) -> [Thread] {
+        guard !sketch.isEmpty else { return [] }
+        let back = simd_float4x4(head.turn.inverse)
+        func seen(_ id: Int, _ points: [Vec3], _ turn: simd_quatf, _ at: Vec3, _ colour: Int, _ half: Float) -> Thread {
+            var m = simd_float4x4(turn)
+            m.columns.3 = SIMD4(at - head.place, 1)
+            let c = Self.inks[colour % Self.inks.count].colour
+            let rgb = Vec3(Float(c >> 16 & 255), Float(c >> 8 & 255), Float(c & 255)) / 255
+            return Thread(id: id, points: points, place: back * m, colour: rgb, half: half, away: length(at - head.place))
+        }
+        var all = sketch.lines.map { seen($0.id, $0.points, $0.turn, $0.place, $0.colour, $0.half) }.sorted { $0.away > $1.away }
+        if let first = sketch.live.first {
+            all.append(seen(0, sketch.live.map { $0 - first }, simd_quatf(ix: 0, iy: 0, iz: 0, r: 1), first, ink, Sketch.widths[thick]))
+        }
+        return all
+    }
+
+    private func letFall(_ dt: Double, _ now: Double) {
+        if sketch.floor == nil { sketch.floor = here.y - 1.5 }
+        // What the LiDAR takes for a level plane far below the eyes is the floor. The lowest one: a table is higher.
+        if let wall, now - wall.t < 1, wall.normal.y > 0.95, wall.point.y < here.y - 0.7, let old = sketch.floor {
+            if wall.point.y < old + 0.12 { sketch.floor = old + (wall.point.y - old) * 0.2 }
+        }
+        let side = wall.flatMap { now - $0.t < 5 && abs($0.normal.y) < 0.35 ? Plane(point: $0.point, normal: $0.normal) : nil }
+        sketch.update(dt, wall: night < 0.5 ? side : nil)
+        let knock = sketch.hit()
+        if knock > 0.6, now - penKnock > 0.12 { penKnock = now; Sounds.touch() }
+    }
+
+    private static let sketchFile = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0].appendingPathComponent("sketch.json")
+
+    /// What reminds the room of the drawing: a place to find it again, and its version, so that it is saved when it changes.
+    private var drawing: Kept? {
+        guard let easel, !sketch.lines.isEmpty else { return nil }
+        return Kept(kind: Kind.paint.rawValue, anchor: easel, numbers: [Float(sketch.version)] + [Float](repeating: 0, count: 8))
+    }
+
+    private func saveDrawing() {
+        guard let easel, !sketch.lines.isEmpty, let m = room.transform(easel), let data = sketch.saved(from: m) else { return }
+        try? data.write(to: Self.sketchFile, options: .atomic)
     }
 
     // MARK: The shooting gallery
@@ -745,7 +857,7 @@ final class World {
     }
 
     private var kept: [Kept] {
-        panes.compactMap { pane in
+        (drawing.map { [$0] } ?? []) + panes.compactMap { pane in
             guard !Self.passing.contains(pane.kind), let id = pane.anchor, let q = pane.local else { return nil }
             return Kept(kind: pane.kind.rawValue, anchor: id, numbers: [q.corner, q.right, q.down].flatMap { [$0.x, $0.y, $0.z] },
                         site: pane.kind.isPage ? Web.shared.site.rawValue : nil)
@@ -760,6 +872,13 @@ final class World {
         for index in panes.indices where panes[index].kind != .voice { put(index, home(panes[index].kind)) }
         for one in list {
             guard let kind = Kind(rawValue: one.kind), let quad = one.quad else { continue }
+            if kind == .paint { // not a window: the drawing itself
+                guard let m = room.transform(one.anchor), let data = try? Data(contentsOf: Self.sketchFile) else { room.unpin(one.anchor); continue }
+                sketch.bringBack(data, to: m)
+                if let easel, easel != one.anchor { room.unpin(easel) }
+                easel = one.anchor
+                continue
+            }
             if kind.isPage { // there is only one page: the one you opened just now wins
                 if panes.contains(where: { $0.kind.isPage && $0.kind != kind }) { room.unpin(one.anchor); continue }
                 let site = one.site.flatMap { Site(rawValue: $0) } ?? (kind == .web ? Site.youtube : Web.shared.site)
@@ -815,6 +934,12 @@ final class World {
         case .open(.keyboard): if isOpen(.keyboard), !toChat { close(.keyboard) } else { openKeyboard(chat: false) }
         case .open(let wanted): toggle(wanted)
         case .friend, .quick, .compose, .dictate, .send, .older, .newer, .telegram, .phone, .hang, .mute, .reveal, .other: social(action, t)
+        case .tool(let wanted): tool = wanted
+        case .ink(let wanted): ink = wanted; tool = 0
+        case .thick: thick = (thick + 1) % Sketch.widths.count
+        case .falling: falls.toggle(); sketch.gravity(falls)
+        case .undo: sketch.undo()
+        case .wipe: sketch.clear()
         case .site(let site):
             if isOpen(.sites) { close(.sites) }
             if Web.shared.site == site, panes.contains(where: { $0.kind == site.kind }) { close(site.kind); return }
@@ -1402,12 +1527,13 @@ final class World {
             if let id = panes[index].anchor, let local = panes[index].local, let m = room.transform(id) { panes[index].goal = local.act(m) }
         }
         glide(min(0.1, max(0, now - tickAt)))
+        if !sketch.isEmpty { letFall(now - tickAt, now) }
         tickAt = now
         if inRoom, held == nil, moving == nil, cinema == nil { // a moment after a window has found its place
             let list = kept
             if list != keptAsked { keptAsked = list; keptAt = now; keptDone = 0 }
             // Then once in a while again: by now ARKit has seen more of the room, and finds it better next time.
-            else if now - keptAt > (keptDone == 0 ? 3 : keptDone < 4 ? 45 : 300), !(list.isEmpty && keptDone > 0) { room.save(list, again: keptDone > 0); keptDone += 1; keptAt = now }
+            else if now - keptAt > (keptDone == 0 ? 3 : keptDone < 4 ? 45 : 300), !(list.isEmpty && keptDone > 0) { if keptDone == 0 { saveDrawing() }; room.save(list, again: keptDone > 0); keptDone += 1; keptAt = now }
         }
         if !placed, motion.works || now - started > 1.5, now - started > (inRoom ? 1.5 : 0.6), !inRoom || frame != nil { placed = true; open(.menu) }
         if let end = timer.endAt, now >= end {
@@ -1530,13 +1656,14 @@ final class World {
                 button(.open(.chat), "Чат", "bubble.left.and.bubble.right.fill", note: unread > 0 ? "Новых: \(unread)" : isOpen(.chat), on: unread > 0, colour: 0x1F6FEB),
                 button(.open(.call), "Звонок", "video.fill", note: talk == .on ? talkText : talk == .incoming ? "Звонят!" : isOpen(.call), colour: 0x2B9E4F),
                 button(.open(.camera), "Камера", "camera.viewfinder", note: filmFrom != nil ? "Снимаю" : isOpen(.camera), colour: 0x6B4FBB),
+                button(.open(.paint), "Рисовать", "scribble.variable", note: isOpen(.paint), colour: 0xB8428F),
                 button(.open(.binoculars), "Бинокль", "binoculars.fill", note: isOpen(.binoculars), colour: 0x178F86),
                 button(.open(.game), "Тир", "target", note: gallery.best > 0 ? "Рекорд \(gallery.best)" : isOpen(.game), colour: 0xB3261E),
-                button(.open(.timer), "Таймер", "timer", note: timer.endAt != nil ? clockText : isOpen(.timer), colour: 0xC96A10),
             ])
             row(454, 150, [
                 button(.around, "Окружение", around == 2 ? "moon.stars.fill" : "mountain.2.fill", note: Self.arounds[around], on: around > 0, colour: around > 0 ? 0x2B4C9B : 0),
                 button(.night, "Ночь", nightMode == .lidar ? "cube.transparent" : "eye.fill", note: nightMode.title, on: nightMode != .auto, colour: nightMode == .auto ? 0 : 0x1F7A4D),
+                button(.open(.timer), "Таймер", "timer", note: timer.endAt != nil ? clockText : isOpen(.timer), colour: 0xC96A10),
                 button(.open(.settings), "Настройки", "gearshape.fill", note: isOpen(.settings), colour: 0x5C6472),
                 button(.gather, "Ко мне", "arrow.down.right.and.arrow.up.left"),
             ])
@@ -1595,6 +1722,16 @@ final class World {
                 button(.larger, "Картинка", "plus.magnifyingglass", note: inRoom ? Self.sizes[self.size].name : "Только в комнате", works: inRoom),
                 button(.voice, "Байра", "waveform", note: !Voice.allowed ? "Нет доступа" : listens ? "Слушает" : "Выключена", on: voice.runs),
                 button(.colours, "Глубина", "cube.transparent", note: hasLidar ? (colours ? "Включена" : "Выключена") : "Нужен лидар", on: colours, works: hasLidar),
+            ])
+        case .paint:
+            look.lines = [Line(text: tool == 0 ? "Сожми пальцы и веди: линия останется в воздухе" : tool == 1 ? "Сожми пальцы у линии и неси. С падением её можно бросить" : "Сожми пальцы и проведи по линии", box: CGRect(x: 20, y: 440, width: 960, height: 46), size: 34, alpha: 0.9, centred: true)]
+            row(30, 122, [button(.tool(0), "Рисую", "scribble.variable", on: tool == 0), button(.tool(1), "Беру", "hand.raised.fill", on: tool == 1), button(.tool(2), "Стираю", "eraser.fill", on: tool == 2)])
+            row(170, 104, Self.inks.enumerated().map { index, one in button(.ink(index), ink == index ? "✓" : "", on: ink == index, colour: one.colour) })
+            row(292, 122, [
+                button(.thick, "Линия", "lineweight", note: ["Тонкая", "Обычная", "Толстая"][thick]),
+                button(.falling, "Падение", "arrow.down.to.line", note: falls ? "Всё падает" : "Всё висит", on: falls),
+                button(.undo, "Назад", "arrow.uturn.backward", works: sketch.canUndo),
+                button(.wipe, "Очистить", "trash.fill", works: !sketch.lines.isEmpty),
             ])
         case .sites:
             look.lines = [
@@ -1760,6 +1897,14 @@ final class World {
                 if kind.isPage { run(.site(kind == .phone ? .tiktok : .youtube), on: .menu, Vec3(0, 0, -1), 0) } else { open(kind) }
             }
             if wanted == "sites" { open(.sites) }
+            if wanted == "paint" { // a spiral, a wave and a box, then all of it falls
+                open(.paint)
+                let at = Vec3(0, 0, -0.9)
+                sketch.add((0..<160).map { i in let a = Float(i) * 0.16; return at + Vec3(0.13 * cos(a) - 0.1, 0.13 * sin(a), Float(i) * 0.0016 - 0.12) }, colour: 1, half: 0.005)
+                sketch.add((0..<120).map { i in let x = Float(i) / 119; return at + Vec3(x * 0.7 - 0.35, 0.24 + 0.05 * sin(x * 20), 0) }, colour: 4, half: 0.011)
+                sketch.add([Vec3(0, 0, 0), Vec3(0.2, 0, 0), Vec3(0.2, 0.2, 0), Vec3(0, 0.2, 0), Vec3(0, 0, 0), Vec3(0, 0, -0.2), Vec3(0.2, 0, -0.2), Vec3(0.2, 0, 0)].map { at + $0 + Vec3(0.12, -0.12, 0) }, colour: 2, half: 0.005)
+                sketch.add([at + Vec3(0.05, 0.1, 0.1)], colour: 5, half: 0.02)
+            }
             if wanted == "chat" {
                 messenger.pretend("test1", "Виталий", [(false, "Йо, ты где?"), (true, "Сижу в очках, смотрю ютуб на стене 😎"), (false, "Да ладно! Покажи, как это выглядит. Я сейчас дома, могу созвониться минут через десять"), (true, "Давай, жду")])
                 messenger.pretend("test2", "Максим", [(false, "Привет")])
@@ -1810,7 +1955,7 @@ final class World {
                     if now - flash.t > 0.9 { fire(misses ? normalize(way + Vec3(0.12, 0.16, 0)) : way, now); misses.toggle() }
                     return
                 }
-                if ["cinema", "voice", "call", "chat"].contains(wanted) { return } // a finger resting on "Кино" would end the film
+                if ["cinema", "voice", "call", "chat", "sites", "paint"].contains(wanted) { return } // a finger resting on "Кино" would end the film
                 if wanted == "walk" { // half a metre to the side: the windows must stay where they are
                     lock.lock()
                     latestPose = (0, Pose(place: Vec3(Float(min(0.5, t * 0.2)), 0, 0)))
@@ -1892,6 +2037,7 @@ private extension Thing {
         case .settings: return .settings
         case .keyboard: return .keyboard
         case .chat: return .chat
+        case .paint: return .paint
         case .call: return .call
         case .sites: return .sites
         default: return site?.kind ?? .web

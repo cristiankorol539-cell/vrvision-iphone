@@ -6,6 +6,7 @@ enum Kind: Int, CaseIterable {
     case voice // what Bayra hears and answers: a line that nobody can touch
     case keyboard
     case chat, call, sites
+    case paint
 
     var size: CGSize {
         switch self {
@@ -22,6 +23,7 @@ enum Kind: Int, CaseIterable {
         case .chat: return CGSize(width: 1280, height: 980)
         case .call: return CGSize(width: 1280, height: 1020)
         case .sites: return CGSize(width: 1280, height: 640)
+        case .paint: return CGSize(width: 1000, height: 620)
         }
     }
 
@@ -60,6 +62,7 @@ enum Kind: Int, CaseIterable {
         case .chat: return (0.86, 1.05, 0, 3)
         case .call: return (0.95, 1.15, 0, 4)
         case .sites: return (0.72, 0.95, 0, -2)
+        case .paint: return (0.46, 0.85, 34, -14)
         }
     }
 }
@@ -75,6 +78,7 @@ enum Action: Hashable {
     case web(WebAction), touch(Int), key(Key)
     case friend(Int), quick(Int), compose, dictate, send, older, newer, telegram
     case phone, hang, mute, reveal, other
+    case tool(Int), ink(Int), thick, falling, undo, wipe
 
     var repeats: Bool {
         switch self {

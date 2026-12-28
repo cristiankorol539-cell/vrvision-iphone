@@ -188,7 +188,7 @@ final class GogglesController: UIViewController {
     private let world: World
     private let onExit: (String) -> Void
     private var renderer: Renderer?
-    private let stage = WebStage(Web.shared.view), friend = WebStage(Caller.shared.view)
+    private let stage = WebStage(Web.shared.view), friend = WebStage(Caller.shared.view, awake: true)
     private var picture: MTKView?
 
     init(settings: Settings, onExit: @escaping (String) -> Void) {

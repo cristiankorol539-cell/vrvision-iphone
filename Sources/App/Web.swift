@@ -330,9 +330,12 @@ final class WebStage: UIView {
     private let finger = CAShapeLayer()
     private var page = Kind.web.page
     private let web: PageView
+    private let awake: Bool
 
-    init(_ web: PageView) {
+    /// awake: the page goes on working while its window is closed. A hidden page may be put to sleep.
+    init(_ web: PageView, awake: Bool = false) {
         self.web = web
+        self.awake = awake
         super.init(frame: .zero)
         isUserInteractionEnabled = false
         eye.clipsToBounds = true
@@ -387,7 +390,16 @@ final class WebStage: UIView {
         if let size { fit(size) }
         let places = corners?.compactMap { map.place($0) } ?? []
         guard places.count == 4,
-              let m = stretch(width: Float(page.width), height: Float(page.height), to: places) else { isHidden = true; return }
+              let m = stretch(width: Float(page.width), height: Float(page.height), to: places) else {
+            isHidden = !awake
+            guard awake else { return }
+            eye.frame = CGRect(x: 0, y: 0, width: 2, height: 2) // a speck in the dark corner
+            eye.bounds = eye.frame
+            holder.alpha = 0.02
+            holder.layer.transform = CATransform3DMakeScale(0.02, 0.02, 1)
+            finger.isHidden = true
+            return
+        }
         isHidden = false
         var way = CATransform3DIdentity
         way.m11 = CGFloat(m.columns.0.x); way.m12 = CGFloat(m.columns.0.y); way.m14 = CGFloat(m.columns.0.z)

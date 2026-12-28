@@ -58,6 +58,12 @@ private final class TextureRing {
     func advance() { index = (index + 1) % textures.count }
 }
 
+/// The same order as Stroke in the shader.
+private struct Stroke {
+    var place = matrix_identity_float4x4
+    var paint = SIMD4<Float>(repeating: 1), how = SIMD4<Float>(repeating: 0)
+}
+
 /// The drawn picture of one window.
 private final class PaneArt {
     let textures: TextureRing
@@ -87,6 +93,8 @@ final class Renderer: NSObject, MTKViewDelegate {
     private let window: MTLRenderPipelineState
     private let cursor: MTLRenderPipelineState
     private let shots: MTLRenderPipelineState
+    private let thread: MTLRenderPipelineState
+    private var spools: [Int: MTLBuffer] = [:] // the points of the finished lines
     private var checkedAt = 0.0
     private let cache: CVMetalTextureCache
     private var art: [Kind: PaneArt] = [:]
@@ -110,9 +118,9 @@ final class Renderer: NSObject, MTKViewDelegate {
         blank.fill([UInt8](repeating: 0, count: 4), rowBytes: 4)
 
         let library = try device.makeLibrary(source: Shader.source, options: nil)
-        func pipeline(_ name: String, over: Bool, format: MTLPixelFormat? = nil) throws -> MTLRenderPipelineState {
+        func pipeline(_ name: String, over: Bool, format: MTLPixelFormat? = nil, corners: String = "screenCorner") throws -> MTLRenderPipelineState {
             let what = MTLRenderPipelineDescriptor()
-            what.vertexFunction = library.makeFunction(name: "screenCorner")
+            what.vertexFunction = library.makeFunction(name: corners)
             what.fragmentFunction = library.makeFunction(name: name)
             what.colorAttachments[0].pixelFormat = format ?? view.colorPixelFormat
             if over {
@@ -128,6 +136,7 @@ final class Renderer: NSObject, MTKViewDelegate {
         window = try pipeline("pane", over: true)
         cursor = try pipeline("cursor", over: true)
         shots = try pipeline("shots", over: true)
+        thread = try pipeline("thread", over: true, corners: "threadCorner")
         dots = try pipeline("dots", over: true)
         haze = try pipeline("haze", over: false, format: .rgba16Float) // fine steps: at night it is made much lighter
         let tiny = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba16Float, width: 64, height: 48, mipmapped: true)
@@ -238,7 +247,7 @@ final class Renderer: NSObject, MTKViewDelegate {
         // The dot lies on the window it points to.
         let touched = pointer.flatMap { p in windows.last { $0.kind != .voice && $0.quad.hit(p.direction) != nil } } ?? windows.last { $0.kind != .voice }
         let plays = world.plays
-        u.optics = SIMD4(layout.lens, parallax(plays ? 2 : touched.map { length($0.quad.centre) } ?? 1), layout.stereo ? settings.eyes / 2000 : 0, plays ? 1 : 0)
+        u.optics = SIMD4(layout.lens, parallax(plays ? 2 : world.penAway ?? touched.map { length($0.quad.centre) } ?? 1), layout.stereo ? settings.eyes / 2000 : 0, plays ? 1 : 0)
         u.sky = simd_float3x3(head)
         u.place = SIMD4(world.night, world.dusk, Float(now.truncatingRemainder(dividingBy: 1000)), 1.1)
         u.dark = SIMD4(world.gain, world.gain > 1.6 ? 1 : 0, world.shapes, plays ? 0 : world.glow?.lit ?? 0)
@@ -252,8 +261,30 @@ final class Renderer: NSObject, MTKViewDelegate {
         guard let pass = view.currentRenderPassDescriptor, let drawable = view.currentDrawable,
               let encoder = commands.makeRenderCommandEncoder(descriptor: pass) else { commands.commit(); return }
         let marks = world.marks(now, pose)
+        // Lines nearer than every window lie over them, the others are behind.
+        let front = windows.filter { $0.kind != .voice }.map { length($0.quad.centre) }.min() ?? 0
+        let threads = world.threads(pose).map { line in (line: line, points: spool(line)) }
+        for gone in spools.keys where !threads.contains(where: { $0.line.id == gone }) { spools[gone] = nil }
+        func draw(near: Bool, _ encoder: MTLRenderCommandEncoder, _ u: inout Uniforms, _ width: Double, _ height: Double) {
+            let some = threads.filter { ($0.line.away < front) == near && $0.points != nil }
+            guard !some.isEmpty else { return }
+            encoder.setRenderPipelineState(thread)
+            encoder.setVertexBytes(&u, length: MemoryLayout<Uniforms>.stride, index: 0)
+            let two = u.layout.x > 0.5
+            for eye in two ? [Float(1), -1] : [0] {
+                encoder.setViewport(MTLViewport(originX: eye < 0 ? width / 2 : 0, originY: 0, width: two ? width / 2 : width, height: height, znear: 0, zfar: 1))
+                for one in some {
+                    var stroke = Stroke(place: one.line.place, paint: SIMD4(one.line.colour, 1), how: SIMD4(one.line.half, Float(one.line.points.count), eye, 0))
+                    encoder.setVertexBytes(&stroke, length: MemoryLayout<Stroke>.stride, index: 1)
+                    encoder.setFragmentBytes(&stroke, length: MemoryLayout<Stroke>.stride, index: 1)
+                    encoder.setVertexBuffer(one.points, offset: 0, index: 2)
+                    encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 2 * (one.line.points.count + 2))
+                }
+            }
+            encoder.setViewport(MTLViewport(originX: 0, originY: 0, width: width, height: height, znear: 0, zfar: 1))
+        }
         /// The room itself, also for the friend.
-        func place(_ encoder: MTLRenderCommandEncoder, _ u: inout Uniforms) {
+        func place(_ encoder: MTLRenderCommandEncoder, _ u: inout Uniforms, _ width: Double, _ height: Double) {
             encoder.setFragmentBytes(&u, length: MemoryLayout<Uniforms>.stride, index: 0)
             encoder.setRenderPipelineState(room)
             encoder.setFragmentTexture(video, index: 0)
@@ -267,10 +298,12 @@ final class Renderer: NSObject, MTKViewDelegate {
                 encoder.setFragmentBytes(marks, length: marks.count * MemoryLayout<SIMD4<Float>>.stride, index: 1)
                 encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
             }
+            draw(near: false, encoder, &u, width, height)
             encoder.setRenderPipelineState(window)
             encoder.setFragmentTexture(video, index: 2)
         }
-        place(encoder, &u)
+        let wide = Double(view.drawableSize.width), high = Double(view.drawableSize.height)
+        place(encoder, &u, wide, high)
 
         typealias Page = (corners: [Vec3], away: Float, opacity: Float, size: CGSize)
         var page: Page?, call: Page?
@@ -359,12 +392,13 @@ final class Renderer: NSObject, MTKViewDelegate {
         var v = u
         v.layout = SIMD4(0, flat.eyeAspect, flat.scale, flat.shift)
         v.optics = SIMD4(flat.lens, 0, 0, plays ? 1 : 0)
-        place(sheet, &v)
+        place(sheet, &v, Double(Caster.width), Double(Caster.height))
         for var part in parts {
             sheet.setFragmentBytes(&part.uniforms, length: MemoryLayout<PaneUniforms>.stride, index: 1)
             sheet.setFragmentTexture(part.texture, index: 0)
             sheet.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
         }
+        draw(near: true, sheet, &v, Double(Caster.width), Double(Caster.height))
         if casts == .all, u.cursor.w > 0 {
             sheet.setRenderPipelineState(cursor)
             sheet.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
@@ -377,6 +411,15 @@ final class Renderer: NSObject, MTKViewDelegate {
         more.commit()
     }
 
+    /// The points of a line for the graphics chip. Only the one you are drawing changes.
+    private func spool(_ line: World.Thread) -> MTLBuffer? {
+        guard !line.points.isEmpty else { return nil }
+        if line.id > 0, let ready = spools[line.id] { return ready }
+        let made = device.makeBuffer(bytes: line.points, length: line.points.count * MemoryLayout<Vec3>.stride)
+        if line.id > 0 { spools[line.id] = made }
+        return made
+    }
+
     private var still: MTLTexture?
     private var stillAt = 0.0, taking = false
 
@@ -387,6 +430,7 @@ final class Renderer: NSObject, MTKViewDelegate {
             stillAt = now
             let how = WKSnapshotConfiguration()
             how.afterScreenUpdates = false
+            how.snapshotWidth = 360 // in points: enough for the friend, and quickly done
             Web.shared.view.takeSnapshot(with: how) { [weak self] image, _ in
                 guard let self else { return }
                 guard let picture = image?.cgImage else { self.taking = false; return }

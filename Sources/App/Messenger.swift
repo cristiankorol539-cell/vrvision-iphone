@@ -159,13 +159,13 @@ final class Messenger: ObservableObject {
                     let offset = UserDefaults.standard.integer(forKey: "botOffset")
                     let data = try await Self.ask(key, "getUpdates", ["timeout": 25, "offset": offset, "allowed_updates": ["message"]], wait: 40)
                     guard let news = TelegramNews.read(data) else {
-                        await MainActor.run { self?.botTrouble = TelegramNews.trouble(data) }
+                        await MainActor.run { [weak self] in self?.botTrouble = TelegramNews.trouble(data) }
                         pause = min(60, pause * 2)
                         try await Task.sleep(nanoseconds: UInt64(pause * 1e9))
                         continue
                     }
                     pause = 1
-                    await MainActor.run { self?.take(news) }
+                    await MainActor.run { [weak self] in self?.take(news) }
                 } catch {
                     if Task.isCancelled { return }
                     pause = min(60, pause * 2) // no internet
