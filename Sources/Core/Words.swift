@@ -15,6 +15,7 @@ enum Wish: Equatable {
     case timer(Int), stopTimer, photo, film(Bool), shoot
     case phone([String]), snap([String]), pickUp, hangUp, reveal(Bool), read, send // calls and messages; whose name it is, only the list of friends knows
     case time, help, thanks, quiet
+    case scan(Bool), forget // walk through the room in the light; forget what it looks like
     case tap(String), marks(Bool), enter, erase(Bool) // on the page: what to press, numbers on all that can be pressed; erase everything, or the last word
     case flow(Bool), like, mute(Bool)
     case power(Bool), fullPower // power(false) only tells how much is left, power(true) saves it
@@ -207,6 +208,10 @@ enum Words {
         if text.contains("со стены") { return .gather }
         if (has("врем") && (has("скольк", "како") || (words.count <= 2 && !has("засек", "засеч")))) || (has("час") && has("котор")) { return .time }
         if has("люмикс", "лумикс", "lumix", "фотоаппарат"), has("откр", "включ", "покаж", "закр", "убер", "выключ") { return shut ? .shut(.lumix) : .open(.lumix) }
+        if has("забуд", "забыть", "сотри", "удали"), has("комнат", "кварт", "скан") { return .forget }
+        if has("скан", "отскан", "просканир") || (has("запомн") && has("комнат", "кварт")) { return .scan(!stop && !has("готов")) }
+        if says("готово"), words.count <= 2 { return .scan(false) }
+        if has("памят") && (shut || words.count == 1 || has("включ", "вруб", "покаж", "откр", "ноч")) { return .night(shut ? 0 : 4) }
         if has("фото", "сфот", "снимок", "щелкн"), !shut { return has("откр", "включ") ? .open(.camera) : .photo }
         if has("запиш", "запис", "сними", "снима", "съемк") { return .film(!stop) }
         if has("таймер", "засек", "засеч", "будильник", "разбуд", "напомн") {
@@ -219,8 +224,8 @@ enum Words {
         if has("озер") { return .around(shut ? 0 : 2) }
         if has("полумрак", "затемн", "приглуш") { return .around(shut ? 0 : 1) }
         if has("комнат", "реальн") { return .around(0) }
-        if has("тепловиз") || (has("лидар") && has("цвет")) { return .night(shut ? 0 : 3) }
-        if has("лидар") { return .night(shut ? 0 : 2) }
+        if has("лидар"), has("зелен") { return .night(shut ? 0 : 2) }
+        if has("лидар", "тепловиз") { return .night(shut ? 0 : 3) }
         if has("ночн", "ночь") { return .night(shut ? 0 : 1) }
         if has("светлее", "посветл", "темно") || says("ярче") { return .night(1) }
         if has("темнее") { return .night(0) }

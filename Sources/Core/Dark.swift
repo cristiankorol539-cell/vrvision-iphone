@@ -6,10 +6,15 @@ import simd
 /// How much lighter the picture is shown in the dark.
 struct LowLight {
     enum Mode: Int, CaseIterable {
-        case auto, more, lidar, paint
-        var title: String { ["Авто", "Ярче", "Лидар", "В цвете"][rawValue] }
+        case auto, more, lidar, paint, memory // the numbers are kept on the phone: a new mode goes to the end
+        var title: String { ["Авто", "Ярче", "Зелёный", "Лидар", "Память"][rawValue] }
+        /// The next one behind the button.
+        func next(lidar: Bool) -> Mode {
+            let all: [Mode] = lidar ? [.auto, .more, .paint, .memory, .lidar] : [.auto, .more]
+            return all[((all.firstIndex(of: self) ?? -1) + 1) % all.count]
+        }
         /// The LiDAR draws what the camera cannot see.
-        var feels: Bool { self == .lidar || self == .paint }
+        var feels: Bool { self == .lidar || self == .paint || self == .memory }
     }
 
     private(set) var gain: Float = 1

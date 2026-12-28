@@ -81,7 +81,7 @@ struct Mind {
     static func allows(_ wish: Wish) -> Bool {
         switch wish {
         case .open, .shut, .shutAll, .gather, .wall, .bigger, .smaller, .nearer, .further, .cinema, .around, .night, .play, .skip, .scroll, .back, .find,
-             .timer, .stopTimer, .photo, .flow, .mute, .power, .marks: return true
+             .timer, .stopTimer, .photo, .flow, .mute, .power, .marks, .scan: return true
         default: return false
         }
     }

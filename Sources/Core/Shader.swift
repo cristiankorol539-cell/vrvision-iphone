@@ -231,26 +231,69 @@ enum Shader {
         return mix(mix(d.x, d.y, f.x), mix(d.z, d.w, f.x), f.y);
     }
 
-    // Looks like a thermal camera, but it is the distance: close is hot.
-    static float3 ironOf(float metres) {
-        float t = clamp((metres - 0.4) / 4.1, 0.0, 1.0);
-        float3 c = mix(float3(1.0, 0.95, 0.6), float3(1.0, 0.62, 0.1), smoothstep(0.0, 0.25, t));
-        c = mix(c, float3(0.88, 0.22, 0.3), smoothstep(0.2, 0.5, t));
-        c = mix(c, float3(0.5, 0.14, 0.62), smoothstep(0.45, 0.75, t));
-        return mix(c, float3(0.2, 0.18, 0.6), smoothstep(0.7, 1.0, t));
+    // Looks like a thermal camera, but it is the distance: red is close, then orange, yellow, green, light blue, blue, violet.
+    static float3 heatOf(float metres) {
+        float3 c = mix(float3(1.0, 0.05, 0.08), float3(1.0, 0.3, 0.02), clamp((metres - 0.35) / 0.45, 0.0, 1.0));
+        c = mix(c, float3(1.0, 0.8, 0.05), clamp((metres - 0.8) / 0.6, 0.0, 1.0));
+        c = mix(c, float3(0.25, 0.95, 0.2), clamp((metres - 1.4) / 0.7, 0.0, 1.0));
+        c = mix(c, float3(0.05, 0.85, 0.95), clamp((metres - 2.1) / 0.9, 0.0, 1.0));
+        c = mix(c, float3(0.12, 0.35, 1.0), clamp(metres - 3.0, 0.0, 1.0));
+        return mix(c, float3(0.5, 0.15, 0.95), clamp((metres - 4.0) / 1.5, 0.0, 1.0));
+    }
+
+    // How this place looked in the light, from the pictures that show it best. a: how much of it they know; the colour is times a.
+    // Whatever stands there now and was not there then is not in them: people, your hands, a chair that was moved.
+    // memory[0]: how many pictures, its own colours or only the pattern, show what is missing, has the wide map.
+    // [1...4]: the depth camera -> the room. [5...7]: view now -> the wide map, [8]: its lens, [9...12]: the wide map -> the room.
+    // From [13] six for each picture: the room -> the picture (4), its lens, its layer.
+    static float3 moved(constant float4 *m, float3 p) { return m[0].xyz * p.x + m[1].xyz * p.y + m[2].xyz * p.z + m[3].xyz; }
+
+    // p: a place in the room. slant: how squarely you look at it. A cup that was not on the table must not vanish in the old picture,
+    // so it is strict: what differs by some centimetres is not the same thing.
+    static float4 rememberedAt(float3 p, float slant, constant float4 *memory, texture2d_array<float> album) {
+        float4 sum = float4(0.0);
+        int count = int(memory[0].x);
+        for (int i = 0; i < count && sum.a < 0.98; i++) {
+            constant float4 *m = memory + 13 + i * 6;
+            float3 q = moved(m, p);
+            if (q.z > -0.2) continue;
+            float2 at = placeIn(m[4], q);
+            float within = smoothstep(0.0, 0.05, edgeOf(at));
+            if (within <= 0.0) continue;
+            uint layer = uint(m[5].x);
+            float there = album.sample(blocks, at, layer, level(0.0)).a * 5.0;
+            float fits = there > 0.05 ? 1.0 - smoothstep(0.03 - 0.01 * q.z, 0.055 - 0.02 * q.z, abs(there + q.z) * slant) : 0.0;
+            float part = within * fits * (1.0 - sum.a);
+            if (part > 0.0) sum += float4(album.sample(soft, at, layer, level(0.0)).rgb, 1.0) * part;
+        }
+        return sum;
+    }
+
+    // Where the LiDAR sees nothing now, beside its picture or too far away, the remembered room goes on. Darker: it may have changed since.
+    static float3 beyondAt(float3 ray, constant float4 *memory, texture2d<float> wide, texture2d_array<float> album) {
+        float3 way = memory[5].xyz * ray.x + memory[6].xyz * ray.y + memory[7].xyz * ray.z;
+        float2 p = placeIn(memory[8], way);
+        if (way.z > -0.05 || inside(p) < 0.5) return float3(0.0);
+        float metres = depthAt(wide, p);
+        if (metres < 0.05) return float3(0.0);
+        float4 then = rememberedAt(moved(memory + 9, way * (metres / -way.z)), 0.35, memory, album);
+        float3 was = then.rgb / max(then.a, 0.01);
+        if (memory[0].y < 0.5) was = heatOf(metres) * (0.25 + 1.5 * sqrt(dot(was, lightOf)));
+        return was * then.a * 0.5 * smoothstep(0.0, 0.08, edgeOf(p));
     }
 
     // The LiDAR brings its own light: in full darkness it still feels the shapes of things, up to about five metres.
-    static float3 shapesAt(float3 ray, constant Uniforms &u, texture2d<float> depth) {
+    // What it feels now always comes first; the memory only gives it colours. a: how much of this place it sees.
+    static float4 shapesAt(float3 ray, constant Uniforms &u, texture2d<float> depth, constant float4 *memory, texture2d_array<float> album) {
         // Where the LiDAR sits beside the camera a close hand must be looked up at its own distance.
         float far = dot(u.apart.xyz, u.apart.xyz) > 1e-8 ? metresAt(ray, u, depth) : 0.0;
         float2 p = placeIn(u.depth, u.toDepth * ray * (far > 0.05 ? far : 2.0) + u.apart.xyz);
-        if (inside(p) < 0.5 || u.show.y < 0.5) return float3(0.0);
+        if (inside(p) < 0.5 || u.show.y < 0.5) return float4(0.0);
         float middle = depthAt(depth, p);
         float2 one = (1.0 + 0.6 * min(middle, 4.0)) / float2(depth.get_width(), depth.get_height());
         float4 d = float4(depthAt(depth, p - float2(one.x, 0.0)), depthAt(depth, p + float2(one.x, 0.0)),
                           depthAt(depth, p - float2(0.0, one.y)), depthAt(depth, p + float2(0.0, one.y)));
-        if (middle < 0.05) return float3(0.0);
+        if (middle < 0.05) return float4(0.0);
         d = select(d, float4(middle), d < float4(0.05));
         float edge = smoothstep(0.08, 0.25, max(max(d.x, d.y), max(d.z, d.w)) / middle - 1.0);
         d = mix(d, 2.0 * middle - d.yxwz, smoothstep(float4(0.05 * middle), float4(0.11 * middle), abs(d - middle))); // across an edge the other side tells the slope
@@ -259,14 +302,23 @@ enum Shader {
         float3 left = float3(at - float2(one.x * k.x, 0.0), -1.0) * d.x, right = float3(at + float2(one.x * k.x, 0.0), -1.0) * d.y;
         float3 above = float3(at + float2(0.0, one.y * k.y), -1.0) * d.z, below = float3(at - float2(0.0, one.y * k.y), -1.0) * d.w;
         float3 n = normalize(cross(right - left, above - below) + float3(0.0, 0.0, 1e-6));
-        float shade = (0.38 + 0.62 * max(0.0, dot(n, normalize(float3(-0.45, 0.6, 0.66))))) * 0.85;
+        bool heat = u.show.z > 1.5;
+        float slope = max(0.0, dot(n, normalize(float3(-0.45, 0.6, 0.66))));
+        float shade = heat ? 0.24 + 0.76 * pow(slope, 1.3) : (0.38 + 0.62 * slope) * 0.85;
         // The end of what the LiDAR sees fades instead of being torn.
+        // Small things get light and shadow of their own: is this place nearer than what is right around it?
         float2 far5 = 5.0 / float2(depth.get_width(), depth.get_height());
-        float known = 0.0;
+        float known = 0.0, around8 = 0.0, same = 0.0, calm = (2.0 * middle + d.x + d.y + d.z + d.w) / 6.0;
         for (int i = 0; i < 8; i++) {
             float a = float(i) * 0.785398;
-            known += depth.sample(blocks, p + far5 * float2(cos(a), sin(a)), level(0.0)).r > 0.05 ? 0.125 : 0.0;
+            float there = depth.sample(blocks, p + far5 * float2(cos(a), sin(a)), level(0.0)).r;
+            known += there > 0.05 ? 0.125 : 0.0;
+            float part = calm / max(there, 0.05), like = there > 0.05 && abs(part - 1.0) < 0.12 ? 1.0 : 0.0;
+            around8 += part * like;
+            same += like;
         }
+        float bump = heat && same > 7.5 ? 1.0 + clamp((1.0 - around8 / same) * 45.0, -0.55, 0.55) : 1.0;
+        shade *= bump;
         // Where two walls meet: 1 / distance is straight along every plane, so only a corner bends it.
         float4 e = float4(depth.sample(blocks, p - float2(far5.x, 0.0), level(0.0)).r, depth.sample(blocks, p + float2(far5.x, 0.0), level(0.0)).r,
                           depth.sample(blocks, p - float2(0.0, far5.y), level(0.0)).r, depth.sample(blocks, p + float2(0.0, far5.y), level(0.0)).r);
@@ -274,9 +326,21 @@ enum Shader {
         float bend = max(abs(inv.x + inv.y - 2.0), abs(inv.z + inv.w - 2.0));
         float corner = smoothstep(0.022, 0.06, bend) * (1.0 - smoothstep(0.12, 0.2, max(max(off.x, off.y), max(off.z, off.w))));
         float3 green = mix(float3(0.7, 1.0, 0.45), float3(0.25, 0.95, 0.6), smoothstep(0.4, 2.0, middle));
-        float3 own = u.show.z > 1.5 ? ironOf(middle) : mix(green, float3(0.2, 0.6, 0.75), smoothstep(2.0, 5.0, middle));
-        float reach = exp(-middle * 0.13) * smoothstep(0.0, 0.1, edgeOf(p)) * smoothstep(0.35, 1.0, known);
-        return mix(own * shade, float3(0.85, 1.0, 0.92), min(1.0, edge * 0.75 + corner * 0.3)) * reach;
+        float3 own = heat ? heatOf(middle) : mix(green, float3(0.2, 0.6, 0.75), smoothstep(2.0, 5.0, middle));
+        float reach = exp(-middle * (heat ? 0.07 : 0.13)) * smoothstep(0.0, 0.1, edgeOf(p)) * smoothstep(0.35, 1.0, known);
+        float line = min(1.0, edge * (heat ? 0.9 : 0.75) + corner * 0.3), within = smoothstep(0.0, 0.1, edgeOf(p)) * smoothstep(0.35, 1.0, known);
+        float3 ink = heat ? float3(1.0) : float3(0.85, 1.0, 0.92);
+        if (heat && memory[0].x > 0.5) {
+            float3 way = u.toDepth * ray, look = way * (middle / max(0.001, -way.z));
+            float4 then = rememberedAt(moved(memory + 1, look), max(0.3, abs(dot(n, normalize(look)))), memory, album);
+            float3 was = then.rgb / max(then.a, 0.01);
+            if (memory[0].y > 0.5) { // the room as it was in the light, with every bump that is there now; what is new glows
+                float3 now = mix(own * shade, ink, line) * reach;
+                return float4(mix(now, mix(was * bump, ink, line * 0.4) * within, then.a), within);
+            }
+            shade *= mix(1.0, 0.25 + 1.5 * sqrt(dot(was, lightOf)), then.a); // the pattern of things under the colour of their distance
+        }
+        return float4(mix(own * shade, ink, line) * reach, within);
     }
 
     static float luck(float3 p) {
@@ -353,6 +417,9 @@ enum Shader {
     // The room.
     fragment float4 picture(Corner in [[stage_in]],
                             constant Uniforms &u [[buffer(0)]],
+                            constant float4 *memory [[buffer(1)]],
+                            texture2d_array<float> album [[texture(5)]],
+                            texture2d<float> wide [[texture(6)]],
                             texture2d<float> video [[texture(0)]],
                             texture2d<float> depth [[texture(1)]],
                             texture2d<float> closer [[texture(2)]],
@@ -371,8 +438,25 @@ enum Shader {
             colour = around(video, tint, light, at, fine, u) * u.show.x;
             if (u.dark.z > 0.001) {
                 float unseen = 1.0 - smoothstep(0.1, 0.4, dot(colour, lightOf)); // only where the camera sees nothing
-                if (unseen > 0.0) colour = max(colour, shapesAt(ray, u, depth) * unseen * u.dark.z);
+                if (unseen > 0.0) {
+                    float4 felt = shapesAt(ray, u, depth, memory, album);
+                    if (memory[0].w > 0.5 && felt.a < 0.99) felt.rgb += beyondAt(ray, memory, wide, album) * (1.0 - felt.a);
+                    colour = max(colour, felt.rgb * unseen * u.dark.z);
+                }
             }
+        }
+        // While you scan: blue is what is not remembered yet. Closer than an arm's length there are only your hands.
+        if (memory[0].z > 0.001) {
+            float2 spot = placeIn(u.depth, u.toDepth * ray);
+            float metres = inside(spot) > 0.5 && u.show.y > 0.5 ? depthAt(depth, spot) : 0.0;
+            float open = smoothstep(0.6, 0.8, metres) * (1.0 - smoothstep(4.3, 4.6, metres));
+            if (open > 0.0) {
+                float3 way = u.toDepth * ray;
+                open *= 1.0 - rememberedAt(moved(memory + 1, way * (metres / max(0.001, -way.z))), 0.35, memory, album).a;
+            }
+            float lines = smoothstep(0.35, 0.5, abs(fract((ray.x + ray.y) * 14.0 - u.place.z * 0.6) - 0.5));
+            float3 blue = colour * float3(0.35, 0.55, 0.9) + float3(0.03, 0.2, 0.55) * (0.55 + 0.45 * lines);
+            colour = mix(colour, blue, open * memory[0].z);
         }
         if (elsewhere) {
             float3 other = colour * (1.0 - u.place.y);
