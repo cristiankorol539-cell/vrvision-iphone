@@ -280,6 +280,55 @@ check("somebody across the room", !mine(hand(at: 1.5), 1.5, 1.4) && !mine(hand(a
 check("somebody opposite reaches out to you", !mine(hand(at: 0.7, upside: true), 0.7, 0.8))
 check("your hand hanging down", mine(hand(at: 0.5, upside: true), 0.5, 0.48))
 
+// MARK: The pistol
+
+/// A hand at 30 pictures a second: (seconds, radians to the left, radians up, metres). head: how much of it is only the head.
+func kicks(_ way: [(Double, Float, Float, Float?)], head: Float = 0) -> [Float] {
+    var kick = Kick(), found: [Float] = [], t = 0.0
+    while t <= way.last!.0 {
+        let next = way.firstIndex { $0.0 >= t }!, b = way[next], a = way[max(0, next - 1)]
+        let part = b.0 > a.0 ? Float((t - a.0) / (b.0 - a.0)) : 1
+        let yaw = a.1 + (b.1 - a.1) * part, pitch = a.2 + (b.2 - a.2) * part
+        var away: Float?
+        if let near = a.3, let far = b.3 { away = near + (far - near) * part }
+        let direction = Vec3(-sin(yaw) * cos(pitch), sin(pitch), -cos(yaw) * cos(pitch))
+        let turn = simd_quatf(angle: head * pitch, axis: Vec3(1, 0, 0))
+        if let aim = kick.update(t, direction: direction, head: turn, distance: away) { found.append(asin(aim.y)) }
+        t += 1.0 / 30
+    }
+    return found
+}
+let one = kicks([(0, 0, 0.1, nil), (0.5, 0, 0.1, nil), (0.6, 0, 0.3, nil), (0.85, 0, 0.1, nil), (1.4, 0, 0.1, nil)])
+check("a kick up is one shot", one.count == 1)
+check("it hits where the pistol pointed before", one.first.map { near($0, 0.1, 0.02) } ?? false)
+check("two shots", kicks([(0, 0, 0, nil), (0.5, 0, 0, nil), (0.6, 0, 0.2, nil), (0.85, 0, 0, nil), (1.1, 0, 0, nil), (1.2, 0, 0.2, nil), (1.5, 0, 0, nil)]).count == 2)
+check("a pull back is a shot too", kicks([(0, 0, 0, 0.5), (0.5, 0, 0, 0.5), (0.65, 0, 0.02, 0.4), (0.9, 0, 0, 0.5), (1.4, 0, 0, 0.5)]).count == 1)
+check("lifting the hand: no shot", kicks([(0, 0, -0.5, nil), (1.2, 0, 0.1, nil), (1.8, 0, 0.1, nil)]).isEmpty)
+check("aiming around: no shot", kicks([(0, 0, 0, nil), (0.4, 0.3, 0.1, nil), (0.8, -0.2, 0.2, nil), (1.3, 0.1, 0, nil), (1.8, 0.1, 0, nil)]).isEmpty)
+check("the hand falls: no shot", kicks([(0, 0, 0.2, nil), (0.5, 0, 0.2, nil), (0.65, 0, -0.1, nil), (1, 0, -0.1, nil)]).isEmpty)
+check("head and hand go up together: no shot", kicks([(0, 0, 0, nil), (0.5, 0, 0, nil), (0.6, 0, 0.2, nil), (1, 0, 0.2, nil)], head: 1).isEmpty)
+
+var gallery = Gallery()
+let eye = Vec3(0.3, 0.1, -0.2)
+gallery.begin(10, ahead: 0.4, seed: 99)
+var clock = 10.0, most = 0, nearWall = true
+while clock < 14 {
+    _ = gallery.update(clock, eye: eye) { _ in 2 }
+    most = max(most, gallery.targets.count)
+    nearWall = nearWall && gallery.targets.allSatisfy { length($0.place - eye) < 1.9 && length($0.place - eye) > 0.9 }
+    clock += 1.0 / 60
+}
+check("targets pop up", most >= 2 && most <= Gallery.most + 1)
+check("they stand in front of the wall", nearWall)
+if let target = gallery.targets.first(where: { $0.hitAt == nil }) {
+    let way = normalize(target.centre(clock) - eye)
+    let points = gallery.shoot(clock, eye: eye, way, wall: 2)
+    check("the middle counts most", points == (target.gold ? 30 : 10) && gallery.hits == 1)
+    check("a miss makes a hole", gallery.shoot(clock, eye: eye, Vec3(0, -1, 0), wall: 1.2) == 0 && gallery.holes.count == 1 && gallery.streak == 0)
+} else { check("a target to shoot at", false) }
+check("no target where you cannot see", { var g = Gallery(); g.begin(0, ahead: 0, seed: 5); for i in 0..<200 { _ = g.update(Double(i) / 60, eye: eye) { _ in nil } }; return g.targets.isEmpty }())
+check("the round ends and the record stays", gallery.update(60, eye: eye) { _ in 2 } && !gallery.runs && gallery.best == gallery.score && gallery.best > 0)
+
 // MARK: Softly
 
 var a60: Float = 0, a120: Float = 0
@@ -295,7 +344,7 @@ check("does not turn over", window.toward(Quad(corner: window.corner, right: -wi
 if let device = MTLCreateSystemDefaultDevice() {
     do {
         let library = try device.makeLibrary(source: Shader.source, options: nil)
-        check("shader functions", Set(library.functionNames) == ["screenCorner", "picture", "pane", "cursor"])
+        check("shader functions", Set(library.functionNames) == ["screenCorner", "picture", "pane", "cursor", "shots"])
     } catch { check("shader: \(error)", false) }
 } else {
     print("no graphics here: the shader was not checked")
