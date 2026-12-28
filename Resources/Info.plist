@@ -9,7 +9,7 @@
 	<key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
 	<key>CFBundleName</key><string>VRVision</string>
 	<key>CFBundlePackageType</key><string>APPL</string>
-	<key>CFBundleShortVersionString</key><string>0.8</string>
+	<key>CFBundleShortVersionString</key><string>0.9</string>
 	<key>CADisableMinimumFrameDurationOnPhone</key><true/>
 	<key>CFBundleVersion</key><string>1</string>
 	<key>CFBundleSupportedPlatforms</key><array><string>iPhoneOS</string></array>
@@ -22,7 +22,7 @@
 	<key>LSRequiresIPhoneOS</key><true/>
 	<key>MinimumOSVersion</key><string>17.0</string>
 	<key>NSCameraUsageDescription</key><string>Камера показывает комнату вокруг тебя, лидар измеряет расстояние до пальца. Снимок или видео сохраняется, только когда ты сам нажмёшь, и никуда не отправляется.</string>
-	<key>NSMicrophoneUsageDescription</key><string>Чтобы помощница Байра слышала тебя в очках. Звук не записывается и никуда не отправляется.</string>
+	<key>NSMicrophoneUsageDescription</key><string>Чтобы помощница Байра слышала тебя в очках, а в звонке тебя слышал друг. Звук не записывается, и никто другой его не получает.</string>
 	<key>NSSpeechRecognitionUsageDescription</key><string>Чтобы Байра понимала команды: «Байра, открой ютуб». Речь распознаёт сам iPhone, без интернета.</string>
 	<key>NSPhotoLibraryAddUsageDescription</key><string>Чтобы сохранять в «Фото» снимки и видео, которые ты сделаешь в очках.</string>
 	<key>UIApplicationSceneManifest</key>
