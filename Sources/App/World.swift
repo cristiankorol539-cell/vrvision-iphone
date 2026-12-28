@@ -72,6 +72,8 @@ final class World {
     let recall = Recall()
     private var tracked = Pose() // by ARKit's own word; only on the room's thread
     private var latestSpeed = Vec3(repeating: 0) // behind the lock
+    var onRoom: (() -> Void)? // from the wide camera into the room: the goggles start anew
+    private var wantsScan = false, leaving = false
     private var scan: (since: Double, aside: [Pane], told: Double)? // walking through the room; the windows wait
     private var blue: Float = 0 // what is not remembered yet
     private let cameras = Cameras()
@@ -86,6 +88,7 @@ final class World {
     private var latestFrame: CameraFrame?
     private var latestCloser: CameraFrame?
     private var latestDepth: DepthFrame?
+    private var latestWhole: DepthFrame?, wantsWhole = false // the same for the eyes: as the camera would see it, without gaps
     private var handBusy = false
     private var heat = 0, resting = false // how much has to be saved, see Renderer.step; nobody wears the goggles
     private var mapAt = 0.0, closeAt = 0.0 // the LiDAR's last picture, and the last one with something within an arm's length
@@ -216,6 +219,8 @@ final class World {
     var frame: CameraFrame? { lock.lock(); defer { lock.unlock() }; return latestFrame }
     var closer: CameraFrame? { lock.lock(); defer { lock.unlock() }; return latestCloser }
     var depth: DepthFrame? { lock.lock(); defer { lock.unlock() }; return latestDepth }
+    /// Only to look at, never to measure a finger.
+    var shown: DepthFrame? { lock.lock(); defer { lock.unlock() }; return latestWhole ?? latestDepth }
     var hasLidar: Bool { inRoom ? Room.hasDepth && settings.choice != .off : plan?.hasLidar == true }
     /// How much bigger than in life everything looks. The 1x camera sees less than the eye: bigger, it fills more of the view.
     var larger: Float { inRoom ? Self.sizes[size].larger : 1 }
@@ -225,6 +230,8 @@ final class World {
     func start() {
         started = CACurrentMediaTime()
         greeted = false
+        wantsScan = inRoom && UserDefaults.standard.bool(forKey: "scanNext")
+        UserDefaults.standard.removeObject(forKey: "scanNext")
         UIDevice.current.isBatteryMonitoringEnabled = true
         powerAt = 0
         if isOpen(.lumix) { monitor.begin() }
@@ -311,7 +318,7 @@ final class World {
             self.planNotes = notes
             self.lock.lock()
             self.lidarRuns = self.hasLidar
-            if !self.lidarRuns { self.latestDepth = nil; self.latestCloser = nil }
+            if !self.lidarRuns { self.latestDepth = nil; self.latestWhole = nil; self.latestCloser = nil }
             self.lock.unlock()
         }
         cameras.start(settings.choice)
@@ -436,7 +443,13 @@ final class World {
     private func take(_ depth: DepthFrame) {
         let close = inRoom && Self.reaches(depth.map)
         lock.lock()
+        let wants = wantsWhole
+        lock.unlock()
+        let whole = wants ? DepthFrame(map: depth.map.whole(from: depth.toDepth.shift, lens: depth.lens), time: depth.time, lens: depth.lens,
+                                       toDepth: Rigid(rotation: depth.toDepth.rotation), exact: depth.exact) : nil
+        lock.lock()
         latestDepth = depth
+        latestWhole = whole
         mapAt = depth.time
         if close { closeAt = depth.time }
         let due = depth.time - wallAt > 0.3
@@ -1201,7 +1214,7 @@ final class World {
             setAround((around + 1) % (hasLidar ? 3 : 2), t) // without the depth you would not see your hands
         case .cinema: if cinema == nil { startCinema() } else { endCinema() }
         case .night:
-            setNight(nightMode.next(lidar: hasLidar).rawValue)
+            setNight(nightMode.next(lidar: hasLidar, room: inRoom).rawValue)
         case .voice:
             guard Voice.allowed else { tell("Разреши микрофон: Настройки → VR Vision", 5); return }
             listens.toggle()
@@ -1259,14 +1272,27 @@ final class World {
         nightMode = LowLight.Mode(rawValue: next) ?? .auto
         UserDefaults.standard.set(next, forKey: "night")
         nightCamera()
-        if nightMode == .memory { tell(!inRoom ? "Память работает только в режиме «Комната»" : recall.worth ? "Память: комната в своих цветах" : "Память пуста: включи свет и нажми «Скан» в меню", 6) }
+        if nightMode == .memory, !inRoom { toRoom(scan: !Recall.exists); return }
+        if nightMode == .memory { tell(recall.worth ? "Память: комната в своих цветах" : "Память пуста: включи свет и нажми «Скан» в меню", 6) }
     }
 
     // MARK: The scan
 
+    /// Only ARKit knows where you stand, and it cannot share the wide camera: leave, and come back in the room.
+    private func toRoom(scan: Bool) {
+        guard Room.works, !leaving else { return }
+        if talk == .on { reply("Сначала закончи звонок"); return }
+        leaving = true
+        UserDefaults.standard.set(true, forKey: "inRoom")
+        UserDefaults.standard.set(scan, forKey: "scanNext")
+        tell("Перехожу в режим комнаты, пара секунд", 3)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [weak self] in self?.onRoom?() }
+    }
+
     /// All windows step aside, and what is not remembered yet is blue: walk until nothing is.
     private func startScan() {
-        guard inRoom, hasLidar else { reply("Для скана нужны лидар и режим комнаты"); return }
+        guard hasLidar, Room.works else { reply("Для скана нужен лидар"); return }
+        guard inRoom else { toRoom(scan: true); return }
         guard scan == nil else { return }
         for kind in [Kind.game, .binoculars, .keyboard, .camera] where isOpen(kind) { close(kind) }
         endCinema()
@@ -1302,8 +1328,8 @@ final class World {
 
     private var scanText: String {
         let state = recall.state
-        if !state.sure { return "Потеряла место. Замри и посмотри на комнату" }
         if state.dark { return "Темно: включи свет" }
+        if !state.sure { return "Ищу место: медленно осмотрись" }
         if state.quick { return "Помедленнее, картинка смазана" }
         return "\(state.metres) м² · " + (state.known > 0.9 ? "здесь всё есть, иди дальше" : "смотри на синее") + ". Конец: укажи пальцем и держи"
     }
@@ -1947,6 +1973,7 @@ final class World {
             // Then once in a while again: by now ARKit has seen more of the room, and finds it better next time.
             else if now - keptAt > (keptDone == 0 ? 3 : keptDone < 4 ? 45 : 300), !(list.isEmpty && !memory && keptDone > 0) { if keptDone == 0 { saveDrawing() }; room.save(list, again: keptDone > 0, memory: memory); keptDone += 1; keptAt = now }
         }
+        if wantsScan, placed, now - started > 3 { wantsScan = false; startScan() }
         if let doing = scan, now - doing.told > 0.4 { scan?.told = now; words = (scanText, now + 1.5) }
         if !placed, motion.works || now - started > 1.5, now - started > (inRoom ? 1.5 : 0.6), !inRoom || frame != nil { placed = true; open(.menu) }
         if let end = timer.endAt, now >= end {
@@ -1998,6 +2025,7 @@ final class World {
         }
         lock.lock()
         lighter = lowLight.gain
+        wantsWhole = nightMode.feels && hasLidar
         lock.unlock()
         shapes += ((nightMode.feels && hasLidar ? 1 : 0) - shapes) * ease(dt, over: 0.3)
         blue += ((scan != nil ? 1 : 0) - blue) * ease(dt, over: 0.4)
@@ -2092,7 +2120,7 @@ final class World {
                 button(.gather, "Ко мне", "arrow.down.right.and.arrow.up.left"),
             ])
             row(620, 82, [
-                button(.scan, "Скан", "viewfinder", colour: 0x2B4C9B, works: inRoom && hasLidar),
+                button(.scan, "Скан", "viewfinder", colour: 0x2B4C9B, works: Room.works && hasLidar),
                 button(.move, moving?.kind == .menu ? "Замри" : "Двигать", "arrow.up.and.down.and.arrow.left.and.right", on: moving?.kind == .menu),
                 button(.smaller, "", "minus"), button(.bigger, "", "plus"),
             ])

@@ -62,7 +62,10 @@ struct StartView: View {
 
     var body: some View {
         if running {
-            Goggles(settings: Settings(choice: choice, twoEyes: twoEyes, inRoom: inRoom, eyes: Float(eyes))) { result in
+            Goggles(settings: Settings(choice: choice, twoEyes: twoEyes, inRoom: inRoom, eyes: Float(eyes)), onRoom: {
+                running = false // the camera and the microphone must be free first
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1) { running = true }
+            }) { result in
                 report = result
                 copied = false
                 running = false
@@ -149,7 +152,7 @@ struct StartView: View {
                     }
                     .pickerStyle(.segmented)
                     Text(inRoom ? "Повесил окно, ушёл на кухню, вернулся: оно на месте. Комната запоминается: окно найдётся и после перезапуска."
-                                : "Видно шире, но окна помнят только повороты головы. Когда ходишь, они едут за тобой.")
+                                : "Видно шире, но окна помнят только повороты головы. Когда ходишь, они едут за тобой. Скан и память комнаты здесь не работают.")
                         .font(.footnote).foregroundStyle(.secondary)
                 }
                 Picker("Лидар", selection: $choice) {
@@ -224,9 +227,10 @@ struct StartView: View {
 
 struct Goggles: UIViewControllerRepresentable {
     let settings: Settings
+    let onRoom: () -> Void
     let onExit: (String) -> Void
 
-    func makeUIViewController(context: Context) -> GogglesController { GogglesController(settings: settings, onExit: onExit) }
+    func makeUIViewController(context: Context) -> GogglesController { GogglesController(settings: settings, onRoom: onRoom, onExit: onExit) }
     func updateUIViewController(_ controller: GogglesController, context: Context) {}
 }
 
@@ -237,8 +241,9 @@ final class GogglesController: UIViewController {
     private let stage = WebStage(Web.shared.view), friend = WebStage(Caller.shared.view, awake: true)
     private var picture: MTKView?
 
-    init(settings: Settings, onExit: @escaping (String) -> Void) {
+    init(settings: Settings, onRoom: @escaping () -> Void, onExit: @escaping (String) -> Void) {
         world = World(settings: settings)
+        world.onRoom = onRoom
         self.onExit = onExit
         super.init(nibName: nil, bundle: nil)
     }

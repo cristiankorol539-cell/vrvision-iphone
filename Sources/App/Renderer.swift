@@ -325,7 +325,7 @@ final class Renderer: NSObject, MTKViewDelegate {
             u.show.x = 1
             drew.picture = frame.time
         }
-        let seen = world.depth
+        let seen = world.shown
         var memory = [SIMD4<Float>](repeating: .zero, count: 13), album = noAlbum, beside = empty // how the room looks in the light
         if let seen, let ready = depthTexture(seen) {
             if let known = world.memory(from: world.pose(at: seen.time), pose, began) {
@@ -617,7 +617,7 @@ final class Renderer: NSObject, MTKViewDelegate {
         }
         if seen.time != depthTime {
             depthTime = seen.time
-            depthTextures?.fill(world.shapes > 0.001 ? seen.map.filled() : seen.map.metres, rowBytes: seen.map.width * 4)
+            depthTextures?.fill(seen.map.metres, rowBytes: seen.map.width * 4)
         }
         return depthTextures?.current
     }
