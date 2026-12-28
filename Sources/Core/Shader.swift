@@ -20,6 +20,7 @@ enum Shader {
         float4 apart;      // view -> depth camera: the shift in metres; w: the picture comes as light and colour
         float3x3 sky;      // view now -> the world, y up
         float4 place;      // how much of the lake at night, how dark the room, seconds, what is nearer stays visible
+        float4 dark;       // how much lighter, against the grain, shapes from the LiDAR, 0
     };
 
     struct Pane {
@@ -47,12 +48,44 @@ enum Shader {
 
     constexpr sampler mirror(filter::linear, address::mirrored_repeat);
 
+    constant float3 lightOf = float3(0.299, 0.587, 0.114);
+
+    // At night: the dark becomes clear, and a lamp stays a lamp. The same as LowLight.lift.
+    static float3 lift(float3 c, constant Uniforms &u) {
+        float gain = u.dark.x;
+        if (gain < 1.01) return c;
+        float some = min(1.0, gain - 1.0), light = dot(c, lightOf);
+        float clean = max(0.0, light - 0.006 * some);
+        float next = clean * gain / (1.0 + clean * (gain - 1.0));
+        float keep = 1.0 - some * 0.45 * (1.0 - min(1.0, light * 12.0)); // colour in the dark is mostly grain
+        return clamp(mix(float3(next), c * next / max(light, 0.002), keep), 0.0, 1.0);
+    }
+
     // The picture of the camera: ready colours, or light and colour apart, as ARKit gives it.
-    static float3 seenAt(texture2d<float> video, texture2d<float> tint, float2 p, constant Uniforms &u) {
+    static float3 rawAt(texture2d<float> video, texture2d<float> tint, float2 p, constant Uniforms &u) {
         float4 c = video.sample(soft, p, level(0.0));
         if (u.apart.w < 0.5) return c.rgb;
         float2 t = tint.sample(soft, p, level(0.0)).rg - 0.5;
         return clamp(float3(c.r + 1.402 * t.y, c.r - 0.344 * t.x - 0.714 * t.y, c.r + 1.772 * t.x), 0.0, 1.0);
+    }
+
+    static float3 seenAt(texture2d<float> video, texture2d<float> tint, float2 p, constant Uniforms &u) {
+        return lift(rawAt(video, tint, p, u), u);
+    }
+
+    // A dark picture is full of grain: every point asks its neighbours, but only those that look like it.
+    static float3 calmAt(texture2d<float> video, texture2d<float> tint, float2 p, constant Uniforms &u) {
+        float3 sum = rawAt(video, tint, p, u);
+        float own = dot(sum, lightOf), strict = 30.0 * u.dark.x * u.dark.x, all = 1.0;
+        float2 pixel = 1.0 / float2(video.get_width(), video.get_height());
+        for (int i = 0; i < 12; i++) {
+            float r = 3.2 * sqrt((float(i) + 0.5) / 12.0), a = float(i) * 2.39996;
+            float3 c = rawAt(video, tint, p + r * pixel * float2(cos(a), sin(a)), u);
+            float other = dot(c, lightOf) - own, weight = exp(-other * other * strict);
+            sum += c * weight;
+            all += weight;
+        }
+        return lift(sum / all, u);
     }
 
     // More than 0: that far inside the picture.
@@ -112,6 +145,35 @@ enum Shader {
         return sum / 9.0 * inside(spot) * u.show.y;
     }
 
+    // The depth between its points. By hand: not every phone smooths such numbers by itself.
+    static float depthAt(texture2d<float> depth, float2 p) {
+        float2 size = float2(depth.get_width(), depth.get_height()), q = p * size - 0.5, f = fract(q);
+        float2 a = (floor(q) + 0.5) / size, one = 1.0 / size;
+        float4 d = float4(depth.sample(blocks, a, level(0.0)).r, depth.sample(blocks, a + float2(one.x, 0.0), level(0.0)).r,
+                          depth.sample(blocks, a + float2(0.0, one.y), level(0.0)).r, depth.sample(blocks, a + one, level(0.0)).r);
+        float low = min(min(d.x, d.y), min(d.z, d.w)), high = max(max(d.x, d.y), max(d.z, d.w));
+        if (low < 0.05 || high > low * 1.15) return f.y < 0.5 ? (f.x < 0.5 ? d.x : d.y) : (f.x < 0.5 ? d.z : d.w);
+        return mix(mix(d.x, d.y, f.x), mix(d.z, d.w, f.x), f.y);
+    }
+
+    // The LiDAR brings its own light: in full darkness it still feels the shapes of things, up to about five metres.
+    static float3 shapesAt(float3 ray, constant Uniforms &u, texture2d<float> depth) {
+        float2 p = placeIn(u.depth, u.toDepth * ray * 2.0 + u.apart.xyz), one = 1.6 / float2(depth.get_width(), depth.get_height());
+        if (inside(p) < 0.5 || u.show.y < 0.5) return float3(0.0);
+        float4 d = float4(depthAt(depth, p - float2(one.x, 0.0)), depthAt(depth, p + float2(one.x, 0.0)),
+                          depthAt(depth, p - float2(0.0, one.y)), depthAt(depth, p + float2(0.0, one.y)));
+        float low = min(min(d.x, d.y), min(d.z, d.w)), middle = depthAt(depth, p);
+        if (low < 0.05 || middle < 0.05) return float3(0.0);
+        float2 k = 1.0 / u.depth.xy, at = (p - u.depth.zw) * float2(1.0, -1.0) * k;
+        float3 left = float3(at - float2(one.x * k.x, 0.0), -1.0) * d.x, right = float3(at + float2(one.x * k.x, 0.0), -1.0) * d.y;
+        float3 above = float3(at + float2(0.0, one.y * k.y), -1.0) * d.z, below = float3(at - float2(0.0, one.y * k.y), -1.0) * d.w;
+        float3 n = normalize(cross(right - left, above - below) + float3(0.0, 0.0, 1e-6));
+        float shade = 0.22 + 0.78 * max(0.0, dot(n, normalize(float3(-0.45, 0.6, 0.66))));
+        float edge = smoothstep(0.08, 0.25, max(abs(d.x - d.y), abs(d.z - d.w)) / middle);
+        float reach = exp(-middle * 0.22);
+        return (float3(0.3, 0.95, 0.6) * shade * 0.75 + float3(0.6, 1.0, 0.8) * edge * 0.6) * reach;
+    }
+
     static float luck(float3 p) {
         p = fract(p * 0.3183099 + 0.1) * 17.0;
         return fract(p.x * p.y * p.z * (p.x + p.y + p.z));
@@ -145,7 +207,7 @@ enum Shader {
     // out: always from this very moment, and without a visible border.
     static float3 around(texture2d<float> video, texture2d<float> tint, float2 p, constant Uniforms &u) {
         float beyond = max(0.0, -edgeOf(p));
-        if (beyond <= 0.0) return seenAt(video, tint, p, u);
+        if (beyond <= 0.0) return u.dark.y > 0.5 ? calmAt(video, tint, p, u) : seenAt(video, tint, p, u);
         float wide = min(0.16, beyond * 0.9), light = u.apart.w;
         float3 sum = float3(0.0);
         for (int i = 0; i < 28; i++) {
@@ -153,7 +215,7 @@ enum Shader {
             float2 q = p + r * float2(cos(a) * 0.75, sin(a));
             float4 c = video.sample(mirror, q, level(0.0));
             float2 t = tint.sample(mirror, q, level(0.0)).rg - 0.5;
-            sum += light < 0.5 ? c.rgb : clamp(float3(c.r + 1.402 * t.y, c.r - 0.344 * t.x - 0.714 * t.y, c.r + 1.772 * t.x), 0.0, 1.0);
+            sum += lift(light < 0.5 ? c.rgb : clamp(float3(c.r + 1.402 * t.y, c.r - 0.344 * t.x - 0.714 * t.y, c.r + 1.772 * t.x), 0.0, 1.0), u);
         }
         return sum / 28.0 * exp(-3.2 * beyond);
     }
@@ -170,6 +232,10 @@ enum Shader {
         float2 at = placeIn(u.video, u.warp * ray);
         float3 colour = around(video, tint, at, u);
         colour *= u.show.x;
+        if (u.dark.z > 0.001) {
+            float unseen = 1.0 - smoothstep(0.1, 0.4, dot(colour, lightOf)); // only where the camera sees nothing
+            colour = max(colour, shapesAt(ray, u, depth) * unseen * u.dark.z);
+        }
 
         // Another place around you. Your hands stay in front of it, and everything you could bump into.
         if (u.place.x > 0.001 || u.place.y > 0.001) {
@@ -192,7 +258,7 @@ enum Shader {
                 float3 seen = seenAt(video, tint, clamp(placeIn(u.video, u.warp * near), 0.0, 1.0), u) * u.show.x;
                 if (u.binoculars.z > 0.5) {
                     float2 spot = placeIn(u.zoom, u.toZoom * near);
-                    seen = mix(seen, closer.sample(soft, clamp(spot, 0.0, 1.0), level(0.0)).rgb, inside(spot));
+                    seen = mix(seen, lift(closer.sample(soft, clamp(spot, 0.0, 1.0), level(0.0)).rgb, u), inside(spot));
                 }
                 colour = mix(colour, seen, glass);
             }
