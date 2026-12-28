@@ -21,7 +21,7 @@ xcrun simctl bootstatus "$phone" -b
 stamp install; xcrun simctl install "$phone" "$app" || exit 1
 xcrun simctl privacy "$phone" grant microphone app.vrvision.goggles
 # "call" is a real call with Chrome as the friend. The free Macs are too slow for both at once: add it by hand on a fast one.
-for name in warm back login pull accounts menu hold sites keyboard chat lumix camera settings paint dark voice cinema game; do
+for name in warm back login pull marks accounts menu hold sites keyboard chat lumix camera settings paint dark voice cinema game; do
   if [ $name = call ]; then # a real call: Chrome plays the friend
     stamp call
     inbox=$(openssl rand -hex 16); secret=$(openssl rand -hex 16)
