@@ -37,7 +37,13 @@ jobs:
           latest=false # a failed build must not take over the link to the newest app
           title="Build ${{ github.run_number }} (${{ matrix.os }}) failed"
           if [ -f build/VRVision.ipa ]; then files+=(build/VRVision.ipa); latest=true; title="Build ${{ github.run_number }} (${{ matrix.os }})"; fi
-          gh release create "build-${{ github.run_number }}-${{ matrix.os }}" "${files[@]}" --title "$title" --notes "VRVision.ipa: install with AltStore, SideStore or siboot." --target "$GITHUB_SHA" --latest=$latest
+          tag="build-${{ github.run_number }}-${{ matrix.os }}"
+          for try in 1 2 3 4 5; do # the machine is sometimes without a network for a moment
+            gh release delete "$tag" --yes --cleanup-tag 2>/dev/null || true # half made by the try before
+            gh release create "$tag" "${files[@]}" --title "$title" --notes "VRVision.ipa: install with AltStore, SideStore or siboot." --target "$GITHUB_SHA" --latest=$latest && exit 0
+            sleep 20
+          done
+          exit 1
       # Pictures of the running app. Nothing depends on them.
       - name: Look
         if: success()
