@@ -2,7 +2,7 @@ import UIKit
 
 /// The windows you can open.
 enum Kind: Int, CaseIterable {
-    case menu, web, timer, binoculars, settings, phone // the numbers are saved: new ones go to the end
+    case menu, web, timer, binoculars, settings, phone, game, camera // the numbers are saved: new ones go to the end
 
     var size: CGSize {
         switch self {
@@ -12,6 +12,8 @@ enum Kind: Int, CaseIterable {
         case .timer: return CGSize(width: 1000, height: 720)
         case .binoculars: return CGSize(width: 1000, height: 500)
         case .settings: return CGSize(width: 1280, height: 760)
+        case .game: return CGSize(width: 1000, height: 560)
+        case .camera: return CGSize(width: 1000, height: 500)
         }
     }
 
@@ -43,6 +45,7 @@ enum Kind: Int, CaseIterable {
         case .timer: return (0.46, 0.95, 34, 0)
         case .binoculars: return (0.5, 0.95, 0, -24)
         case .settings: return (0.72, 0.95, 0, -4)
+        case .game, .camera: return (0.5, 0.95, 0, -24)
         }
     }
 }
@@ -53,7 +56,8 @@ enum Action: Hashable {
     case open(Kind), site(Site), close, move, wall, smaller, bigger, gather
     case addMinute(Int), resetTimer, runTimer
     case zoom(Int)
-    case speed, colours, larger
+    case speed, colours, larger, around
+    case shoot, photo, film
     case web(WebAction), touch(Int)
 
     var repeats: Bool {
@@ -166,6 +170,14 @@ enum Panel {
         shape.fill()
 
         let ink = UIColor(white: 1, alpha: element.works ? 1 : 0.35)
+        if box.height > 140, box.height <= 170 { // the menu: a sign, its name, and what is going on
+            symbol(element.symbol, at: CGPoint(x: box.midX, y: box.minY + box.height * 0.33), size: box.height * 0.32, colour: ink)
+            write(element.title, in: CGRect(x: box.minX, y: box.minY + box.height * 0.57, width: box.width, height: 46), size: 34, weight: .bold, colour: ink, alignment: .center)
+            if !element.note.isEmpty {
+                write(element.note, in: CGRect(x: box.minX, y: box.minY + box.height * 0.8, width: box.width, height: 30), size: 23, weight: .medium, colour: ink.withAlphaComponent(0.8), alignment: .center)
+            }
+            return
+        }
         let tall = box.height > 170
         if tall {
             symbol(element.symbol, at: CGPoint(x: box.midX, y: box.minY + box.height * 0.36), size: box.height * 0.3, colour: ink)

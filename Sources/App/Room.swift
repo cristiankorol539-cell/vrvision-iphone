@@ -45,6 +45,8 @@ final class Room: NSObject, ARSessionDelegate {
     private let disk = DispatchQueue(label: "room.disk", qos: .utility)
     private var depth = true
     private var depthAt = 0.0
+    private var looked = 0.0, notedAt = 0.0 // how long we looked for the old room, only while something could be seen
+    private var fresh = false, normal = false
 
     var state: String { lock.lock(); defer { lock.unlock() }; return text }
     func transform(_ id: UUID) -> simd_float4x4? { lock.lock(); defer { lock.unlock() }; return anchors[id] }
@@ -95,7 +97,7 @@ final class Room: NSObject, ARSessionDelegate {
     func save(_ kept: [Kept], again: Bool = false, then: @escaping () -> Void = {}) {
         queue.async { [self] in
             // The old room is not found yet, or nothing hangs in the new one: keep the old one.
-            guard searching == nil, !(elsewhere && kept.isEmpty), again || kept != saved else { then(); return }
+            guard searching == nil, normal || kept.isEmpty, !(elsewhere && kept.isEmpty), again || kept != saved else { then(); return }
             guard !kept.isEmpty else {
                 try? Data("[]".utf8).write(to: Self.listFile, options: .atomic)
                 saved = kept
@@ -103,6 +105,7 @@ final class Room: NSObject, ARSessionDelegate {
                 return
             }
             session.getCurrentWorldMap { [self] map, _ in
+                then() // the camera may rest now, the file can wait
                 // Packing the map takes a moment: not on a thread that draws.
                 disk.async { [self] in
                     if let map, let data = try? NSKeyedArchiver.archivedData(withRootObject: map, requiringSecureCoding: true),
@@ -111,7 +114,6 @@ final class Room: NSObject, ARSessionDelegate {
                        (try? list.write(to: Self.listFile, options: .atomic)) != nil {
                         queue.async { [self] in saved = kept; elsewhere = false }
                     }
-                    then()
                 }
             }
         }
@@ -126,8 +128,8 @@ final class Room: NSObject, ARSessionDelegate {
         let lens = Lens(matrix: camera.intrinsics, size: size)
         let m = camera.transform
         let pose = Pose(turn: simd_quatf(m), place: Vec3(m.columns.3.x, m.columns.3.y, m.columns.3.z))
-        note(frame)
         onFrame?(CameraFrame(pixels: frame.capturedImage, time: frame.timestamp, lens: lens), pose)
+        note(frame) // after it: who hears of a new room asks for the place of the head
 
         guard let pixels = frame.sceneDepth?.depthMap, frame.timestamp - depthAt > 0.03 else { return }
         depthAt = frame.timestamp
@@ -145,11 +147,16 @@ final class Room: NSObject, ARSessionDelegate {
     }
 
     private func note(_ frame: ARFrame) {
-        let time = frame.timestamp
+        let time = frame.timestamp, step = min(0.1, max(0, time - notedAt))
+        notedAt = time
+        normal = false
         var now: String
         switch frame.camera.trackingState {
         case .normal:
             now = "держу комнату"
+            normal = true
+            looked = 0
+            if fresh { fresh = false; onNew?() }
             if searching != nil {
                 // The windows' places come with the room or a moment after it.
                 keep(frame.anchors)
@@ -162,16 +169,20 @@ final class Room: NSObject, ARSessionDelegate {
                 } else { now = "вешаю окна на место" }
             }
         case .notAvailable: now = "комнату не вижу"
-        case .limited(.relocalizing): now = "ищу прежнюю комнату, осмотрись"
+        case .limited(.relocalizing):
+            now = "ищу прежнюю комнату, осмотрись"
+            // Not while the phone is on its way into the goggles and sees nothing.
+            if frame.rawFeaturePoints.map({ $0.points.count > 50 }) ?? true { looked += step }
         case .limited(.excessiveMotion): now = "слишком быстро"
         case .limited(.insufficientFeatures): now = "мало деталей или темно"
         case .limited: now = "осматриваюсь"
         }
-        if let since = searching, foundAt == nil, time - since > 25 {
+        if looked > 30 {
+            looked = 0
             now = "новая комната"
             elsewhere = true
+            fresh = true
             run(nil)
-            onNew?()
         }
         lock.lock()
         text = now

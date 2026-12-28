@@ -68,7 +68,9 @@ final class HandFinder {
         return Found(tip: place(hand.indexTip), inner: place(hand.indexTip + (hand.indexJoint - hand.indexTip) * 0.35), pointing: pointing,
                      hands: hands.map { shape in
                          let middle = shape.thumbTip.map { ($0 + shape.indexTip) / 2 } ?? shape.indexTip
-                         return (place(middle), (shape.gap ?? 9) < (holding ? 0.65 : 0.42))
+                         // A finger that points straight ahead looks short, and its tip comes near the thumb too.
+                         let gap = shape.gap ?? 9, pinch = shape.thumbTip.map { length($0 - shape.indexTip) < 0.65 * length($0 - shape.indexBase) } ?? false
+                         return (place(middle), holding ? gap < 0.65 : gap < 0.42 && pinch)
                      })
     }
 

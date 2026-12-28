@@ -102,6 +102,8 @@ struct StartView: View {
                     .font(.callout)
                 Text("Как листать: задержи палец на странице, пока точка не станет яркой, и быстро смахни. Медленное движение руки ничего не листает.")
                     .font(.callout)
+                Text("Тир: целься указательным пальцем, а чтобы выстрелить, резко дёрни руку вверх, как от отдачи.")
+                    .font(.callout)
                 Text("Выйти: подержи палец на экране одну секунду.").font(.footnote).foregroundStyle(.secondary)
                 Button { browsing = true } label: {
                     Label("Войти в YouTube, TikTok, Instagram, Telegram", systemImage: "person.crop.circle").frame(maxWidth: .infinity)
@@ -137,7 +139,8 @@ struct StartView: View {
 
     private func open() {
         AVCaptureDevice.requestAccess(for: .video) { allowed in
-            DispatchQueue.main.async {
+            // Both questions now: inside the goggles nobody can press the answer.
+            Recorder.ask {
                 refused = !allowed
                 running = allowed
             }

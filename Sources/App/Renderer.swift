@@ -16,6 +16,8 @@ private struct Uniforms {
     var show = SIMD4<Float>(repeating: 0)
     var binoculars = SIMD4<Float>(repeating: 0)
     var apart = SIMD4<Float>(repeating: 0)
+    var sky = matrix_identity_float3x3
+    var place = SIMD4<Float>(repeating: 0)
 }
 
 private struct PaneUniforms {
@@ -51,6 +53,7 @@ private final class PaneArt {
     let textures: TextureRing
     let canvas: CGContext
     var drawn: Look?
+    var busy = false, ready = false, filled = false // painted beside the main thread, so that no picture comes late
 
     init?(_ device: MTLDevice, _ kind: Kind) {
         let width = Int(kind.size.width), height = Int(kind.size.height)
@@ -73,9 +76,11 @@ final class Renderer: NSObject, MTKViewDelegate {
     private let room: MTLRenderPipelineState
     private let window: MTLRenderPipelineState
     private let cursor: MTLRenderPipelineState
+    private let shots: MTLRenderPipelineState
     private var checkedAt = 0.0
     private let cache: CVMetalTextureCache
     private var art: [Kind: PaneArt] = [:]
+    private let painter = DispatchQueue(label: "art", qos: .userInitiated)
     private var depthTextures: TextureRing?
     private var depthTime = 0.0
     private let empty: MTLTexture
@@ -108,6 +113,7 @@ final class Renderer: NSObject, MTKViewDelegate {
         room = try pipeline("picture", over: false)
         window = try pipeline("pane", over: true)
         cursor = try pipeline("cursor", over: true)
+        shots = try pipeline("shots", over: true)
 
         var made: CVMetalTextureCache?
         CVMetalTextureCacheCreate(nil, nil, device, nil, &made)
@@ -189,7 +195,10 @@ final class Renderer: NSObject, MTKViewDelegate {
             .sorted { length($0.quad.centre) > length($1.quad.centre) }
         // The dot lies on the window it points to.
         let touched = pointer.flatMap { p in windows.last { $0.quad.hit(p.direction) != nil } } ?? windows.last
-        u.optics = SIMD4(layout.lens, parallax(touched.map { length($0.quad.centre) } ?? 1), 0, 0)
+        let plays = world.plays
+        u.optics = SIMD4(layout.lens, parallax(plays ? 2 : touched.map { length($0.quad.centre) } ?? 1), layout.stereo ? settings.eyes / 2000 : 0, plays ? 1 : 0)
+        u.sky = simd_float3x3(head)
+        u.place = SIMD4(world.night, world.dusk, Float(now.truncatingRemainder(dividingBy: 1000)), 1.1)
         if let pointer {
             let d = back.act(pointer.direction)
             if d.z < -0.1 { u.cursor = SIMD4(d.x / -d.z, d.y / -d.z, pointer.progress, 1) }
@@ -206,12 +215,19 @@ final class Renderer: NSObject, MTKViewDelegate {
         encoder.setFragmentTexture(tint, index: 3)
         encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
 
+        let marks = world.marks(now, pose)
+        if !marks.isEmpty {
+            encoder.setRenderPipelineState(shots)
+            encoder.setFragmentBytes(marks, length: marks.count * MemoryLayout<SIMD4<Float>>.stride, index: 1)
+            encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+        }
+
         encoder.setRenderPipelineState(window)
         encoder.setFragmentTexture(video, index: 2)
         var page: (corners: [Vec3], away: Float, opacity: Float, size: CGSize)?
         func four(_ box: CGRect) -> SIMD4<Float> { SIMD4(Float(box.minX), Float(box.minY), Float(box.width), Float(box.height)) }
         for pane in windows {
-            guard let drawing = art[pane.kind] else { continue }
+            guard let drawing = art[pane.kind], drawing.filled else { continue }
             // Comes softly, like in the big headsets.
             let age = Float(min(1, max(0, (now - pane.bornAt) / 0.35))), soft = 1 - (1 - age) * (1 - age) * (1 - age)
             let quad = pane.quad.scaled(0.86 + 0.14 * soft), away = length(quad.centre)
@@ -241,15 +257,19 @@ final class Renderer: NSObject, MTKViewDelegate {
         encoder.endEncoding()
 
         let map = EyeMap(layout: layout, size: size, parallax: page.map { parallax($0.away) } ?? 0)
-        stage.show(page?.corners, of: page?.size, map, opacity: page?.opacity ?? 0, finger: pointer.map { back.act($0.direction) }, progress: pointer?.progress ?? 0, ready: pointer?.ready ?? false)
 
         let untilDrawn = kept // the camera pictures must live until then
         commands.addCompletedHandler { _ in _ = untilDrawn }
         if withPage {
             commands.commit()
             commands.waitUntilScheduled()
+            // The page and the picture under it change in the same moment.
+            CATransaction.begin()
+            stage.show(page?.corners, of: page?.size, map, opacity: page?.opacity ?? 0, finger: pointer.map { back.act($0.direction) }, progress: pointer?.progress ?? 0, ready: pointer?.ready ?? false)
             drawable.present()
+            CATransaction.commit()
         } else {
+            stage.show(page?.corners, of: page?.size, map, opacity: page?.opacity ?? 0, finger: pointer.map { back.act($0.direction) }, progress: pointer?.progress ?? 0, ready: pointer?.ready ?? false)
             commands.present(drawable)
             commands.commit()
         }
@@ -280,16 +300,27 @@ final class Renderer: NSObject, MTKViewDelegate {
 
     private func draw(_ pane: World.Pane, _ commands: MTLCommandBuffer) {
         if art[pane.kind] == nil { art[pane.kind] = PaneArt(device, pane.kind) }
-        guard let drawing = art[pane.kind], drawing.drawn != pane.look, let bytes = drawing.canvas.data else { return }
-        drawing.drawn = pane.look
-        drawing.canvas.clear(CGRect(origin: .zero, size: pane.kind.size))
-        UIGraphicsPushContext(drawing.canvas)
-        Panel.draw(pane.look)
-        UIGraphicsPopContext()
-        drawing.textures.fill(bytes, rowBytes: drawing.canvas.bytesPerRow)
-        if let blit = commands.makeBlitCommandEncoder() {
-            blit.generateMipmaps(for: drawing.textures.current)
-            blit.endEncoding()
+        guard let drawing = art[pane.kind], let bytes = drawing.canvas.data else { return }
+        if drawing.ready {
+            drawing.ready = false
+            drawing.busy = false
+            drawing.filled = true
+            drawing.textures.fill(bytes, rowBytes: drawing.canvas.bytesPerRow)
+            if let blit = commands.makeBlitCommandEncoder() {
+                blit.generateMipmaps(for: drawing.textures.current)
+                blit.endEncoding()
+            }
+        }
+        guard !drawing.busy, drawing.drawn != pane.look else { return }
+        let look = pane.look
+        drawing.busy = true
+        drawing.drawn = look
+        painter.async {
+            drawing.canvas.clear(CGRect(origin: .zero, size: look.kind.size))
+            UIGraphicsPushContext(drawing.canvas)
+            Panel.draw(look)
+            UIGraphicsPopContext()
+            DispatchQueue.main.async { drawing.ready = true }
         }
     }
 }
