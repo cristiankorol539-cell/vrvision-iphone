@@ -227,6 +227,31 @@ let bigger = carry([Grip(direction: turned(-0.1), distance: 0.4), Grip(direction
                    [Grip(direction: turned(-0.2), distance: 0.4), Grip(direction: turned(0.2), distance: 0.4)])
 check("two hands apart: \(bigger.width) m wide", near(bigger.width, 1.6, 0.05) && near(bigger.direction, turned(0), 0.01))
 
+/// A direction: degrees to the left, degrees up.
+func heading(_ left: Float, _ up: Float) -> Vec3 {
+    let a = left * .pi / 180, b = up * .pi / 180
+    return Vec3(-sin(a) * cos(b), sin(b), -cos(a) * cos(b))
+}
+check("turning around with a window: it stays as high", near(carried(heading(0, 0), from: heading(0, -20), to: heading(175, -20)), heading(175, 0), 0.01))
+check("half way it is there too", near(carried(heading(10, 5), from: heading(0, -20), to: heading(90, -20)), heading(100, 5), 0.01))
+check("lying in bed: straight above you", carried(heading(0, 60), from: heading(0, 60), to: heading(0, 90)).y > 0.99)
+check("no jump where the rules change", (0...40).allSatisfy { i in
+    let up = 50 + Float(i), one = carried(heading(5, 5), from: heading(0, 0), to: heading(30, up)), next = carried(heading(5, 5), from: heading(0, 0), to: heading(30, up + 0.5))
+    return length(one - next) < 0.08
+})
+for left: Float in [0, 90, 200] {
+    let low = Quad.facing(heading(left, 50), distance: 1, width: 0.8, aspect: 1.6), high = Quad.facing(heading(left, 75), distance: 1, width: 0.8, aspect: 1.6)
+    check("above you it does not turn over (\(left))", dot(low.right, high.right) > 0.6 && dot(low.down, high.down) > 0)
+    let deep = Quad.facing(heading(left, -75), distance: 1, width: 0.8, aspect: 1.6), flat = Quad.facing(heading(left, -50), distance: 1, width: 0.8, aspect: 1.6)
+    check("below you neither (\(left))", dot(deep.right, flat.right) > 0.6 && dot(deep.down, flat.down) > 0)
+}
+do { // two hands, and for a moment the depth of one of them is missing
+    let two = [Grip(direction: turned(-0.1), distance: 0.35), Grip(direction: turned(0.1), distance: 0.35)]
+    let lost = [Grip(direction: turned(-0.1), distance: 0.35), Grip(direction: turned(0.1), distance: nil)]
+    var grab = Grab(two, window: window), widths: [Float] = []
+    for i in 0..<60 { widths.append(grab.update((20..<30).contains(i) ? lost : two, Double(i) / 30).width) }
+    check("one hand loses its depth: the size stays, \(widths.min()!)...\(widths.max()!)", widths.allSatisfy { near($0, 0.8, 0.02) })
+}
 let plane = Plane(point: Vec3(1, 0, -3), normal: Vec3(0, 0, 1))
 check("the way to the wall", near(plane.away(from: Vec3(0, 0, -1), along: Vec3(0, 0, -1)) ?? 0, 2))
 check("no wall along the wall", plane.away(from: Vec3(0, 0, 0), along: Vec3(1, 0, 0)) == nil && plane.away(from: Vec3(0, 0, 0), along: Vec3(0, 0, 1)) == nil)
@@ -407,8 +432,116 @@ let there = window.moved(by: Vec3(1, 0, 0))
 check("half way", near(window.toward(there, 0.5)?.centre ?? Vec3(9, 9, 9), window.centre + Vec3(0.5, 0, 0)))
 check("does not turn over", window.toward(Quad(corner: window.corner, right: -window.right, down: window.down), 0.5) == nil)
 
-// MARK: Shader
+// MARK: Bayra
 
+let sayings: [(String, [Wish]?)] = [
+    ("Байра", []),
+    ("Байра, открой ютуб", [.open(.youtube)]),
+    ("байра открой YouTube", [.open(.youtube)]),
+    ("Байра открой ю туб и включи кино", [.open(.youtube), .cinema(true)]),
+    ("Открой тик ток, Байра", [.open(.tiktok)]),
+    ("ну и что он сказал байра закрой инстаграм", [.shut(.instagram)]),
+    ("Байра открой телеграм", [.open(.telegram)]),
+    ("Байра сделай мне окошко", [.open(.menu)]),
+    ("Байра поставь передо мной", [.gather]),
+    ("Байра поставь окно передо мной", [.gather]),
+    ("Байра поставь ютуб передо мной", [.open(.youtube)]),
+    ("Байра иди ко мне", [.gather]),
+    ("Байра закрой", [.shut(nil)]),
+    ("Байра закрой окно", [.shut(nil)]),
+    ("Байра убери все", [.shutAll]),
+    ("Байра закрой все окна", [.shutAll]),
+    ("Байра повесь на стену", [.wall]),
+    ("Байра сделай больше", [.bigger]),
+    ("Байра сделай ютуб побольше", [.bigger]),
+    ("Байра уменьши окно", [.smaller]),
+    ("Байра ближе", [.nearer]),
+    ("Байра отодвинь подальше", [.further]),
+    ("Байра выключи кино", [.cinema(false)]),
+    ("Байра включи озеро", [.around(2)]),
+    ("Байра верни комнату", [.around(0)]),
+    ("Байра полумрак", [.around(1)]),
+    ("Байра включи ночной режим", [.night(1)]),
+    ("Байра темно ничего не вижу", [.night(1)]),
+    ("Байра включи лидар", [.night(2)]),
+    ("Байра выключи ночь", [.night(0)]),
+    ("Байра пауза", [.play(false)]),
+    ("Байра поставь на паузу", [.play(false)]),
+    ("Байра стоп", [.play(false)]),
+    ("Байра играй", [.play(true)]),
+    ("Байра продолжай", [.play(true)]),
+    ("Байра перемотай на тридцать секунд вперёд", [.skip(30)]),
+    ("Байра перемотай назад на минуту", [.skip(-60)]),
+    ("Байра листай вниз", [.scroll(down: true)]),
+    ("Байра листай дальше", [.scroll(down: true)]),
+    ("Байра следующее видео", [.scroll(down: true)]),
+    ("Байра вверх", [.scroll(down: false)]),
+    ("Байра назад", [.back]),
+    ("Байра найди Рик и Морти", [.find("рик и морти", .youtube)]),
+    ("Байра найди на ютубе рецепт борща", [.find("рецепт борща", .youtube)]),
+    ("Байра включи на ютубе Кизару", [.find("кизару", .youtube)]),
+    ("Байра включи Кизару", [.find("кизару", .youtube)]),
+    ("Байра найди в тиктоке смешные коты", [.find("смешные коты", .tiktok)]),
+    ("Байра включи первое видео", [.pick(1)]),
+    ("Байра третье", [.pick(3)]),
+    ("Байра поставь таймер на пять минут", [.timer(300)]),
+    ("Байра засеки двадцать пять минут", [.timer(1500)]),
+    ("Байра таймер на 10 минут", [.timer(600)]),
+    ("Байра таймер на полчаса", [.timer(1800)]),
+    ("Байра напомни через полтора часа", [.timer(5400)]),
+    ("Байра таймер на час и десять минут", [.timer(4200)]),
+    ("Байра останови таймер", [.stopTimer]),
+    ("Байра открой таймер", [.open(.timer)]),
+    ("Байра сфотографируй", [.photo]),
+    ("Байра сделай фото", [.photo]),
+    ("Байра сними видео", [.film(true)]),
+    ("Байра останови запись", [.film(false)]),
+    ("Байра открой камеру", [.open(.camera)]),
+    ("Байра бинокль", [.open(.binoculars)]),
+    ("Байра начни тир", [.shoot]),
+    ("Байра открой тир", [.open(.game)]),
+    ("Байра сколько времени", [.time]),
+    ("Байра который час", [.time]),
+    ("Байра что ты умеешь", [.help]),
+    ("Байра спасибо", [.thanks]),
+    ("Байра не слушай", [.quiet]),
+    ("Байра громче", [.volume]),
+    ("Байра открой настройки", [.open(.settings)]),
+    ("Байра какая погода завтра", []),
+    ("бай ра открой меню", [.open(.menu)]),
+    ("сегодня хорошая погода", nil),
+    ("открой ютуб", nil),
+]
+for (saying, wanted) in sayings {
+    let found = Words.called(Words.split(saying)).map { Words.wishes($0.rest) }
+    check("«\(saying)»: \(String(describing: found))", found == wanted)
+}
+check("a word like her name counts only with an order", Words.called(Words.split("вкусная байка"))?.sure == false && Words.called(Words.split("Байра"))?.sure == true)
+check("spoken time", Words.spoken(300) == "5 минут" && Words.spoken(60) == "1 минуту" && Words.spoken(90) == "1 минуту 30 секунд" && Words.spoken(5400) == "1 час 30 минут" && Words.spoken(1320) == "22 минуты")
+
+/// Says it word by word, and tells what she understood and when.
+func listen(_ said: [(Double, String)], until end: Double, wake: Double? = nil) -> [(t: Double, event: Ear.Event)] {
+    var ear = Ear(), found: [(t: Double, event: Ear.Event)] = [], next = 0, t = 0.0
+    while t < end {
+        if let wake, t >= wake, t < wake + 0.05 { ear.wake(t) }
+        if next < said.count, t >= said[next].0 { ear.hear(said[next].1, t); next += 1 }
+        if let event = ear.wait(t) { found.append((t, event)) }
+        t += 0.05
+    }
+    return found
+}
+let ordered = listen([(0.2, "Байра"), (0.5, "Байра открой"), (0.8, "Байра открой ютуб")], until: 4)
+check("an order in one breath: \(ordered)", ordered.map(\.event) == [.wishes([.open(.youtube)])] && ordered[0].t < 1.7)
+check("only the name", listen([(0.2, "Байра")], until: 4).map(\.event) == [.called])
+check("then without the name", listen([(0.2, "открой"), (0.5, "открой ютуб")], until: 4, wake: 0).map(\.event) == [.wishes([.open(.youtube)])])
+check("nobody called her", listen([(0.2, "открой"), (0.5, "открой ютуб")], until: 4).isEmpty)
+check("she waits for the number", listen([(0.2, "Байра поставь таймер на"), (1.3, "Байра поставь таймер на пять минут")], until: 5).map(\.event) == [.wishes([.timer(300)])])
+check("not understood", listen([(0.2, "Байра какая погода")], until: 5).map(\.event) == [.puzzled])
+check("just talking about a story", listen([(0.2, "вкусная байка"), (0.6, "вкусная байка про кота")], until: 5).isEmpty)
+let film = (0..<40).map { (0.2 + Double($0) * 0.3, "Байра открой ютуб" + String(repeating: " бла", count: $0)) }
+check("somebody goes on talking: she does not wait for ever", listen(film, until: 12).first.map { $0.t < 7 } ?? false)
+
+// MARK: Shader
 if let device = MTLCreateSystemDefaultDevice() {
     do {
         let library = try device.makeLibrary(source: Shader.source, options: nil)
