@@ -220,7 +220,10 @@ check("a still hand: the window stays", near(still.direction, turned(0)) && near
 let aside = carry([Grip(direction: turned(0.1), distance: 0.4)], [Grip(direction: turned(0.5), distance: 0.4)])
 check("the hand goes aside, the window goes along", near(aside.direction, turned(0.4), 0.01) && near(aside.distance, 1, 0.01))
 let pushed = carry([Grip(direction: turned(0), distance: 0.4)], [Grip(direction: turned(0), distance: 0.6)])
-check("pushed away: \(pushed.distance) m", pushed.distance > 1.8 && pushed.distance < 2 && near(pushed.width / pushed.distance, 0.8, 0.01))
+check("pushed away: \(pushed.distance) m", pushed.distance > 1.8 && pushed.distance < 2 && near(pushed.width, 0.8 * pow(pushed.distance, 0.55), 0.01))
+let pulled = carry([Grip(direction: turned(0), distance: 0.5)], [Grip(direction: turned(0), distance: 0.35)])
+check("pulled closer it looks bigger: \(pulled.distance) m", pulled.distance < 0.65 && pulled.width / pulled.distance > 0.8 * 1.15)
+check("four dots beside the window", window.handles.count == 4 && window.handles.allSatisfy { window.hit($0) == nil && window.scaled(1.15).hit($0) != nil })
 let unknown = carry([Grip(direction: turned(0), distance: nil)], [Grip(direction: turned(0.2), distance: nil)])
 check("no depth: it still goes along", near(unknown.direction, turned(0.2), 0.01) && near(unknown.distance, 1))
 let bigger = carry([Grip(direction: turned(-0.1), distance: 0.4), Grip(direction: turned(0.1), distance: 0.4)],
@@ -442,6 +445,9 @@ check("does not turn over", window.toward(Quad(corner: window.corner, right: -wi
 
 let sayings: [(String, [Wish]?)] = [
     ("Байра", []),
+    ("Байера", []),
+    ("Байер открой ютуб", [.open(.youtube)]),
+    ("бай ера открой тикток", [.open(.tiktok)]),
     ("Байра, открой ютуб", [.open(.youtube)]),
     ("байра открой YouTube", [.open(.youtube)]),
     ("Байра открой ю туб и включи кино", [.open(.youtube), .cinema(true)]),
@@ -544,7 +550,7 @@ for (saying, wanted) in sayings {
     let found = Words.called(Words.split(saying)).map { Words.wishes($0.rest) }
     check("«\(saying)»: \(String(describing: found))", found == wanted)
 }
-check("a word like her name counts only with an order", Words.called(Words.split("вкусная байка"))?.sure == false && Words.called(Words.split("Байра"))?.sure == true)
+check("a word like her name counts only with an order", Words.called(Words.split("вкусная байка"))?.sure == false && Words.called(Words.split("Байра"))?.sure == true && Words.called(Words.split("Байер"))?.sure == true)
 check("spoken time", Words.spoken(300) == "5 минут" && Words.spoken(60) == "1 минуту" && Words.spoken(90) == "1 минуту 30 секунд" && Words.spoken(5400) == "1 час 30 минут" && Words.spoken(1320) == "22 минуты")
 
 /// Says it word by word, and tells what she understood and when.
@@ -601,7 +607,7 @@ check("after a space the letters come back", typing.press(.space) == " " && typi
 if let device = MTLCreateSystemDefaultDevice() {
     do {
         let library = try device.makeLibrary(source: Shader.source, options: nil)
-        check("shader functions", Set(library.functionNames) == ["screenCorner", "picture", "pane", "cursor", "shots", "haze"])
+        check("shader functions", Set(library.functionNames) == ["screenCorner", "picture", "pane", "cursor", "shots", "haze", "dots"])
     } catch { check("shader: \(error)", false) }
 } else {
     print("no graphics here: the shader was not checked")
