@@ -96,6 +96,10 @@ final class Room: NSObject, ARSessionDelegate {
             way.videoFormat = inDark ? slow ?? usual : usual
         }
         session.run(way, options: options)
+        expose()
+    }
+
+    private func expose() {
         // ARKit sets the camera itself when it starts, so ask a moment later.
         queue.asyncAfter(deadline: .now() + 0.7) { [self] in
             guard let device = ARWorldTrackingConfiguration.configurableCaptureDeviceForPrimaryCamera, (try? device.lockForConfiguration()) != nil else { return }
@@ -185,6 +189,7 @@ final class Room: NSObject, ARSessionDelegate {
         case .normal:
             now = "держу комнату"
             normal = true
+            failures = 0
             looked = 0
             if fresh { fresh = false; onNew?() }
             if searching != nil {
@@ -238,10 +243,14 @@ final class Room: NSObject, ARSessionDelegate {
         guard failures < 3 else { return }
         failures += 1
         inDark = false // the usual way always worked
-        queue.asyncAfter(deadline: .now() + 1) { [self] in go([]) }
+        queue.asyncAfter(deadline: .now() + 1) { [self] in
+            if searching == nil { way?.initialWorldMap = nil } // do not look for the old room again
+            go([])
+        }
     }
 
     func sessionShouldAttemptRelocalization(_ session: ARSession) -> Bool { true }
+    func sessionInterruptionEnded(_ session: ARSession) { expose() }
 }
 #else
 /// Where there is no ARKit.

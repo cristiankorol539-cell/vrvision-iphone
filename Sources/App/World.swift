@@ -108,12 +108,16 @@ final class World {
     static let arounds = ["Комната", "Полумрак", "Озеро ночью"]
     private var around = 0
     private var aroundFrom = Vec3(repeating: 0)  // where you stood when it began
+    private var cinema: (goal: Quad, locked: Bool, around: Int)? // how it was before the film
     private(set) var night: Float = 0, dusk: Float = 0
 
     private var lowLight = LowLight()
     private var nightMode = LowLight.Mode(rawValue: UserDefaults.standard.integer(forKey: "night")) ?? .auto
     private(set) var shapes: Float = 0 // how much of the LiDAR's shapes, where the camera sees nothing
     var gain: Float { lowLight.gain }
+
+    private var bright = false, brightAt = 0.0 // light enough: the camera needs no help
+    private var away: NSObjectProtocol?
 
     private var gallery = Gallery()
     private var kick = Kick()
@@ -158,6 +162,12 @@ final class World {
             if !saved, self.filmFrom != nil { self.recorder.stop(); self.filmFrom = nil }
             self.lookAt = 0
         }
+        // Whoever answers a call takes no photo, and what was filmed so far is kept.
+        away = NotificationCenter.default.addObserver(forName: UIApplication.willResignActiveNotification, object: nil, queue: .main) { [weak self] _ in
+            guard let self else { return }
+            self.photoAt = nil
+            if self.filmFrom != nil { self.recorder.stop(); self.filmFrom = nil; self.saving = "Сохраняю…" }
+        }
         nightCamera()
         if inRoom {
             room.onFrame = { [weak self] frame, pose in
@@ -197,6 +207,8 @@ final class World {
     }
 
     func stop() {
+        if let away { NotificationCenter.default.removeObserver(away) }
+        if plays { gallery.stop(); keepBest() }
         Sounds.alarm(false)
         recorder.stop()
         if inRoom { room.save(kept, again: true) { [room] in room.stop() } }
@@ -251,7 +263,7 @@ final class World {
     }
 
     private func nightCamera() {
-        let on = nightMode != .auto
+        let on = nightMode != .auto && !bright
         if inRoom { room.dark(on) } else { cameras.dark(on) }
     }
 
@@ -331,7 +343,7 @@ final class World {
         }
         handTime += (took - handTime) * (looks == 1 ? 1 : 0.05)
         if plays {
-            if let tip, let aim = kick.update(t, direction: tip, head: head.turn, distance: distance) { fire(aim, t) }
+            if let tip, points || t - fingerAt < 0.3, let aim = kick.update(t, direction: tip, head: head.turn, distance: distance) { fire(aim, t) }
         } else if hold(grips, open, t) { over = nil; fingerAt = t; quietUntil = t + 0.6; return }
         guard let tip, points else {
             if let tip {
@@ -431,7 +443,7 @@ final class World {
     private func fire(_ direction: Vec3, _ t: Double) {
         guard !panes.contains(where: { $0.quad.moved(by: -here).hit(direction) != nil }) else { return } // that is a window
         kicks += 1
-        flash = (direction, t)
+        flash = (direction, CACurrentMediaTime()) // not when it was seen: that is already a moment ago
         Sounds.shot()
         // Your own hand is in the way of the depth picture: only the plane of the wall tells how far it goes on.
         let behind = wall.flatMap { wall in t - wall.t < 4 ? Plane(point: wall.point, normal: wall.normal).away(from: here, along: direction) : nil }
@@ -453,12 +465,12 @@ final class World {
         let back = head.turn.inverse
         var found: [(away: Float, middle: SIMD4<Float>, how: SIMD4<Float>)] = []
         for target in gallery.targets {
-            let p = back.act(target.centre(now) - head.place), broken = target.hitAt.map { Float(min(1, max(0.001, (now - $0) / 0.45))) } ?? 0
+            let p = back.act(target.centre(now) - head.place), broken = target.hitAt.map { Float(min(1, max(0.001, (now - $0) / 0.6))) } ?? 0
             found.append((length(p), SIMD4(p, target.size(now)), SIMD4(target.gold ? 1 : 0, broken, 0, 1)))
         }
-        for hole in gallery.holes {
+        for hole in gallery.holes where night < 0.5 { // over the lake there is no wall
             let p = back.act(hole.place - head.place)
-            found.append((length(p), SIMD4(p, 0.06), SIMD4(0, 0, 1, Float(min(1, max(0, (8 - (now - hole.t)) / 2))))))
+            found.append((length(p), SIMD4(p, 0.06), SIMD4(Float((hole.t * 7).truncatingRemainder(dividingBy: 1)), 0, 1, Float(min(1, max(0, (8 - (now - hole.t)) / 2))))))
         }
         found.sort { $0.away < $1.away }
         let d = back.act(flash.direction), ahead = max(0.1, -d.z)
@@ -505,7 +517,7 @@ final class World {
             let next = h.grab.update(grips, t)
             var quad = Quad.facing(next.direction, distance: next.distance, width: next.width, aspect: h.kind.aspect)
             var docked = false
-            if let wall, t - wall.t < 2, abs(wall.normal.y) < 0.35,
+            if night < 0.5, let wall, t - wall.t < 2, abs(wall.normal.y) < 0.35,
                let away = Plane(point: wall.point, normal: wall.normal).away(from: here, along: next.direction), next.distance > away - (h.docked ? 0.65 : 0.45) {
                 quad = .flat(at: next.direction * away + wall.normal * 0.02, normal: wall.normal,
                              width: next.width * away / next.distance, aspect: h.kind.aspect, fallbackUp: Vec3(0, 0, -1))
@@ -589,6 +601,7 @@ final class World {
 
     /// The room is found again: the windows are where they were, and the menu comes to you.
     private func bringBack(_ list: [Kept]) {
+        endCinema()
         letGoOfAll()
         // What was opened meanwhile was placed before the room was known.
         for index in panes.indices { put(index, home(panes[index].kind)) }
@@ -614,7 +627,7 @@ final class World {
 
     /// A wall between you and the window: then it cannot be seen.
     func hidden(_ quad: Quad, _ head: Pose) -> Bool {
-        guard inRoom, let depth else { return false }
+        guard inRoom, night < 0.5, let depth else { return false } // the lake has no walls
         let p = head.turn.inverse.act(quad.centre - head.place)
         guard -p.z > 1.8, let place = depth.lens.project(p), let metres = depth.map.nearest(place, radius: 2) else { return false }
         return metres > 0.8 && -p.z - metres > 0.6 // nearer: that is your own hand
@@ -691,6 +704,8 @@ final class World {
         case .around:
             around = (around + 1) % (hasLidar ? 3 : 2) // without the depth you would not see your hands
             aroundFrom = pose(at: t).place
+            cinema?.around = around
+        case .cinema: if cinema == nil { startCinema() } else { endCinema() }
         case .night:
             let next = (nightMode.rawValue + 1) % (hasLidar ? 3 : 2)
             nightMode = LowLight.Mode(rawValue: next) ?? .auto
@@ -718,6 +733,30 @@ final class World {
         Sounds.alarm(false)
     }
 
+    // MARK: Cinema
+
+    /// A screen of more than three metres over the lake, and nothing else in the way.
+    private func startCinema() {
+        for kind in [Kind.settings, .game, .camera, .binoculars] where panes.contains(where: { $0.kind == kind }) { close(kind) }
+        guard let index = panes.firstIndex(where: { $0.kind == .web }) else { return }
+        letGoOfAll()
+        cinema = (panes[index].goal, panes[index].locked, around)
+        around = hasLidar ? 2 : 1
+        let head = pose(at: CACurrentMediaTime()), look = head.turn.act(Vec3(0, 0, -1))
+        aroundFrom = head.place
+        let yaw = atan2(-look.x, -look.z), pitch: Float = 5 * .pi / 180
+        let ahead = Vec3(-sin(yaw) * cos(pitch), sin(pitch), -cos(yaw) * cos(pitch))
+        put(index, Quad.facing(ahead, distance: 3, width: 3.3, aspect: Kind.web.aspect).moved(by: head.place))
+        if let menu = panes.firstIndex(where: { $0.kind == .menu }) { put(menu, home(.menu, up: -44)) }
+    }
+
+    private func endCinema() {
+        guard let before = cinema else { return }
+        cinema = nil
+        around = before.around
+        if let index = panes.firstIndex(where: { $0.kind == .web }) { put(index, before.goal, locked: before.locked) }
+    }
+
     // MARK: Windows
 
     private func toggle(_ kind: Kind) {
@@ -736,6 +775,7 @@ final class World {
     }
 
     private func close(_ kind: Kind) {
+        if kind == .web { endCinema() }
         if let index = panes.firstIndex(where: { $0.kind == kind }) { loosen(index); panes.remove(at: index) }
         if kind == .binoculars { cameras.closer(false) }
         if kind.isPage { Web.shared.pause() }
@@ -749,6 +789,7 @@ final class World {
 
     /// Everything comes back to where you look now.
     private func gather() {
+        endCinema()
         letGoOfAll()
         let big = panes.contains { Self.big.contains($0.kind) }
         for index in panes.indices {
@@ -774,7 +815,7 @@ final class World {
         }
         glide(min(0.1, max(0, now - tickAt)))
         tickAt = now
-        if inRoom, held == nil, moving == nil { // a moment after a window has found its place
+        if inRoom, held == nil, moving == nil, cinema == nil { // a moment after a window has found its place
             let list = kept
             if list != keptAsked { keptAsked = list; keptAt = now; keptDone = 0 }
             // Then once in a while again: by now ARKit has seen more of the room, and finds it better next time.
@@ -808,6 +849,12 @@ final class World {
         let light = levels
         lock.unlock()
         lowLight.update(light, nightMode, dt: dt)
+        // Somebody switches the light on, or it is morning: the camera goes back to its usual way.
+        if nightMode == .auto { bright = false }
+        else if !light.isEmpty, tickAt - brightAt > 3 {
+            let usual = light.sorted()[light.count * 6 / 10]
+            if bright == (usual < (bright ? 0.2 : 0.5)) { bright.toggle(); brightAt = tickAt; nightCamera() }
+        }
         lock.lock()
         lighter = lowLight.gain
         lock.unlock()
@@ -957,6 +1004,7 @@ final class World {
             if kind == .web {
                 keys.insert(button(.web(.back10), "", "gobackward.10"), at: 1)
                 keys.append(button(.web(.on10), "", "goforward.10"))
+                keys.insert(button(.cinema, "Кино", on: cinema != nil), at: 0)
             }
             keys += [button(.web(.up), "", "arrow.up"), button(.web(.down), "", "arrow.down"), button(.web(.home), "", "house.fill")]
             row(box.maxY + 18, kind == .web ? 116 : 104, keys)
@@ -1000,13 +1048,14 @@ final class World {
     private func rehearse() {
         let wanted = ProcessInfo.processInfo.environment["LOOK"] ?? "menu"
         DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [self] in
-            if let kind = ["youtube": Kind.web, "page": .phone, "timer": .timer, "binoculars": .binoculars, "settings": .settings, "walk": .web, "game": .game, "camera": .camera][wanted] {
+            if let kind = ["youtube": Kind.web, "page": .phone, "timer": .timer, "binoculars": .binoculars, "settings": .settings, "walk": .web, "cinema": .web, "game": .game, "camera": .camera][wanted] {
                 if kind.isPage { run(.site(kind == .phone ? .tiktok : .youtube), on: .menu, Vec3(0, 0, -1), 0) } else { open(kind) }
             }
-            if wanted == "page" {
+            if ["page", "cinema"].contains(wanted) {
                 Web.shared.view.loadHTMLString("<body style='margin:0;background:#063;color:#fff;font:40px sans-serif'><div style='position:absolute;inset:0;border:14px solid #fc0'></div><p style='text-align:center;margin-top:150px'>PAGE <span id=n>0</span></p><script>setInterval(()=>n.textContent++,100)</script>", baseURL: nil)
             }
             if wanted == "sky" { around = 2 }
+            if wanted == "cinema" { startCinema(); around = 2 }
             if wanted == "game" { play(CACurrentMediaTime()) }
             var misses = false
             let from = CACurrentMediaTime()

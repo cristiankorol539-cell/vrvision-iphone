@@ -57,11 +57,14 @@ final class Recorder {
         let layer = stacks && !stackBusy
         if layer { stackBusy = true }
         lock.unlock()
-        if photo, !dark { queue.async { self.develop(CIImage(cvPixelBuffer: frame.pixels), 1) } }
+        if photo, !dark { queue.async { self.develop(CIImage(cvPixelBuffer: frame.pixels), gain) } }
         if layer { queue.async { self.add(layer: frame.pixels, gain) } }
         guard film else { return }
         queue.async {
-            self.add(frame.pixels, frame.time, gain)
+            self.lock.lock()
+            let still = self.films // or this late picture would begin the next film
+            self.lock.unlock()
+            if still { self.add(frame.pixels, frame.time, gain) }
             self.lock.lock()
             self.busy = false
             self.lock.unlock()
@@ -72,7 +75,7 @@ final class Recorder {
 
     /// At night ten pictures become one.
     private func add(layer pixels: CVPixelBuffer, _ gain: Float) {
-        if let stack { stack.add(pixels) } else { stack = NightStack(pixels, darkroom) }
+        if let stack { stack.add(pixels) } else { stack = NightStack(pixels, darkroom, gain: gain) }
         let ready = stack!.isDone || stack!.image == nil
         if ready {
             if let image = stack!.image { develop(image, gain) } else { develop(CIImage(cvPixelBuffer: pixels), gain) }
@@ -133,9 +136,11 @@ final class Recorder {
         self.writer = nil
         self.input = nil
         adaptor = nil
+        let lost = { try? FileManager.default.removeItem(at: writer.outputURL); self.done(false) }
+        guard writer.status == .writing else { lost(); return } // the phone broke it off
         input.markAsFinished()
         writer.finishWriting {
-            guard writer.status == .completed else { self.done(false); return }
+            guard writer.status == .completed else { lost(); return }
             PHPhotoLibrary.shared().performChanges({
                 let how = PHAssetResourceCreationOptions()
                 how.shouldMoveFile = true

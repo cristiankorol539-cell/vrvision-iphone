@@ -207,7 +207,7 @@ final class Cameras: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, AVC
                     watch(made, plan)
                     made.startRunning()
                     clock = made.synchronizationClock
-                    if inDark { light() }
+                    light()
                     tell(plan, quality)
                     return
                 } catch {
