@@ -33,6 +33,9 @@ final class Room: NSObject, ARSessionDelegate {
     var onBack: (([Kept], simd_float4x4) -> Void)? // the saved room is found again; its places have other numbers now
     var onNew: ((simd_float4x4) -> Void)?          // it is not found: everything starts afresh, with other numbers, too
     var head: ((Double) -> simd_quatf)?            // from the motion sensor: it goes on while ARKit is lost
+    var onSaved: ((Bool) -> Void)?                 // the map is on the disk; false: without a memory of how the room looks
+    /// Only for whoever is told of a frame, on the same thread: the places in it can be trusted.
+    var sure: Bool { normal && searching == nil }
 
     private let session = ARSession()
     private let queue = DispatchQueue(label: "room", qos: .userInteractive, autoreleaseFrequency: .workItem)
@@ -61,13 +64,14 @@ final class Room: NSObject, ARSessionDelegate {
     var state: String { lock.lock(); defer { lock.unlock() }; return text }
     func transform(_ id: UUID) -> simd_float4x4? { lock.lock(); defer { lock.unlock() }; return anchors[id] }
 
-    func start(depth: Bool) {
+    /// again: look for the room of the last time, also when no window hangs in it.
+    func start(depth: Bool, again: Bool) {
         self.depth = depth
         session.delegate = self
         session.delegateQueue = queue
         queue.async { [self] in
             let map = (try? Data(contentsOf: Self.mapFile)).flatMap { try? NSKeyedUnarchiver.unarchivedObject(ofClass: ARWorldMap.self, from: $0) }
-            run(Self.list().isEmpty ? nil : map)
+            run(Self.list().isEmpty && !again ? nil : map)
         }
     }
 
@@ -164,12 +168,13 @@ final class Room: NSObject, ARSessionDelegate {
     }
 
     /// Remembers the room and the windows in it, for the next time.
-    /// again: the same windows, but by now ARKit knows the room better.
-    func save(_ kept: [Kept], again: Bool = false, then: @escaping () -> Void = {}) {
+    /// again: the same windows, but by now ARKit knows the room better. memory: how the room looks is kept, too. scanned: he has asked for it.
+    func save(_ kept: [Kept], again: Bool = false, memory: Bool = false, scanned: Bool = false, then: @escaping () -> Void = {}) {
         queue.async { [self] in
             // The old room is not found yet, or nothing hangs in the new one: keep the old one.
-            guard searching == nil, normal || kept.isEmpty, !(elsewhere && kept.isEmpty), again || kept != saved else { then(); return }
-            guard !kept.isEmpty else {
+            let empty = kept.isEmpty && !memory
+            guard searching == nil, normal || empty, !(elsewhere && kept.isEmpty && !scanned), again || kept != saved else { then(); return }
+            guard !empty else {
                 try? Data("[]".utf8).write(to: Self.listFile, options: .atomic)
                 saved = kept
                 then()
@@ -185,6 +190,7 @@ final class Room: NSObject, ARSessionDelegate {
                        let list = try? JSONEncoder().encode(kept),
                        (try? data.write(to: Self.mapFile, options: .atomic)) != nil,
                        (try? list.write(to: Self.listFile, options: .atomic)) != nil {
+                        onSaved?(memory)
                         queue.async { [self] in saved = kept; elsewhere = false }
                     }
                 }
@@ -318,10 +324,12 @@ final class Room {
     var head: ((Double) -> simd_quatf)?
     let state = ""
     func transform(_ id: UUID) -> simd_float4x4? { nil }
-    func start(depth: Bool) {}
+    var onSaved: ((Bool) -> Void)?
+    let sure = false
+    func start(depth: Bool, again: Bool) {}
     func pin(_ transform: simd_float4x4) -> UUID { UUID() }
     func unpin(_ id: UUID) {}
-    func save(_ kept: [Kept], again: Bool = false, then: @escaping () -> Void = {}) { then() }
+    func save(_ kept: [Kept], again: Bool = false, memory: Bool = false, scanned: Bool = false, then: @escaping () -> Void = {}) { then() }
     var exposure: (seconds: Double, sensitivity: Float)? { nil }
     func dark(_ on: Bool, help: Bool) {}
     func stop() {}

@@ -82,7 +82,7 @@ enum Action: Hashable {
     case open(Kind), site(Site), close, move, wall, smaller, bigger, gather
     case addMinute(Int), resetTimer, runTimer
     case zoom(Int)
-    case speed, colours, larger, around, night, cinema, voice
+    case speed, colours, larger, around, night, cinema, voice, scan
     case shoot, photo, film
     case web(WebAction), touch(Int), key(Key)
     case friend(Int), quick(Int), compose, dictate, send, snap, older, newer, telegram

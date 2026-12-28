@@ -109,7 +109,8 @@ final class Renderer: NSObject, MTKViewDelegate {
     private let painter = DispatchQueue(label: "art", qos: .userInitiated, autoreleaseFrequency: .workItem)
     private var depthTextures: TextureRing?
     private var depthTime = 0.0
-    private let empty: MTLTexture
+    private var wideTextures: TextureRing?, wideTime = 0.0
+    private let empty: MTLTexture, noAlbum: MTLTexture
     private let haze: MTLRenderPipelineState
     private let dots: MTLRenderPipelineState
     private let light: MTLTexture // the camera's picture, tiny: for what lies beyond its edge
@@ -150,8 +151,12 @@ final class Renderer: NSObject, MTKViewDelegate {
         let tiny = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba16Float, width: 64, height: 48, mipmapped: true)
         tiny.usage = [.shaderRead, .renderTarget]
         tiny.storageMode = .private
-        guard let light = device.makeTexture(descriptor: tiny) else { throw Failure(errorDescription: "графике не хватило памяти") }
+        let nothing = MTLTextureDescriptor()
+        nothing.textureType = .type2DArray
+        nothing.usage = .shaderRead
+        guard let light = device.makeTexture(descriptor: tiny), let noAlbum = device.makeTexture(descriptor: nothing) else { throw Failure(errorDescription: "графике не хватило памяти") }
         self.light = light
+        self.noAlbum = noAlbum
 
         var made: CVMetalTextureCache?
         CVMetalTextureCacheCreate(nil, nil, device, nil, &made)
@@ -321,7 +326,17 @@ final class Renderer: NSObject, MTKViewDelegate {
             drew.picture = frame.time
         }
         let seen = world.depth
+        var memory = [SIMD4<Float>](repeating: .zero, count: 13), album = noAlbum, wide = empty // how the room looks in the light
         if let seen, let ready = depthTexture(seen) {
+            if let known = world.memory(from: world.pose(at: seen.time), pose, began) {
+                memory = known.list
+                if let pictures = world.recall.texture { album = pictures } else { memory[0].x = 0 }
+                if let around = known.wide {
+                    if wideTextures == nil { wideTextures = TextureRing(device, .r32Float, width: Scan.wide, height: Scan.high, mipmaps: false) }
+                    if around.time != wideTime { wideTime = around.time; wideTextures?.fill(around.map.metres, rowBytes: Scan.wide * 4) }
+                    if let made = wideTextures { wide = made.current } else { memory[0].w = 0 }
+                }
+            }
             depth = ready
             u.depth = seen.lens.numbers
             u.toDepth = seen.toDepth.rotation * simd_float3x3(world.pose(at: seen.time).turn.inverse * head)
@@ -400,6 +415,9 @@ final class Renderer: NSObject, MTKViewDelegate {
             encoder.setFragmentTexture(closer, index: 2)
             encoder.setFragmentTexture(tint, index: 3)
             encoder.setFragmentTexture(beyond, index: 4)
+            encoder.setFragmentTexture(album, index: 5)
+            encoder.setFragmentTexture(wide, index: 6)
+            encoder.setFragmentBytes(memory, length: memory.count * MemoryLayout<SIMD4<Float>>.stride, index: 1)
             encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
             if !marks.isEmpty {
                 encoder.setRenderPipelineState(shots)
