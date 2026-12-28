@@ -353,7 +353,11 @@ func darkPicture(_ dx: Int, _ dy: Int, grain: Int, _ seed: UInt64) -> CVPixelBuf
         let row = (base + y * rowBytes).assumingMemoryBound(to: UInt8.self)
         for x in 0..<640 {
             let a = x + dx, b = y + dy
-            let shape = (a / 53 * 7 + b / 41 * 13) % 5
+            var shape = b > 330 ? 1 : 2 // a floor and a wall, and a few things in front of them
+            if a > 90 && a < 210 && b > 80 && b < 190 { shape = 5 }
+            if a > 330 && a < 380 && b > 150 && b < 400 { shape = 0 }
+            if a + b > 760 && a - b > 150 && b > 220 { shape = 4 }
+            if (a - 480) * (a - 480) + (b - 130) * (b - 130) < 2500 { shape = 6 }
             state ^= state << 13; state ^= state >> 7; state ^= state << 17
             let noise = grain == 0 ? 0 : Int(state % UInt64(2 * grain + 1)) - grain
             let value = UInt8(max(0, min(255, 14 + shape * 9 + noise)))
@@ -382,10 +386,11 @@ func apart(_ a: CIImage, _ b: CIImage, _ room: Darkroom) -> Float {
 }
 let darkroom = Darkroom(software: true)
 let clean = CIImage(cvPixelBuffer: darkPicture(0, 0, grain: 0, 1)), single = darkPicture(0, 0, grain: 12, 2)
-let layers = NightStack(single, darkroom)
+let layers = NightStack(single, darkroom, gain: 8)
 var step = 1
 while !layers.isDone { layers.add(darkPicture(step % 4 * 3, step % 3 * 2, grain: 12, UInt64(step + 2))); step += 1 }
 let alone = apart(CIImage(cvPixelBuffer: single), clean, darkroom), together = layers.image.map { apart($0, clean, darkroom) } ?? 99
+print("ways:", layers.ways.prefix(5).map { String(format: "%.1f %.1f", Double($0.dx), Double($0.dy)) })
 print("night photo: \(layers.taken) of \(layers.tried) pictures laid together, grain \(alone) -> \(together)")
 if layers.taken > 5 { check("ten pictures have less grain than one", together < alone * 0.6) } else { print("no Vision here: the night photo was not checked") }
 let brighter = darkroom.lifted(clean, 8, calm: false)
