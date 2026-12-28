@@ -1,5 +1,6 @@
 import CryptoKit
 import Foundation
+import ImageIO
 
 /// Somebody you talk to: over your own link, or over your Telegram bot.
 struct Friend: Codable, Equatable, Identifiable {
@@ -7,6 +8,35 @@ struct Friend: Codable, Equatable, Identifiable {
     var name: String
     var telegram: Int64? = nil
     var at: String? = nil // his @name in Telegram, for writing from your own account
+}
+
+/// A photo in a conversation: a file of its own.
+struct Picture: Codable, Equatable {
+    var name: String
+    var width: Int, height: Int
+}
+
+/// Where the photos of the conversations lie.
+enum Album {
+    static let folder: URL = {
+        let made = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0].appendingPathComponent("chat-photos")
+        try? FileManager.default.createDirectory(at: made, withIntermediateDirectories: true)
+        return made
+    }()
+    static func file(_ picture: Picture) -> URL { folder.appendingPathComponent(picture.name) }
+
+    /// Whatever arrives is made anew as a picture of a sensible size: nothing else gets in, and nothing huge.
+    static func keep(_ data: Data, largest: Int = 1600) -> Picture? {
+        let how: [CFString: Any] = [kCGImageSourceCreateThumbnailFromImageAlways: true, kCGImageSourceCreateThumbnailWithTransform: true, kCGImageSourceThumbnailMaxPixelSize: largest]
+        guard data.count < 20_000_000, let source = CGImageSourceCreateWithData(data as CFData, nil),
+              let image = CGImageSourceCreateThumbnailAtIndex(source, 0, how as CFDictionary) else { return nil }
+        let picture = Picture(name: Inbox.random() + ".jpg", width: image.width, height: image.height)
+        guard let place = CGImageDestinationCreateWithURL(file(picture) as CFURL, "public.jpeg" as CFString, 1, nil) else { return nil }
+        CGImageDestinationAddImage(place, image, [kCGImageDestinationLossyCompressionQuality: 0.86] as CFDictionary)
+        return CGImageDestinationFinalize(place) ? picture : nil
+    }
+
+    static func remove(_ pictures: [Picture]) { for one in pictures { try? FileManager.default.removeItem(at: file(one)) } }
 }
 
 struct Message: Codable, Equatable, Identifiable {
@@ -17,6 +47,7 @@ struct Message: Codable, Equatable, Identifiable {
     var t: Double         // seconds since 1970
     var arrived = false   // the other side has it
     var seen = false      // you have seen it
+    var photo: Picture? = nil
 }
 
 /// All friends and what was written.
@@ -32,6 +63,8 @@ struct ChatBook: Codable, Equatable {
     /// Written, but the other side does not have it yet.
     func waiting(_ friend: String) -> [Message] { messages.filter { $0.friend == friend && $0.mine && !$0.arrived } }
     func friend(_ id: String) -> Friend? { friends.first { $0.id == id } }
+    func has(_ id: String, _ friend: String) -> Bool { messages.contains { $0.id == id && $0.friend == friend } }
+    var photos: [Picture] { messages.compactMap(\.photo) }
 
     mutating func add(_ friend: Friend) {
         if !friends.contains(where: { $0.id == friend.id }) { friends.append(friend) } // the name you gave stays
@@ -61,6 +94,8 @@ struct ChatBook: Codable, Equatable {
         return true
     }
 
+    /// The photo of a message that is here already.
+    mutating func attach(_ picture: Picture, _ id: String, _ friend: String) { for index in messages.indices where messages[index].id == id && messages[index].friend == friend { messages[index].photo = picture } }
     mutating func arrived(_ id: String) { for index in messages.indices where messages[index].id == id && messages[index].mine { messages[index].arrived = true } }
     mutating func seen(_ friend: String) { for index in messages.indices where messages[index].friend == friend { messages[index].seen = true } }
 
@@ -105,6 +140,7 @@ enum TelegramNews {
         var text: String
         var t: Double
         var code: String? // from the link t.me/bot?start=code
+        var photo: String? = nil // by this name Telegram gives it out
     }
 
     static func read(_ data: Data) -> [One]? {
@@ -113,12 +149,43 @@ enum TelegramNews {
             guard let update = (one["update_id"] as? NSNumber)?.intValue else { return nil }
             let message = one["message"] as? [String: Any], chat = message?["chat"] as? [String: Any]
             let name = [chat?["first_name"], chat?["last_name"]].compactMap { $0 as? String }.joined(separator: " ")
-            let text = message?["text"] as? String ?? message?["caption"] as? String ?? (message == nil ? "" : "[фото, голос или файл: открой Telegram]")
+            let text = message.map(words) ?? ""
             var code: String?
             if text.hasPrefix("/start ") { code = String(text.dropFirst(7)).trimmingCharacters(in: .whitespaces) }
             return One(update: update, chat: (chat?["id"] as? NSNumber)?.int64Value ?? 0, name: name.isEmpty ? chat?["title"] as? String ?? "Telegram" : name,
-                       text: text, t: (message?["date"] as? NSNumber)?.doubleValue ?? 0, code: code)
+                       text: text, t: (message?["date"] as? NSNumber)?.doubleValue ?? 0, code: code, photo: message.flatMap(photo))
         }
+    }
+
+    /// Telegram offers every photo in several sizes, the biggest one is the last.
+    private static func photo(_ message: [String: Any]) -> String? {
+        let sizes = message["photo"] as? [[String: Any]] ?? []
+        let fits = sizes.last { size in ((size["file_size"] as? NSNumber)?.intValue ?? 0) < 10_000_000 }
+        return fits?["file_id"] as? String
+    }
+
+    /// Where the file lies that has this name.
+    static func path(_ data: Data) -> String? {
+        let all = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+        return (all?["result"] as? [String: Any])?["file_path"] as? String
+    }
+
+    /// What a message says. Voices and films are only named: they wait in Telegram.
+    private static func words(_ message: [String: Any]) -> String {
+        if let text = message["text"] as? String { return text }
+        func seconds(_ name: String) -> String { ((message[name] as? [String: Any])?["duration"] as? NSNumber).map { ", \($0.intValue) с" } ?? "" }
+        var what = "[сообщение, которое видно только в Telegram]"
+        if let sticker = message["sticker"] as? [String: Any] { what = sticker["emoji"] as? String ?? "[стикер]" }
+        else if message["voice"] != nil { what = "[голосовое\(seconds("voice"))]" }
+        else if message["video_note"] != nil { what = "[кружок\(seconds("video_note"))]" }
+        else if message["photo"] != nil { what = "[фото]" }
+        else if message["animation"] != nil { what = "[гифка]" }
+        else if message["video"] != nil { what = "[видео\(seconds("video"))]" }
+        else if message["audio"] != nil { what = "[музыка\(seconds("audio"))]" }
+        else if message["document"] != nil { what = "[файл]" }
+        else if message["location"] != nil { what = "[место на карте]" }
+        guard let caption = message["caption"] as? String, !caption.isEmpty else { return what }
+        return "\(what) \(caption)"
     }
 
     /// What went wrong, in Telegram's own words.

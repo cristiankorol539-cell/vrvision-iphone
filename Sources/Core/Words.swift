@@ -13,7 +13,7 @@ enum Wish: Equatable {
     case cinema(Bool), around(Int), night(Int)
     case play(Bool), skip(Int), scroll(down: Bool), back, find(String, Thing), pick(Int), write(String), volume
     case timer(Int), stopTimer, photo, film(Bool), shoot
-    case phone([String]), pickUp, hangUp, reveal(Bool), read, send // calls and messages; whose name it is, only the list of friends knows
+    case phone([String]), snap([String]), pickUp, hangUp, reveal(Bool), read, send // calls and messages; whose name it is, only the list of friends knows
     case time, help, thanks, quiet
 }
 
@@ -115,6 +115,7 @@ enum Words {
         if says("ответь", "ответить"), words.count <= 2 { return .pickUp }
         if has("поделис", "трансл") || (has("экран", "картинк") && has("покаж", "показ") && !has("вес")) { return .reveal(!stop && !says("не")) }
         if has("прочит", "прочт") { return .read }
+        if has("отправ", "скинь", "пошл"), has("фото", "снимок") { return .snap(whom(words)) }
         if has("отправ"), words.count <= 3 { return .send }
         if has("пауз"), !has("таймер") { return .play(shut || has("сними", "снять", "отмен")) }
         if text.contains("со стены") { return .gather }
@@ -212,6 +213,11 @@ enum Words {
     }
 
     private static func site(_ word: String) -> Thing? { sites.first { word.hasPrefix($0.stem) }?.thing }
+
+    /// «Отправь фото Виталию»: only the name is left.
+    private static func whom(_ words: [String]) -> [String] {
+        words.filter { word in !["отправ", "скинь", "пошл", "фото", "снимок"].contains { word.hasPrefix($0) } }
+    }
 
     /// Only what is looked for: without the site and the polite words.
     private static func clean(_ words: [String]) -> String {
