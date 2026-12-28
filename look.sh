@@ -19,7 +19,7 @@ echo "simulator $phone"
 stamp boot; xcrun simctl boot "$phone"
 xcrun simctl bootstatus "$phone" -b
 stamp install; xcrun simctl install "$phone" "$app" || exit 1
-for name in warm menu keyboard voice cinema game settings dark camera; do
+for name in warm hold keyboard menu settings dark voice cinema game camera; do
   stamp $name; SIMCTL_CHILD_LOOK=$name xcrun simctl launch --terminate-running-process "$phone" app.vrvision.goggles
   case $name in warm) sleep 20;; page|walk|cinema|voice|keyboard) sleep 13;; *) sleep 8;; esac
   xcrun simctl io "$phone" screenshot "look/app-$name.png"
