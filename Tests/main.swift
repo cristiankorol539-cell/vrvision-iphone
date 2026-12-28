@@ -1,3 +1,4 @@
+import CoreImage
 import Foundation
 import Metal
 import simd
@@ -328,6 +329,68 @@ if let target = gallery.targets.first(where: { $0.hitAt == nil }) {
 } else { check("a target to shoot at", false) }
 check("no target where you cannot see", { var g = Gallery(); g.begin(0, ahead: 0, seed: 5); for i in 0..<200 { _ = g.update(Double(i) / 60, eye: eye) { _ in nil } }; return g.targets.isEmpty }())
 check("the round ends and the record stays", gallery.update(60, eye: eye) { _ in 2 } && !gallery.runs && gallery.best == gallery.score && gallery.best > 0)
+
+// MARK: At night
+
+check("by day nothing changes", LowLight.wanted([Float](repeating: 0.4, count: 100), .auto) == 1 && LowLight.lift(Vec3(0.2, 0.5, 0.7), 1) == Vec3(0.2, 0.5, 0.7))
+let street = [Float](repeating: 0.03, count: 90) + [Float](repeating: 1, count: 10) // dark, with a lamp
+check("at night it gets lighter", LowLight.wanted(street, .auto) > 4 && LowLight.wanted(street, .more) > 9)
+check("but not without end", LowLight.wanted([Float](repeating: 0, count: 100), .more) == 14)
+check("a lamp stays a lamp", near(LowLight.lift(Vec3(1, 1, 1), 8), Vec3(1, 1, 1), 0.01))
+check("the dark becomes clear", LowLight.lift(Vec3(0.04, 0.04, 0.04), 8).x > 0.18)
+check("the order stays", { var last: Float = -1; for i in 0...50 { let x = Float(i) / 50, y = LowLight.lift(Vec3(x, x, x), 10).x; if y < last { return false }; last = y }; return true }())
+var eyes = LowLight()
+for _ in 0..<240 { eyes.update(street, .auto, dt: 1.0 / 60) }
+check("the eyes get used to it", near(eyes.gain, LowLight.wanted(street, .auto), 0.05))
+
+/// A dark room with grain, moved by some dots.
+func darkPicture(_ dx: Int, _ dy: Int, grain: Int, _ seed: UInt64) -> CVPixelBuffer {
+    let pixels = Darkroom.buffer(640, 480, kCVPixelFormatType_32BGRA)!
+    var state = seed &* 0x9E3779B97F4A7C15 | 1
+    CVPixelBufferLockBaseAddress(pixels, [])
+    let base = CVPixelBufferGetBaseAddress(pixels)!, rowBytes = CVPixelBufferGetBytesPerRow(pixels)
+    for y in 0..<480 {
+        let row = (base + y * rowBytes).assumingMemoryBound(to: UInt8.self)
+        for x in 0..<640 {
+            let a = x + dx, b = y + dy
+            let shape = (a / 53 * 7 + b / 41 * 13) % 5
+            state ^= state << 13; state ^= state >> 7; state ^= state << 17
+            let noise = grain == 0 ? 0 : Int(state % UInt64(2 * grain + 1)) - grain
+            let value = UInt8(max(0, min(255, 14 + shape * 9 + noise)))
+            for c in 0..<3 { row[x * 4 + c] = value }
+            row[x * 4 + 3] = 255
+        }
+    }
+    CVPixelBufferUnlockBaseAddress(pixels, [])
+    return pixels
+}
+/// How far two pictures are from each other, in the middle.
+func apart(_ a: CIImage, _ b: CIImage, _ room: Darkroom) -> Float {
+    let one = Darkroom.buffer(640, 480, kCVPixelFormatType_32BGRA)!, two = Darkroom.buffer(640, 480, kCVPixelFormatType_32BGRA)!
+    let space = CGColorSpace(name: CGColorSpace.sRGB)
+    room.draw(a, into: one, space)
+    room.draw(b, into: two, space)
+    CVPixelBufferLockBaseAddress(one, .readOnly); CVPixelBufferLockBaseAddress(two, .readOnly)
+    defer { CVPixelBufferUnlockBaseAddress(one, .readOnly); CVPixelBufferUnlockBaseAddress(two, .readOnly) }
+    let p = CVPixelBufferGetBaseAddress(one)!, q = CVPixelBufferGetBaseAddress(two)!, rowBytes = CVPixelBufferGetBytesPerRow(one)
+    var sum: Float = 0, count: Float = 0
+    for y in 60..<420 { for x in 60..<580 {
+        let i = y * rowBytes + x * 4
+        sum += abs(Float(p.load(fromByteOffset: i, as: UInt8.self)) - Float(q.load(fromByteOffset: i, as: UInt8.self))); count += 1
+    } }
+    return sum / count
+}
+let darkroom = Darkroom(software: true)
+let clean = CIImage(cvPixelBuffer: darkPicture(0, 0, grain: 0, 1)), single = darkPicture(0, 0, grain: 12, 2)
+let layers = NightStack(single, darkroom)
+var step = 1
+while !layers.isDone { layers.add(darkPicture(step % 4 * 3, step % 3 * 2, grain: 12, UInt64(step + 2))); step += 1 }
+let alone = apart(CIImage(cvPixelBuffer: single), clean, darkroom), together = layers.image.map { apart($0, clean, darkroom) } ?? 99
+print("night photo: \(layers.taken) of \(layers.tried) pictures laid together, grain \(alone) -> \(together)")
+if layers.taken > 5 { check("ten pictures have less grain than one", together < alone * 0.6) } else { print("no Vision here: the night photo was not checked") }
+let brighter = darkroom.lifted(clean, 8, calm: false)
+check("a lifted picture is lighter", apart(brighter, clean, darkroom) > 40)
+check("a small picture for the hand", darkroom.small(single, 6, width: 320).map { CVPixelBufferGetHeight($0) == 240 } ?? false)
 
 // MARK: Softly
 
