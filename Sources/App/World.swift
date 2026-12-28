@@ -1387,7 +1387,7 @@ final class World {
             if wanted == "keyboard" { // three kinds of fields: what stands in them afterwards shows whether writing works
                 let box = "position:absolute;box-sizing:border-box;border:2px solid #888;border-radius:12px;padding:10px;font:26px sans-serif;"
                 Web.shared.view.loadHTMLString("""
-                <body style='margin:0;background:#fff'><textarea style='\(box)left:20px;top:20px;width:330px;height:110px'></textarea>
+                <meta name=viewport content='width=device-width'><body style='margin:0;background:#fff'><textarea style='\(box)left:20px;top:20px;width:330px;height:110px'></textarea>
                 <div contenteditable style='\(box)left:370px;top:20px;width:330px;height:110px'></div>
                 <form onsubmit='n.textContent+=" sent "+q.value;return false'><input id=q type=search placeholder='Поиск' style='\(box)left:20px;top:160px;width:680px;height:60px'></form>
                 <p id=n style='\(box)border:0;left:20px;top:240px;width:680px'></p>
@@ -1395,10 +1395,10 @@ final class World {
                 """, baseURL: nil)
                 let steps: [() -> Void] = [
                     { Web.shared.touch(Vec2(0.25, 0.18)) }, { Web.shared.write("Привет 👋") }, { Web.shared.erase() }, { Web.shared.write("мир") },
-                    { Web.shared.touch(Vec2(0.75, 0.18)) }, { Web.shared.write("Телеграмм") }, { Web.shared.erase() },
+                    { Web.shared.touch(Vec2(0.6, 0.18)) }, { Web.shared.write("Телеграмм") }, { Web.shared.erase() },
                     { Web.shared.touch(Vec2(0.5, 0.47)) }, { Web.shared.write("кизару") }, { Web.shared.enter() },
                 ]
-                for (number, step) in steps.enumerated() { DispatchQueue.main.asyncAfter(deadline: .now() + 1.5 + Double(number) * 0.5, execute: step) }
+                for (number, step) in steps.enumerated() { DispatchQueue.main.asyncAfter(deadline: .now() + 5 + Double(number) * 0.7, execute: step) }
             }
             if wanted == "sky" { around = 2 }
             if wanted == "cinema" { startCinema(); around = 2 }

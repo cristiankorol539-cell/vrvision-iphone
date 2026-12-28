@@ -93,6 +93,8 @@ final class Renderer: NSObject, MTKViewDelegate {
     private var depthTextures: TextureRing?
     private var depthTime = 0.0
     private let empty: MTLTexture
+    private let haze: MTLRenderPipelineState
+    private let light: MTLTexture // the camera's picture, tiny: for what lies beyond its edge
 
     struct Failure: LocalizedError { let errorDescription: String? }
 
@@ -105,11 +107,11 @@ final class Renderer: NSObject, MTKViewDelegate {
         blank.fill([UInt8](repeating: 0, count: 4), rowBytes: 4)
 
         let library = try device.makeLibrary(source: Shader.source, options: nil)
-        func pipeline(_ name: String, over: Bool) throws -> MTLRenderPipelineState {
+        func pipeline(_ name: String, over: Bool, format: MTLPixelFormat? = nil) throws -> MTLRenderPipelineState {
             let what = MTLRenderPipelineDescriptor()
             what.vertexFunction = library.makeFunction(name: "screenCorner")
             what.fragmentFunction = library.makeFunction(name: name)
-            what.colorAttachments[0].pixelFormat = view.colorPixelFormat
+            what.colorAttachments[0].pixelFormat = format ?? view.colorPixelFormat
             if over {
                 what.colorAttachments[0].isBlendingEnabled = true
                 what.colorAttachments[0].sourceRGBBlendFactor = .one
@@ -123,6 +125,12 @@ final class Renderer: NSObject, MTKViewDelegate {
         window = try pipeline("pane", over: true)
         cursor = try pipeline("cursor", over: true)
         shots = try pipeline("shots", over: true)
+        haze = try pipeline("haze", over: false, format: .rgba16Float) // fine steps: at night it is made much lighter
+        let tiny = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba16Float, width: 64, height: 48, mipmapped: true)
+        tiny.usage = [.shaderRead, .renderTarget]
+        tiny.storageMode = .private
+        guard let light = device.makeTexture(descriptor: tiny) else { throw Failure(errorDescription: "графике не хватило памяти") }
+        self.light = light
 
         var made: CVMetalTextureCache?
         CVMetalTextureCacheCreate(nil, nil, device, nil, &made)
@@ -135,6 +143,26 @@ final class Renderer: NSObject, MTKViewDelegate {
     }
 
     func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {}
+
+    /// Makes the tiny picture of this very moment, and its still smaller copies.
+    private func dim(_ video: MTLTexture, _ tint: MTLTexture, _ uniforms: Uniforms, _ commands: MTLCommandBuffer) -> Bool {
+        let pass = MTLRenderPassDescriptor()
+        pass.colorAttachments[0].texture = light
+        pass.colorAttachments[0].loadAction = .dontCare
+        pass.colorAttachments[0].storeAction = .store
+        guard let encoder = commands.makeRenderCommandEncoder(descriptor: pass) else { return false }
+        var u = uniforms
+        encoder.setRenderPipelineState(haze)
+        encoder.setFragmentBytes(&u, length: MemoryLayout<Uniforms>.stride, index: 0)
+        encoder.setFragmentTexture(video, index: 0)
+        encoder.setFragmentTexture(tint, index: 3)
+        encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+        encoder.endEncoding()
+        guard let blit = commands.makeBlitCommandEncoder() else { return false }
+        blit.generateMipmaps(for: light)
+        blit.endEncoding()
+        return true
+    }
 
     func draw(in view: MTKView) {
         // The picture will be seen one refresh later: turn it to where the head will be by then.
@@ -216,6 +244,7 @@ final class Renderer: NSObject, MTKViewDelegate {
             u.show.w = pointer.points ? 1 : 0
         }
 
+        let beyond = u.show.x > 0 && dim(video, tint, u, commands) ? light : empty
         guard let pass = view.currentRenderPassDescriptor, let drawable = view.currentDrawable,
               let encoder = commands.makeRenderCommandEncoder(descriptor: pass) else { commands.commit(); return }
         encoder.setFragmentBytes(&u, length: MemoryLayout<Uniforms>.stride, index: 0)
@@ -224,6 +253,7 @@ final class Renderer: NSObject, MTKViewDelegate {
         encoder.setFragmentTexture(depth, index: 1)
         encoder.setFragmentTexture(closer, index: 2)
         encoder.setFragmentTexture(tint, index: 3)
+        encoder.setFragmentTexture(beyond, index: 4)
         encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
 
         let marks = world.marks(now, pose)
