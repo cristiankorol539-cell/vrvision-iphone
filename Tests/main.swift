@@ -260,6 +260,12 @@ shift.columns.3 = SIMD4(1, 2, 3, 1)
 check("a place in the room", near(window.act(shift).centre, window.centre + Vec3(1, 2, 3)) && near(window.act(shift).right, window.right))
 check("walked away and back", near(window.moved(by: Vec3(4, 0, 2)).moved(by: Vec3(-4, 0, -2)).centre, window.centre))
 
+var calmed = SteadyDirection()
+for i in 0..<10 { _ = calmed.add(Vec3(0, 0, -1), Double(i) / 30) }
+check("one wild picture does not move the finger", near(calmed.add(normalize(Vec3(0.3, 0, -1)), 10.0 / 30), Vec3(0, 0, -1)))
+_ = calmed.add(normalize(Vec3(0.3, 0, -1)), 11.0 / 30)
+check("a second one does", calmed.value!.x > 0.1)
+
 // MARK: Swipes
 
 /// Plays a movement at 30 pictures a second: pairs of (seconds, radians to the right, radians up), straight lines in between.
@@ -509,6 +515,28 @@ let sayings: [(String, [Wish]?)] = [
     ("Байра открой настройки", [.open(.settings)]),
     ("Байра какая погода завтра", []),
     ("бай ра открой меню", [.open(.menu)]),
+    ("байра открой клавиатуру", [.open(.keyboard)]),
+    ("байра сними с паузы", [.play(true)]),
+    ("байра не закрывай", []),
+    ("байра не снимай", []),
+    ("байра выключи свет", []),
+    ("байра закрой это окно", [.shut(nil)]),
+    ("байра убери все окна кроме ютуба", []),
+    ("байра сними ютуб со стены", [.gather]),
+    ("байра отмотай назад на минуту", [.skip(-60)]),
+    ("байра на минуту назад", [.skip(-60)]),
+    ("байра таймер на минуту тридцать", [.timer(90)]),
+    ("байра таймер на сто двадцать минут", [.timer(7200)]),
+    ("байра будильник на семь утра", [.open(.timer)]),
+    ("байра найди инструкцию как завязать галстук", [.find("инструкцию как завязать галстук", .youtube)]),
+    ("байра включи игру престолов", [.find("игру престолов", .youtube)]),
+    ("байра пожалуйста включи Кизару", [.find("кизару", .youtube)]),
+    ("байра выйди из кино", [.cinema(false)]),
+    ("байра вернись назад", [.back]),
+    ("байра сделай погромче", [.volume]),
+    ("байра убери клавиатуру", [.shut(.keyboard)]),
+    ("байра напиши привет как дела", [.write("привет как дела")]),
+    ("байра напиши сними кино и приходи", [.write("сними кино и приходи")]),
     ("сегодня хорошая погода", nil),
     ("открой ютуб", nil),
 ]
@@ -536,10 +564,38 @@ check("only the name", listen([(0.2, "Байра")], until: 4).map(\.event) == [
 check("then without the name", listen([(0.2, "открой"), (0.5, "открой ютуб")], until: 4, wake: 0).map(\.event) == [.wishes([.open(.youtube)])])
 check("nobody called her", listen([(0.2, "открой"), (0.5, "открой ютуб")], until: 4).isEmpty)
 check("she waits for the number", listen([(0.2, "Байра поставь таймер на"), (1.3, "Байра поставь таймер на пять минут")], until: 5).map(\.event) == [.wishes([.timer(300)])])
+check("a film with her name in it does not give orders", listen([(0.2, "майора"), (0.6, "майора ждет большое будущее и он пойдет назад домой")], until: 5).isEmpty)
+check("«закрой…» waits for the word after it", listen([(0.2, "Байра закрой"), (1.2, "Байра закрой тикток")], until: 5).map(\.event) == [.wishes([.shut(.tiktok)])])
 check("not understood", listen([(0.2, "Байра какая погода")], until: 5).map(\.event) == [.puzzled])
 check("just talking about a story", listen([(0.2, "вкусная байка"), (0.6, "вкусная байка про кота")], until: 5).isEmpty)
 let film = (0..<40).map { (0.2 + Double($0) * 0.3, "Байра открой ютуб" + String(repeating: " бла", count: $0)) }
 check("somebody goes on talking: she does not wait for ever", listen(film, until: 12).first.map { $0.t < 7 } ?? false)
+
+// MARK: Keyboard
+
+var typing = Keyboard(latin: false)
+func boxes(_ keyboard: Keyboard, _ what: String) {
+    let keys = keyboard.keys, all = CGRect(origin: .zero, size: Keyboard.size)
+    check("\(what): every key once", Set(keys.map(\.key)).count == keys.count)
+    check("\(what): inside the window", keys.allSatisfy { all.insetBy(dx: 12, dy: 8).contains($0.box) && $0.box.minY > 110 })
+    check("\(what): big enough", keys.allSatisfy { $0.box.width > 95 && $0.box.height > 90 })
+    let touching = keys.indices.contains { a in keys.indices.contains { b in a < b && keys[a].box.insetBy(dx: -4, dy: -4).intersects(keys[b].box.insetBy(dx: -4, dy: -4)) } }
+    check("\(what): no two keys touch", !touching)
+}
+boxes(typing, "Russian")
+let russian = Set("абвгдежзийклмнопрстуфхцчшщъыьэюя".map { Key.text(String($0)) })
+check("all Russian letters but ё", russian.isSubset(of: typing.keys.map(\.key)))
+check("a letter", typing.press(.text("п")) == "п")
+_ = typing.press(.shift)
+check("one capital letter", typing.keys.contains { $0.key == .text("П") } && typing.press(.text("П")) == "П" && !typing.capital)
+let languageAt = typing.keys.firstIndex { $0.key == .language }, eraseAt = typing.keys.firstIndex { $0.key == .erase }
+_ = typing.press(.language)
+boxes(typing, "Latin")
+check("all Latin letters", Set("abcdefghijklmnopqrstuvwxyz".map { Key.text(String($0)) }).isSubset(of: typing.keys.map(\.key)) && typing.isLatin)
+_ = typing.press(.signs)
+boxes(typing, "Signs")
+check("a resting finger does not switch back", typing.keys.firstIndex { $0.key == .language } == languageAt && typing.keys.firstIndex { $0.key == .erase } == eraseAt)
+check("after a space the letters come back", typing.press(.space) == " " && typing.page == .latin)
 
 // MARK: Shader
 if let device = MTLCreateSystemDefaultDevice() {
