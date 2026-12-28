@@ -91,7 +91,48 @@ do {
     check("nothing to close", full.filled() == full.metres)
     var mode = LowLight.Mode.auto, seen: [LowLight.Mode] = []
     for _ in 0..<5 { mode = mode.next(lidar: true); seen.append(mode) }
-    check("night modes in turn", seen == [.more, .paint, .memory, .lidar, .auto] && LowLight.Mode.paint.next(lidar: false) == .auto)
+    check("night modes in turn", seen == [.more, .paint, .memory, .lidar, .auto] && LowLight.Mode.paint.next(lidar: false) == .auto && LowLight.Mode.paint.next(lidar: true, room: false) == .lidar)
+}
+// As the eyes want it: one outline around a hand, on its place in the camera's picture, although the LiDAR sits 2 cm beside it.
+do {
+    let eye = Lens(fieldOfView: 67, aspect: 4.0 / 3), beside = Vec3(0.02, 0, 0)
+    func palm(from place: Vec3, ring: Int) -> DepthMap {
+        var map = DepthMap(width: 320, height: 240, metres: [Float](repeating: 2.5, count: 320 * 240))
+        for y in 0..<240 {
+            for x in 0..<320 {
+                let p = place + eye.ray(Vec2((Float(x) + 0.5) / 320, (Float(y) + 0.5) / 240)) * 0.45
+                if abs(p.x) < 0.05, p.y < 0.1 { map.metres[y * 320 + x] = 0.45 }
+            }
+        }
+        if ring > 0 {
+            let clean = map.metres
+            for y in 0..<240 {
+                for x in 0..<320 {
+                    let left = clean[y * 320 + max(0, x - ring)], right = clean[y * 320 + min(319, x + ring)]
+                    let above = clean[max(0, y - ring) * 320 + x], below = clean[min(239, y + ring) * 320 + x]
+                    if max(left, right, above, below) > min(left, right, above, below) * 1.1 { map.metres[y * 320 + x] = 0 }
+                }
+            }
+        }
+        return map
+    }
+    let real = palm(from: Vec3(0, 0, 0), ring: 0), raw = palm(from: beside, ring: 5), start = Date(), whole = raw.whole(from: beside, lens: eye)
+    print("for the eyes: \(-start.timeIntervalSinceNow * 1000) ms")
+    let wrong = zip(real.metres, whole.metres).filter { abs($0 - $1) > 0.12 * $0 }.count
+    check("the hand is where the camera sees it: \(wrong) points are not", wrong * 100 < 320 * 240 * 2)
+    let row = (0..<320).map { whole.metres[200 * 320 + $0] < 1 }
+    check("one outline, not two", zip(row, row.dropFirst()).filter { $0 != $1 }.count == 2)
+    check("no gaps", whole.metres.allSatisfy { $0 > 0.05 })
+    var slope = DepthMap(width: 40, height: 30, metres: [Float](repeating: 3, count: 1200))
+    for y in 0..<30 { for x in 0..<21 { slope.metres[y * 40 + x] = x < 18 ? 1 : 1.4 + 0.6 * Float(x - 18) } }
+    let sharp = slope.whole(from: Vec3(0, 0, 0), lens: eye)
+    check("no slope around a thing", (3..<27).allSatisfy { y in (3..<37).allSatisfy { x in abs(sharp.metres[y * 40 + x] - 1) < 0.01 || abs(sharp.metres[y * 40 + x] - 3) < 0.01 } })
+    var floor = DepthMap(width: 256, height: 192, metres: [Float](repeating: 5, count: 256 * 192))
+    for y in 0..<192 {
+        let down: Float = -eye.ray(Vec2(0.5, (Float(y) + 0.5) / 192)).y
+        for x in 0..<256 { floor.metres[y * 256 + x] = min(5, 1.6 / max(0.001, down)) }
+    }
+    check("the floor stays a floor", floor.whole(from: Vec3(0, 0, 0), lens: eye).metres == floor.metres)
 }
 for (x, y, z) in [(0.0, 0.0, 0.45), (0.1, -0.08, 0.35), (-0.15, 0.05, 0.6), (0.05, -0.1, 0.25)] as [(Float, Float, Float)] {
     let tip = Vec3(x, y, -z)
