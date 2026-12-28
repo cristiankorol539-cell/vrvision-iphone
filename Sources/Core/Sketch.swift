@@ -81,6 +81,11 @@ struct Sketch {
                 let beside: Vec3 = old[i - 1] + old[i + 1]
                 points[i] = beside * 0.25 + old[i] * 0.5
             }
+            // The ends have one neighbour only: they go a little way towards it, or a trembling hand leaves hooks there.
+            for (end, beside) in [(0, 1), (old.count - 1, old.count - 2)] {
+                let way: Vec3 = (old[beside] - old[end]) * 0.5, far: Float = length(way)
+                points[end] = old[end] + way * min(1, 0.002 / max(far, 1e-6))
+            }
         }
         add(points, colour: colour, half: points.count == 1 ? half * 2.5 : half, falls: falls)
         gone = []

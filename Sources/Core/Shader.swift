@@ -441,10 +441,10 @@ enum Shader {
         return out;
     }
 
-    fragment float4 thread(Thread in [[stage_in]],
-                           constant Uniforms &u [[buffer(0)]],
-                           constant Stroke &s [[buffer(1)]],
-                           texture2d<float> depth [[texture(1)]]) {
+    fragment float4 threadLight(Thread in [[stage_in]],
+                                constant Uniforms &u [[buffer(0)]],
+                                constant Stroke &s [[buffer(1)]],
+                                texture2d<float> depth [[texture(1)]]) {
         float d = length(in.across), fine = max(0.02, fwidth(d));
         float a = 1.0 - smoothstep(1.0 - fine, 1.0 + 0.2 * fine, d);
         if (a <= 0.0) discard_fragment();
@@ -452,7 +452,7 @@ enum Shader {
         float3 paint = s.paint.rgb * (0.62 + 0.42 * up) + 0.35 * pow(up, 14.0);
         float away = -in.at.z, metres = metresAt(float3(in.at.xy / max(0.05, away), -1.0), u, depth);
         if (metres > 0.1 && (u.place.x < 0.5 || metres < u.place.w)) a *= 1.0 - 0.9 * smoothstep(0.05, 0.16, away - metres); // your hand or the sofa is in front
-        return float4(min(paint, 1.0) * a, a);
+        return float4(saturate(paint) * a, a);
     }
 
     // The shooting gallery. marks[0]: the flash (x, y at z = -1, strength), how many follow.
