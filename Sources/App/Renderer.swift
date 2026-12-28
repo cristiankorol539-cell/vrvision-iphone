@@ -326,7 +326,7 @@ final class Renderer: NSObject, MTKViewDelegate {
             drew.picture = frame.time
         }
         let seen = world.depth
-        var memory = [SIMD4<Float>](repeating: .zero, count: 13), album = noAlbum, wide = empty // how the room looks in the light
+        var memory = [SIMD4<Float>](repeating: .zero, count: 13), album = noAlbum, beside = empty // how the room looks in the light
         if let seen, let ready = depthTexture(seen) {
             if let known = world.memory(from: world.pose(at: seen.time), pose, began) {
                 memory = known.list
@@ -334,7 +334,7 @@ final class Renderer: NSObject, MTKViewDelegate {
                 if let around = known.wide {
                     if wideTextures == nil { wideTextures = TextureRing(device, .r32Float, width: Scan.wide, height: Scan.high, mipmaps: false) }
                     if around.time != wideTime { wideTime = around.time; wideTextures?.fill(around.map.metres, rowBytes: Scan.wide * 4) }
-                    if let made = wideTextures { wide = made.current } else { memory[0].w = 0 }
+                    if let made = wideTextures { beside = made.current } else { memory[0].w = 0 }
                 }
             }
             depth = ready
@@ -416,7 +416,7 @@ final class Renderer: NSObject, MTKViewDelegate {
             encoder.setFragmentTexture(tint, index: 3)
             encoder.setFragmentTexture(beyond, index: 4)
             encoder.setFragmentTexture(album, index: 5)
-            encoder.setFragmentTexture(wide, index: 6)
+            encoder.setFragmentTexture(beside, index: 6)
             encoder.setFragmentBytes(memory, length: memory.count * MemoryLayout<SIMD4<Float>>.stride, index: 1)
             encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
             if !marks.isEmpty {
