@@ -8,9 +8,9 @@ final class Turning: NSObject, UIApplicationDelegate {
 
     func application(_ application: UIApplication, supportedInterfaceOrientationsFor window: UIWindow?) -> UIInterfaceOrientationMask { Self.ways }
 
-    static func stand(_ on: Bool) {
+    static func stand(_ on: Bool, again: Bool = false) {
         let wanted: UIInterfaceOrientationMask = on ? .portrait : .landscapeRight
-        guard wanted != ways else { return }
+        guard again || wanted != ways else { return }
         ways = wanted
         for case let scene as UIWindowScene in UIApplication.shared.connectedScenes {
             for window in scene.windows {
@@ -165,6 +165,10 @@ struct StartView: View {
                 if voice, mute {
                     Text("Байра не слышит: Настройки → VR Vision → включи «Микрофон» и «Распознавание речи».").font(.footnote).foregroundStyle(.orange)
                 }
+                if voice {
+                    TalkerView()
+                    Text("Голос Байры живее, если скачать улучшенный: Настройки → Универсальный доступ → Устный контент → Голоса → Русский.").font(.footnote).foregroundStyle(.secondary)
+                }
                 Toggle("Два глаза (для очков)", isOn: $twoEyes)
                 Stepper("Между глазами: \(eyes.formatted(.number.precision(.fractionLength(0...1)))) мм", value: $eyes, in: 54...74, step: 0.5)
 
@@ -267,7 +271,7 @@ final class GogglesController: UIViewController {
 
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
-        Turning.stand(false)
+        Turning.stand(false, again: view.window?.windowScene?.interfaceOrientation != .landscapeRight)
         guard renderer == nil, let picture else { return }
         do {
             let made = try Renderer(view: picture, world: world, stage: stage, friend: friend)

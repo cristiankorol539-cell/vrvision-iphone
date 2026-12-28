@@ -95,6 +95,8 @@ final class Web: NSObject, WKNavigationDelegate, WKUIDelegate {
     private var front: WKWebView { popup ?? view }
     private var deaths = 0, refused = 0, windows = 0, lastError = ""
     private var sent = false, waiting: Vec2? // the page moves on when it has done the last step
+    private var hovering = false, hoveredAt = 0.0
+    private var markedUntil = 0.0
     /// touched: the finger has just chosen it.
     var onField: ((_ field: Field?, _ touched: Bool) -> Void)?
 
@@ -313,9 +315,49 @@ final class Web: NSObject, WKNavigationDelegate, WKUIDelegate {
         return true
     }
 
+    /// She has put numbers on the page: a number means one of those.
+    var marked: Bool { CACurrentMediaTime() < markedUntil }
+
+    /// Numbers on everything that can be pressed. done: how many there are.
+    func marks(_ on: Bool, done: @escaping (Int) -> Void = { _ in }) {
+        markedUntil = on ? CACurrentMediaTime() + 40 : 0
+        guard on else { script("window.__vrMarks&&__vrMarks.hide()"); return }
+        front.evaluateJavaScript("\(PageScript.marks);__vrMarks.show()") { answer, _ in done(answer as? Int ?? 0) }
+    }
+
+    /// done: what was pressed, nil when there is no such thing.
+    func press(number: Int, done: @escaping (String?) -> Void) { press("\(PageScript.marks);__vrMarks.place(\(number))", done) }
+
+    /// Presses what has these words on it.
+    func press(words: String, done: @escaping (String?) -> Void) {
+        guard let data = try? JSONEncoder().encode([words]), let safe = String(data: data, encoding: .utf8) else { done(nil); return }
+        press("\(PageScript.marks);__vrMarks.find(\(safe)[0])", done)
+    }
+
+    func like(done: @escaping (String?) -> Void) { press(PageScript.like, done) }
+
+    /// find: a script that tells a place, 0...1 in the page, as JSON.
+    private func press(_ find: String, _ done: @escaping (String?) -> Void) {
+        front.evaluateJavaScript(find) { [weak self] answer, _ in
+            guard let self, let text = answer as? String, let all = try? JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any],
+                  let x = all["x"] as? Double, let y = all["y"] as? Double else { done(nil); return }
+            self.marks(false)
+            self.tap("touch(\(x * Double(self.front.bounds.width)),\(y * Double(self.front.bounds.height)))")
+            done(all["what"] as? String ?? "")
+        }
+    }
+
+    /// The page goes on by itself. done: "films", "page", or nothing when it cannot.
+    func flow(_ on: Bool, done: @escaping (String) -> Void = { _ in }) {
+        guard on else { script("window.__vrFlow&&__vrFlow.stop()"); return }
+        front.evaluateJavaScript("\(PageScript.flow);__vrFlow.start()") { answer, _ in done(answer as? String ?? "") }
+    }
+
+    func mute(_ on: Bool) { script("document.querySelectorAll('video,audio').forEach(v => { v.muted = \(on); v.__hushed = false })") }
+
     /// The first, second, third film in the list.
-    func pick(_ number: Int) {
-        script("""
+    func pick(_ number: Int, done: @escaping (Bool) -> Void) {
+        front.evaluateJavaScript("""
         (function(n){
           var seen={}, list=[];
           document.querySelectorAll('a[href*="/watch?"],a[href*="/shorts/"],a[href*="/video/"]').forEach(function(a){
@@ -323,8 +365,9 @@ final class Web: NSObject, WKNavigationDelegate, WKUIDelegate {
             if(b.width>40&&b.height>20&&b.bottom>0&&!seen[id]){ seen[id]=1; list.push(a); }
           });
           if(list[n-1]) list[n-1].click();
+          return !!list[n-1];
         })(\(number))
-        """)
+        """) { answer, _ in done(answer as? Bool ?? false) }
     }
 
     func run(_ action: WebAction) {
@@ -395,10 +438,27 @@ final class Web: NSObject, WKNavigationDelegate, WKUIDelegate {
     private func across(_ part: Float) -> Double { Double(part) * Double(front.bounds.width) }
     private func along(_ part: Float) -> Double { Double(part) * Double(front.bounds.height) }
 
-    /// place: 0...1 in the page.
+    /// The finger is over the page: what it would press lights up. place: 0...1 in the page.
+    func hover(_ place: Vec2) {
+        let now = CACurrentMediaTime()
+        guard now - hoveredAt > (hovering ? 1 : 0.08) else { return }
+        hovering = true
+        hoveredAt = now
+        let at = spot(place)
+        front.evaluateJavaScript("window.__vrHover?__vrHover.at(\(at.x),\(at.y)):0") { [weak self] answer, _ in
+            self?.hovering = false
+            if answer as? Int == 0 { self?.script("\(PageScript.hover);0") } // a new page does not know it yet
+        }
+    }
+
+    /// Presses what has lit up there, also when the finger is a little beside it. place: 0...1 in the page.
     func touch(_ place: Vec2) {
         let at = spot(place)
-        keys("touch(\(at.x),\(at.y))") { [weak self] field in
+        tap("touch.apply(null,window.__vrHover?__vrHover.spot(\(at.x),\(at.y)):[\(at.x),\(at.y)])")
+    }
+
+    private func tap(_ what: String) {
+        keys(what) { [weak self] field in
             if field != nil { self?.onField?(field, true); return }
             for wait in [0.35, 1.0] { // a sign may open the search a moment later
                 DispatchQueue.main.asyncAfter(deadline: .now() + wait) {
@@ -412,6 +472,19 @@ final class Web: NSObject, WKNavigationDelegate, WKUIDelegate {
 
     func askField() { keys("field()") { [weak self] in self?.onField?($0, false) } }
     func erase() { keys("erase()") { [weak self] in self?.onField?($0, false) } }
+
+    /// The last word, or everything. done: false when there is no field.
+    func wipe(all: Bool, done: @escaping (Bool) -> Void) {
+        keys("field()") { [weak self] found in
+            guard let self, let found else { done(false); return }
+            done(true)
+            // One letter after the other, as the page expects it.
+            let times = all || found.secret ? 1 : found.text.lastWord, what = all || found.secret ? "true" : ""
+            self.front.evaluateJavaScript("(function(k){var r; for(var i=0;i<\(times);i++) r=k.erase(\(what)); return r})(\(PageScript.keys))") { [weak self] answer, _ in
+                self?.onField?(Field(answer), false)
+            }
+        }
+    }
     func enter() { keys("enter()") { [weak self] in self?.onField?($0, false) } }
 
     /// done: nil when there is no field to write in.

@@ -9,7 +9,7 @@ final class HandFinder {
         var tip: Vec2     // places in the picture, 0...1, y down
         var inner: Vec2   // on the finger, a bit before the tip: safer for the depth
         var pointing: Bool
-        var hands: [(place: Vec2, closed: Bool, loose: Bool, tips: [Vec2])] // place: between the thumb and the index finger; loose: almost closed
+        var hands: [(place: Vec2, closed: Bool, tight: Bool, loose: Bool, tips: [Vec2])] // place: between the thumb and the index finger; loose: almost closed
     }
 
     private static let pieces = [
@@ -76,10 +76,11 @@ final class HandFinder {
                          // A finger that points straight ahead looks short, and its tip comes near the thumb too.
                          let gap: Float = shape.gap ?? 9
                          let pinch: Float = shape.thumbTip.map { length($0 - shape.indexTip) / max(0.001, length($0 - shape.indexBase)) } ?? 9
-                         let closed: Bool = holding ? gap < 0.65 : gap < 0.42 && pinch < 0.65
+                         let tight: Bool = gap < 0.42 && pinch < 0.65
+                         let closed: Bool = holding ? gap < 0.65 : tight
                          let loose: Bool = closed || gap < 0.58 && pinch < 0.8
                          let tips: [Vec2] = shape.thumbTip.map { [place($0), place(shape.indexTip)] } ?? []
-                         return (place(middle), closed, loose, tips)
+                         return (place(middle), closed, tight, loose, tips)
                      })
     }
 

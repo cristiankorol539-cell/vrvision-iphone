@@ -63,6 +63,9 @@ final class World {
     private var closedTimes = 0, looseTimes = 0
     private var sheet: (pull: Pull, at: Vec3, seen: Double)? // closed fingers on the page pull it along
     private var pulls = 0, late = 0
+    private var powerAt = 0.0, powerTold: Float = 1, heatTold = false
+    /// He has asked her to spare the battery.
+    private(set) var spares = false
     private var tips: (goal: [Vec3], shown: [Vec3], t: Double) = ([], [], 0) // thumb and index finger, in the room
     private var lit: [Kind: SIMD4<Float>] = [:] // the dots beside a window: 0 quiet, 1 a finger is near, 2 held
     private var empty = (at: Vec3(0, 0, -1), since: 0.0)
@@ -79,7 +82,10 @@ final class World {
     private var latestCloser: CameraFrame?
     private var latestDepth: DepthFrame?
     private var handBusy = false
-    private var warm = false // the phone is hot: half as many looks at the hand are enough
+    private var heat = 0, resting = false // how much has to be saved, see Renderer.step; nobody wears the goggles
+    private var mapAt = 0.0, closeAt = 0.0 // the LiDAR's last picture, and the last one with something within an arm's length
+    var spared = 0 // pictures that were not drawn, because nothing had changed
+    var delay = 0.0 // how long it takes until a picture is seen, measured by the renderer
     private var handSeen = 0.0, handLooked = 0.0 // without a hand there is no need to look at every picture
     private var wallAt = 0.0
     private var levels: [Float] = [], levelsAt = 0.0, lighter: Float = 1
@@ -213,6 +219,8 @@ final class World {
     func start() {
         started = CACurrentMediaTime()
         greeted = false
+        UIDevice.current.isBatteryMonitoringEnabled = true
+        powerAt = 0
         if isOpen(.lumix) { monitor.begin() }
         Web.shared.onField = { [weak self] found, touched in
             guard let self else { return }
@@ -323,7 +331,11 @@ final class World {
     private func take(_ frame: CameraFrame) {
         lock.lock()
         latestFrame = frame
-        let pause = frame.time - handSeen < 3 ? (warm ? 0.03 : 0) : (warm ? 0.12 : 0.06)
+        // The LiDAR sees nothing within an arm's length: there is no hand either, a look now and then is enough.
+        let clear = inRoom && frame.time - mapAt < 0.3 && frame.time - closeAt > 0.5
+        let follows = frame.time - handSeen < (clear ? 1.0 : 3.0)
+        let quick: [Double] = [0, 0, 0.03, 0.045], usual: [Double] = [0.06, 0.09, 0.12, 0.19]
+        let pause: Double = follows ? quick[heat] : (clear || resting ? 0.19 : usual[heat])
         let free = !handBusy && frame.time - handLooked > pause
         if free { handLooked = frame.time }
         if free { handBusy = true }
@@ -340,7 +352,32 @@ final class World {
         recorder.take(frame)
     }
 
-    func cool(_ hot: Bool) { lock.lock(); warm = hot; lock.unlock() }
+    /// step: 0...3, see Renderer.step.
+    func cool(_ step: Int, rests: Bool) { lock.lock(); heat = min(3, max(0, step)); resting = rests; lock.unlock() }
+
+    /// Nothing glides and no hand is there: only the head and the camera change what you see.
+    func calm(_ now: Double) -> Bool {
+        guard aim == nil, pointer == nil, held == nil, moving == nil, sheet == nil, tips.shown.isEmpty, tips.goal.isEmpty else { return false }
+        guard !plays, now - flash.t > 0.4, sketch.live.isEmpty, !sketch.lines.contains(where: { $0.falls }) else { return false }
+        if let glow, glow.lit > 0.004 || glow.flash > 0.004 { return false }
+        for pane in panes {
+            if now - pane.bornAt < 0.5 { return false }
+            let off: Float = length(pane.quad.corner - pane.goal.corner)
+            let wider: Float = length(pane.quad.right - pane.goal.right)
+            let taller: Float = length(pane.quad.down - pane.goal.down)
+            if off + wider + taller > 0.001 { return false }
+        }
+        return true
+    }
+
+    /// Is anything within an arm's length? What the LiDAR does not know counts, too. A hand covers dozens of these places.
+    private static func reaches(_ map: DepthMap) -> Bool {
+        var found = 0
+        for y in stride(from: 2, to: map.height, by: 4) {
+            for x in stride(from: 2, to: map.width, by: 4) where map.metres[y * map.width + x] < 1 { found += 1 }
+        }
+        return found > 3
+    }
 
     /// How light it is, at a thousand places of the picture.
     private static func light(_ pixels: CVPixelBuffer) -> [Float] {
@@ -364,8 +401,11 @@ final class World {
     }
 
     private func take(_ depth: DepthFrame) {
+        let close = inRoom && Self.reaches(depth.map)
         lock.lock()
         latestDepth = depth
+        mapAt = depth.time
+        if close { closeAt = depth.time }
         let due = depth.time - wallAt > 0.3
         if due { wallAt = depth.time }
         lock.unlock()
@@ -418,7 +458,7 @@ final class World {
             let ray = frame.lens.ray(hand.place)
             // Between the fingers the LiDAR may see the room behind them.
             let near = ([hand.place] + hand.tips).compactMap { measure(frame.lens.ray($0)) }.min()
-            return Grip(direction: head.turn.act(normalize(ray)), distance: near, firm: hand.closed)
+            return Grip(direction: head.turn.act(normalize(ray)), distance: near, firm: hand.closed, tight: hand.tight)
         }
         let fingers = (found?.hands ?? []).flatMap(\.tips).map { head.turn.act(normalize(frame.lens.ray($0))) }
         let opened: [Vec3] = (found?.hands ?? []).filter { !$0.closed }.map { head.turn.act(normalize(frame.lens.ray($0.place))) }
@@ -451,7 +491,7 @@ final class World {
         if plays {
             if let tip, points || t - fingerAt < 0.3, let aim = kick.update(t, direction: tip, head: head.turn, distance: distance) { fire(aim, t) }
         } else if paint(grips, open, t) { over = nil; fingerAt = t; quietUntil = t + 0.4; return
-        } else if leaf(grips, open, t) { over = nil; fingerAt = t; quietUntil = t + 0.4; return
+        } else if leaf(grips, open, t) { over = nil; fingerAt = t; quietUntil = t + 0.4; pulledAt = t; return
         } else if hold(grips, open, t) { over = nil; fingerAt = t; quietUntil = t + 0.6; return }
         guard let tip, points else {
             if let tip {
@@ -486,7 +526,7 @@ final class World {
         if moving != nil { drag(direction, t); return }
 
         var target: (kind: Kind, element: Int)?
-        var window = false, page = false
+        var window = false, page = false, lit: Vec2?
         for index in nearFirst {
             let pane = panes[index]
             guard let place = pane.quad.moved(by: -here).hit(direction) else { continue }
@@ -495,12 +535,14 @@ final class World {
             if let element = Panel.element(at: place, in: pane.look, kept: kept) {
                 target = (pane.kind, element)
                 page = pane.look.elements[element].hidden
+                if page { lit = pane.kind.onPage(place) }
             }
             break // the window behind it is covered
         }
         flick(direction, head, t, onPage: page)
         if let at = spent, length(direction - at) > 0.045 { spent = nil }
         if swipe.moving || t < quietUntil || spent != nil { target = nil } // the finger is only passing, or a window has just changed under it
+        if target != nil, let lit { Web.shared.hover(lit) }
         let action = target.flatMap { target in panes.first { $0.kind == target.kind }?.look.elements[target.element].action }
         let number = target.map { $0.kind.rawValue * 1000 + (page ? 999 : $0.element) } // a page is one thing, wherever the finger is
         // On a page the finger also rests before a flick, and after one: a tap there takes a little longer.
@@ -536,7 +578,8 @@ final class World {
         guard held == nil, let pane = panes.first(where: { $0.kind.isPage }) else { letSheet(thrown: false); return false }
         let quad = pane.quad.moved(by: -here), firm = all.filter(\.firm)
         if var now = sheet {
-            if firm.count > 1 { letSheet(thrown: false); return false } // the other hand has come: now they hold the window
+            // The other hand has come, and really closes: now they hold the window. A hand at rest does not count.
+            if all.contains(where: { $0.tight && length($0.direction - now.at) > 0.15 }) { letSheet(thrown: false); openAt = t; return false }
             guard let grip = all.min(by: { length($0.direction - now.at) < length($1.direction - now.at) }), length(grip.direction - now.at) < 0.4 else {
                 let gone: Bool = open && opened(near: now.at)
                 if t - now.seen > (gone ? 0.06 : 0.3) { letSheet(thrown: true); openAt = t }
@@ -545,6 +588,7 @@ final class World {
             now.at = grip.direction
             now.seen = t
             let before = now.pull.moves
+            if !before, !grip.firm { sheet = nil; return false } // it only looked closed for a moment
             if let place = quad.reach(grip.direction), let by = now.pull.update(grip.direction, place: pane.kind.partOfPage(place), t) {
                 if !before {
                     pulls += 1
@@ -562,7 +606,8 @@ final class World {
             if now.pull.moves { aim = Pointer(direction: grip.direction, progress: 0, points: true, ready: true) }
             return now.pull.moves // until the hand moves, a finger that only looks closed may go on pressing
         }
-        guard all.count == 1, let grip = firm.first, t - openAt < 1.5, handleAt(grip.direction) == nil,
+        let presses = aim?.points == true && (aim?.progress ?? 0) > 0.2 // a button is being pressed: be quite sure
+        guard firm.count == 1, let grip = firm.first, closedTimes >= (presses ? 4 : 1), t - openAt < 1.5, handleAt(grip.direction) == nil,
               let front = nearFirst.first(where: { panes[$0].quad.moved(by: -here).hit(grip.direction) != nil }), panes[front].kind == pane.kind,
               let place = quad.hit(grip.direction).flatMap({ pane.kind.onPage($0) }) else { return false }
         sheet = (Pull(grip.direction, at: place), grip.direction, t)
@@ -581,12 +626,14 @@ final class World {
     }
 
     private var pullsPage: Bool { sheet?.pull.moves == true }
+    private var pulledAt = -Double.infinity
 
     /// A flick over a page scrolls it.
     private func flick(_ direction: Vec3, _ head: Pose, _ t: Double, onPage: Bool) {
         // Hands move quickly while you write, too.
         // A swipe that nobody goes on with would keep every button from being pressed.
-        guard !isOpen(.keyboard), let pane = panes.first(where: { $0.kind.isPage }) else { swipe = Swipe(); return }
+        // The hand that goes back for the next pull is no swipe either.
+        guard !isOpen(.keyboard), t - pulledAt > 1, let pane = panes.first(where: { $0.kind.isPage }) else { swipe = Swipe(); return }
         guard !isOpen(.call) || panes.first(where: { $0.kind == .call })?.quad.moved(by: -here).hit(direction) == nil else { swipe = Swipe(); return }
         let right = normalize(pane.quad.right), up = -normalize(pane.quad.down), seen = head.turn.inverse.act(direction)
         let place = Vec2(dot(direction, right), dot(direction, up)), view = Vec2(seen.x, seen.y) / max(0.2, -seen.z)
@@ -610,7 +657,7 @@ final class World {
 
     /// While the paint box is open, closed fingers are the pen (or the hand, or the rubber). True while they are busy with it.
     private func paint(_ all: [Grip], _ open: Bool, _ t: Double) -> Bool {
-        guard isOpen(.paint), held == nil else { if pen != nil { putDown(opened: false) }; return false }
+        guard isOpen(.paint), held == nil, !pullsPage else { if pen != nil { putDown(opened: false) }; return false }
         if var now = pen {
             guard let grip = all.min(by: { length($0.direction - now.direction) < length($1.direction - now.direction) }), length(grip.direction - now.direction) < 0.5 else {
                 let gone: Bool = open && opened(near: now.direction)
@@ -861,9 +908,12 @@ final class World {
     private func handleAt(_ direction: Vec3, within: Float = 0.13) -> Int? {
         var best: (index: Int, off: Float)?
         for index in nearFirst where panes[index].kind != .keyboard {
-            for dot in panes[index].quad.moved(by: -here).handles {
+            let quad = panes[index].quad.moved(by: -here)
+            // On the page itself closed fingers pull the page: there only the dot itself takes the window.
+            let most: Float = panes[index].kind.isPage && quad.hit(direction) != nil ? min(within, 0.05) : within
+            for dot in quad.handles {
                 let off = length(normalize(dot) - direction)
-                if off < (best?.off ?? within) { best = (index, off) }
+                if off < (best?.off ?? most) { best = (index, off) }
             }
         }
         return best?.index
@@ -1263,7 +1313,9 @@ final class World {
             calls += 1
             misses = 0
             reply("Да, я тут", waiting: true)
+        case .puzzled where Talker.shared.works: think(asked)
         case .puzzled:
+            if !asked.isEmpty { teach("hintTalk", 2, "Чтобы болтать со мной, добавь бесплатный ключ на первом экране", 6) }
             riddles = Array((riddles + [asked]).suffix(4))
             misses += 1
             if misses > 1 { misses = 0; ear.sleep(); tell("Не поняла: \(asked)", 4) } else { reply("Не поняла, повтори", waiting: true) }
@@ -1280,6 +1332,27 @@ final class World {
                 fulfil(wish, CACurrentMediaTime())
             }
             lookAt = 0
+        }
+    }
+
+    /// No order: just talk. The free AI answers, and may arrange the windows, too.
+    private func think(_ asked: String) {
+        guard !asked.isEmpty else { return }
+        misses = 0
+        let words = raw.split(separator: " ").suffix(asked.split(separator: " ").count).joined(separator: " ") // with its capitals and signs
+        let question = Words.split(words).joined(separator: " ") == asked ? words : asked
+        let open = panes.filter { ![.voice, .menu, .keyboard].contains($0.kind) }.map { $0.kind.isPage ? Web.shared.site.title : "окно \($0.kind)" }.joined(separator: ", ")
+        tell("Думаю…", 14)
+        ear.wake(CACurrentMediaTime())
+        Talker.shared.ask(question, open: open, clock: Self.clock.string(from: Date())) { [weak self] says, order, worked in
+            guard let self else { return }
+            let wishes = Words.wishes(Words.split(order)).filter(Mind.allows)
+            if !says.isEmpty { self.reply(says, waiting: worked && wishes.isEmpty); self.tell(says, max(4, Double(says.count) * 0.09)) }
+            guard worked else { return }
+            self.here = self.pose(at: CACurrentMediaTime()).place
+            for wish in wishes.prefix(3) { self.fulfil(wish, CACurrentMediaTime()) }
+            if !wishes.isEmpty, !says.isEmpty { self.tell(says, max(4, Double(says.count) * 0.09)) }
+            self.lookAt = 0
         }
     }
 
@@ -1350,11 +1423,57 @@ final class World {
             if next == 2, !hasLidar { setNight(1); reply("Лидара нет, делаю ярче") } else { setNight(next); tell("Ночь: \(nightMode.title)") }
         case .play(let on):
             if !on, timer.ringing { stopTimer(); timer.left = 300; return }
+            if !on { Web.shared.flow(false) }
             page { Web.shared.play(on); tell(on ? "Играет" : "Пауза") }
         case .skip(let seconds): page { Web.shared.skip(seconds); tell(seconds < 0 ? "Назад на \(Words.spoken(-seconds))" : "Вперёд на \(Words.spoken(seconds))") }
         case .scroll(let down): page { Web.shared.run(down ? .down : .up) }
         case .back: page { Web.shared.run(.back) }
-        case .pick(let number): page { Web.shared.pick(number); tell("Включаю номер \(number)") }
+        case .pick(let number):
+            page {
+                if Web.shared.marked { Web.shared.press(number: number) { [weak self] in self?.pressed($0) }; return }
+                Web.shared.pick(number) { [weak self] found in
+                    if found { self?.tell("Включаю номер \(number)") } else { self?.reply("Не нашла. Скажи «покажи номера»", waiting: true) }
+                }
+            }
+        case .tap(let text):
+            if pressOwn(text, t) { return }
+            page { Web.shared.press(words: text) { [weak self] in self?.pressed($0) } }
+        case .marks(let on):
+            page {
+                guard on else { Web.shared.marks(false); tell("Убрала номера"); return }
+                Web.shared.marks(true) { [weak self] count in
+                    guard count > 0 else { self?.reply("Здесь нечего нажимать"); return }
+                    self?.tell("Скажи номер, например «пять»", 5)
+                    self?.ear.wake(CACurrentMediaTime()) // without her name
+                }
+            }
+        case .flow(let on):
+            page {
+                guard on else { Web.shared.flow(false); tell("Больше не листаю"); return }
+                Web.shared.flow(true) { [weak self] what in
+                    if what.isEmpty { self?.reply("Здесь нечего листать") } else { self?.tell(what == "films" ? "Видео кончится, включу следующее" : "Листаю медленно. Хватит: «Байра, стоп»", 5) }
+                }
+            }
+        case .like: page { Web.shared.like { [weak self] in if $0 == nil { self?.reply("Не вижу лайка на странице") } else { self?.tell("Нажала лайк") } } }
+        case .erase(let all):
+            if isOpen(.chat), field == nil {
+                draft.removeLast(all ? draft.count : draft.lastWord)
+                tell(all ? "Стёрла всё" : "Стёрла слово")
+                return
+            }
+            page { Web.shared.wipe(all: all) { [weak self] in if $0 { self?.tell(all ? "Стёрла всё" : "Стёрла слово") } else { self?.reply("Сначала нажми на поле с текстом") } } }
+        case .enter:
+            if isOpen(.chat), field == nil { if draft.isEmpty { reply("Нечего отправлять") } else { sendDraft() }; return }
+            page { Web.shared.enter(); tell("Ввод") }
+        case .mute(let on): page { Web.shared.mute(on); tell(on ? "Без звука" : "Со звуком") }
+        case .power(let spare):
+            if spare { spares = true }
+            let heat = ["", ", чуть тёплый", ", горячий", ", очень горячий"][min(3, ProcessInfo.processInfo.thermalState.rawValue)]
+            let level = UIDevice.current.batteryLevel
+            reply(spare ? "Берегу заряд" : level < 0 ? "Не знаю" : "Заряд \(Int((level * 100).rounded()))%" + heat)
+        case .fullPower:
+            spares = false
+            tell("Снова в полную силу")
         case .find(let text, let thing):
             guard let site = thing.site else { return }
             if Web.shared.site != site || !isOpen(site.kind) { show(site.kind, site) } // one that hangs on the wall stays there
@@ -1401,7 +1520,17 @@ final class World {
             if !plays { run(.shoot, on: .game, ahead, t) }
             tell("Огонь!")
         case .time: reply("Сейчас \(Self.clock.string(from: Date()))")
-        case .help: reply("Скажи: открой ютуб, включи кино, ближе, на стену или таймер на пять минут"); tell("Открой ютуб · Включи кино · Ближе · На стену", 7)
+        case .help:
+            if field != nil, isOpen(.keyboard) {
+                reply("Скажи: напиши привет, сотри слово, сотри всё или ввод")
+                tell("Напиши … · Сотри слово · Сотри всё · Ввод", 7)
+            } else if panes.contains(where: { $0.kind.isPage }) {
+                reply("Скажи: покажи номера, нажми войти, листай сама, лайк, пауза или найди и что найти")
+                tell("Покажи номера · Нажми войти · Листай сама · Лайк · Найди …", 8)
+            } else {
+                reply("Скажи: открой ютуб, включи кино, ближе, на стену или таймер на пять минут")
+                tell("Открой ютуб · Включи кино · Ближе · На стену", 7)
+            }
         case .phone(let words):
             if let (friend, _) = messenger.book.addressed(words) { chatWith = friend.id }
             guard let friend = callee else { reply("Сначала добавь друга на первом экране приложения"); return }
@@ -1415,7 +1544,10 @@ final class World {
             guard friend != nil else { reply("Сначала добавь друга на первом экране приложения"); return }
             snap = nil
             social(.snap, t)
-        case .send: if draft.isEmpty { reply("Нечего отправлять") } else { sendDraft() }
+        case .send:
+            if !draft.isEmpty { sendDraft() }
+            else if panes.contains(where: { $0.kind.isPage }), !isOpen(.chat) { Web.shared.press(words: "отправить") { [weak self] in self?.pressed($0) } }
+            else { reply("Нечего отправлять") }
         case .read:
             let news = messenger.book.friends.filter { messenger.book.unread($0.id) > 0 }
             guard let friend = news.first else { reply("Новых сообщений нет"); return }
@@ -1425,8 +1557,49 @@ final class World {
             reply("\(friend.name) пишет: " + texts.joined(separator: ". "))
             tell("\(friend.name): " + texts.joined(separator: " · "), 9)
         case .thanks: reply("Пожалуйста")
-        case .quiet: reply("Хорошо. Понадоблюсь, позови")
+        case .quiet: Talker.shared.hush(); reply("Хорошо. Понадоблюсь, позови")
         }
+    }
+
+    private func pressed(_ what: String?) {
+        guard let what else { reply("Не нашла. Скажи «покажи номера»", waiting: true); return }
+        Sounds.press()
+        tell(what.isEmpty ? "Нажала" : "Нажала: \(what)")
+    }
+
+    /// A button of our own windows by its name: «нажми рисовать».
+    private func pressOwn(_ text: String, _ t: Double) -> Bool {
+        let wanted = Words.split(text)
+        guard !wanted.isEmpty else { return false }
+        for pane in panes where pane.kind != .keyboard && pane.kind != .voice {
+            guard let one = pane.look.elements.first(where: { !$0.hidden && $0.works && Words.split($0.title) == wanted }) else { continue }
+            run(one.action, on: pane.kind, normalize(pane.quad.centre - here), t)
+            tell("Нажала: \(one.title)")
+            return true
+        }
+        return false
+    }
+
+    /// Under the goggles nobody sees the battery, and a hot phone darkens by itself.
+    private func mind(_ now: Double) {
+        guard now - powerAt > 20 else { return }
+        powerAt = now
+        let device = UIDevice.current, level = device.batteryLevel
+        if device.batteryState != .unplugged { powerTold = 1 }
+        else if level >= 0, let mark = [Float(0.1), 0.2].first(where: { level <= $0 }), mark < powerTold {
+            powerTold = mark
+            Sounds.finish()
+            tell("Осталось \(Int((level * 100).rounded()))% заряда" + (spares ? "" : ". Скажи «Байра, береги батарею»"), 6)
+        }
+        let heat = ProcessInfo.processInfo.thermalState
+        if heat == .critical, !heatTold { heatTold = true; tell("Телефон очень горячий. Сними очки на пару минут", 7) }
+        if heat == .nominal || heat == .fair { heatTold = false }
+    }
+
+    /// For the menu.
+    private var charge: String {
+        let level = UIDevice.current.batteryLevel
+        return level < 0 ? "" : "\(Int((level * 100).rounded()))%"
     }
 
     private func keepBest() { UserDefaults.standard.set(gallery.best, forKey: "best") }
@@ -1711,6 +1884,7 @@ final class World {
         if talk == .incoming || talk == .out, now - ringAt > (talk == .out ? 4 : 2.5) { ringAt = now; if talk == .out { Sounds.touch() } else { Sounds.finish() } }
         if isOpen(.chat), let friend, older == 0, messenger.book.unread(friend.id) > 0 { messenger.seen(friend.id) }
         listen(now)
+        mind(now)
         if now - fieldAt > 0.7, isOpen(.keyboard), !toChat { fieldAt = now; Web.shared.askField() } // the page may change it, too
         guard now - lookAt > 0.1 else { return } // clocks and words do not need every picture
         lookAt = now
@@ -1803,6 +1977,7 @@ final class World {
         case .menu:
             look.lines = [
                 Line(text: "VR Vision", box: CGRect(x: 56, y: 34, width: 600, height: 80), size: 58, bold: true),
+                Line(text: charge, box: CGRect(x: 910, y: 50, width: 120, height: 54), size: 36, alpha: 0.75),
                 Line(text: Self.clock.string(from: Date()), box: CGRect(x: 1040, y: 34, width: 200, height: 80), size: 58, bold: true),
                 Line(text: voice.runs ? "Скажи «Байра, открой ютуб» или наведи палец на кнопку и держи" : "Кнопка: наведи палец и держи. Окно: возьми щипком за точки сбоку", box: CGRect(x: 36, y: 706, width: 1208, height: 46), size: 34, alpha: 0.9, centred: true),
             ]
@@ -2085,6 +2260,13 @@ final class World {
                 run(.site(.instagram), on: .menu, Vec3(0, 0, -1), 0)
                 Web.shared.view.loadHTMLString("<meta name=viewport content='width=device-width'><body style='margin:0;font:34px sans-serif'><script>for(let i=1;i<200;i++)document.write('<p style=\"margin:0;padding:18px;background:hsl('+i*24+' 60% 80%)\">Строка '+i+'</p>')</script>", baseURL: nil)
             }
+            if wanted == "marks" { // numbers on everything that can be pressed, and one of them lights up under the finger
+                run(.site(.youtube), on: .menu, Vec3(0, 0, -1), 0)
+                let card = "display:inline-block;width:150px;height:84px;margin:10px;background:#456;color:#fff;font:20px sans-serif;border-radius:12px;padding:12px;text-decoration:none"
+                let cards = (1...8).map { "<a href='#\($0)' style='\(card)'>Видео \($0)</a>" }.joined()
+                Web.shared.view.loadHTMLString("<meta name=viewport content='width=device-width'><body style='margin:0;background:#f4f4f4'><input placeholder='Поиск' style='font:24px sans-serif;margin:12px;width:380px;height:44px'><button style='font:24px sans-serif;height:50px'>Войти</button><br>\(cards)", baseURL: nil)
+                DispatchQueue.main.asyncAfter(deadline: .now() + 3.5) { [self] in fulfil(.marks(true), CACurrentMediaTime()) }
+            }
             if wanted == "paint" { // a spiral, a wave and a box, then all of it falls
                 open(.paint)
                 let at = Vec3(0, 0, -0.9)
@@ -2220,6 +2402,8 @@ final class World {
         if nightMode != .auto { lines.append("Ночь: \(nightMode.title), камера меняла свет: \(switches)") }
         lines.append("Нагрев: \(["нет", "слабый", "сильный", "опасный"][min(3, ProcessInfo.processInfo.thermalState.rawValue)]), экран \(UIScreen.main.maximumFramesPerSecond) Гц")
         lines.append("Датчик движения: \(motion.works ? "работает" : "молчит")")
+        lines.append("Экономия: пропущено одинаковых кадров \(percent(spared, drawn)), ступень \(heat) из 3")
+        lines.append(String(format: "Кадр доходит до глаз за %.0f мс", delay * 1000))
         lines.append("Экран: \(Int(Double(drawn) / seconds)) к/с, опоздало: \(percent(late, drawn)), рука: \(Int(handTime * 1000)) мс, проба: \(Int(seconds)) с")
         return lines.joined(separator: "\n")
     }

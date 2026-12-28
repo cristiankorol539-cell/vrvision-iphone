@@ -8,6 +8,7 @@ final class Motion {
     private let lock = NSLock()
     private var track = HeadTrack()
     private var attitude = Attitude()
+    private var movedAt = 0.0, sampledAt = 0.0 // when the phone was last not quite still, and the sensor's last word
 
     func start() {
         guard manager.isDeviceMotionAvailable else { return }
@@ -19,7 +20,12 @@ final class Motion {
             let q = motion.attitude.quaternion
             let turn = simd_quatf(ix: Float(q.x), iy: Float(q.y), iz: Float(q.z), r: Float(q.w))
             let gravity = Vec3(Float(motion.gravity.x), Float(motion.gravity.y), Float(motion.gravity.z))
+            let spin = motion.rotationRate, push = motion.userAcceleration
+            let turns: Double = abs(spin.x) + abs(spin.y) + abs(spin.z)
+            let shakes: Double = abs(push.x) + abs(push.y) + abs(push.z)
             self.lock.lock()
+            self.sampledAt = motion.timestamp
+            if self.movedAt == 0 || turns > 0.015 || shakes > 0.06 { self.movedAt = motion.timestamp }
             self.track.add(motion.timestamp, self.attitude.head(turn, gravity: gravity))
             self.lock.unlock()
         }
@@ -31,6 +37,13 @@ final class Motion {
         lock.lock()
         defer { lock.unlock() }
         return !track.isEmpty
+    }
+
+    /// How many seconds the phone has not moved at all, as on a table. 0 also when the sensor is silent.
+    func still(_ now: Double) -> Double {
+        lock.lock()
+        defer { lock.unlock() }
+        return now - sampledAt < 0.5 ? now - movedAt : 0
     }
 
     func head(at time: Double) -> simd_quatf {

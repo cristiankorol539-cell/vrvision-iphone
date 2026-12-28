@@ -97,6 +97,13 @@ final class Renderer: NSObject, MTKViewDelegate {
     private var spools: [Int: MTLBuffer] = [:] // the points of the finished lines
     private var checkedAt = 0.0
     private var counted = 0, slow = 0, calmUntil = 0.0 // pictures since then; how often in a row there were too few
+    private var heat = 0 // see step()
+    private var sparing = false
+    private var ahead = 1.0 / 60 // how long it takes until a picture is seen: measured, see learn()
+    private var drew = (at: 0.0, picture: 0.0, pose: Pose()) // the last picture on the screen: when, from which one of the camera, seen from where
+    private var base = Pose(), stirredAt = 0.0, rests = false // nothing has happened since then: the goggles lie on a table
+    private var dimmedAt = -1.0 // the camera's picture that is in light now
+    private var pageShown = true, callShown = true
     private let cache: CVMetalTextureCache
     private var art: [Kind: PaneArt] = [:]
     private let painter = DispatchQueue(label: "art", qos: .userInitiated, autoreleaseFrequency: .workItem)
@@ -154,6 +161,105 @@ final class Renderer: NSObject, MTKViewDelegate {
         cache = pictures
         empty = blank.current
         super.init()
+        UIDevice.current.isBatteryMonitoringEnabled = true
+    }
+
+    /// Fewer pictures by the phone's own wish, or by yours.
+    private var thrifty: Bool { world.spares || ProcessInfo.processInfo.isLowPowerModeEnabled }
+
+    /// How much has to be saved. 1: a little warm, a nearly empty battery, or somebody wants to save. 2: hot. 3: the phone is about to help itself.
+    private func step() -> Int {
+        let state = ProcessInfo.processInfo.thermalState
+        if state == .critical { return 3 }
+        if state == .serious { return 2 }
+        let phone = UIDevice.current, level = phone.batteryLevel // below 0: unknown
+        let low = level >= 0 && level < 0.2 && phone.batteryState == .unplugged
+        return state == .fair || low || thrifty ? 1 : 0
+    }
+
+    /// 120 pictures a second, but not in a phone that is already hot, and not on a table.
+    private func pace(_ view: MTKView, _ now: Double) {
+        let real = Double(counted) / max(0.1, now - checkedAt), most = UIScreen.main.maximumFramesPerSecond
+        counted = 0
+        checkedAt = now
+        heat = step()
+        world.cool(heat, rests: rests)
+        // Now 80, now 110 a second looks jerky: an even 60 is smoother. After a while it may try again.
+        if view.preferredFramesPerSecond > 60, real > 5, real < Double(view.preferredFramesPerSecond) * 0.85 { slow += 1 } else { slow = 0 }
+        if slow >= 2 { slow = 0; calmUntil = now + 90 }
+        if heat > 1 { calmUntil = max(calmUntil, now + 30) } // or it would go to and fro
+        sparing = thrifty
+        let few = rests || now < calmUntil || sparing
+        let wanted = few ? min(60, most) : most
+        if view.preferredFramesPerSecond != wanted { view.preferredFramesPerSecond = wanted; slow = 0 }
+    }
+
+    /// How long the last picture really took to the screen. Slowly, so that nothing trembles.
+    private func learn(_ delay: Double) {
+        guard delay > 0.004, delay < 0.07 else { return } // it was never shown (its time is 0 then), or something had stopped for a moment
+        ahead += (min(0.045, max(0.008, delay)) - ahead) * 0.02
+        world.delay = ahead
+    }
+
+    /// True: this picture would look like the last one, so it is left out. Nothing else saves that much.
+    /// While the head is still, the camera's own pictures are enough. As soon as it turns by a third of a dot, every picture is drawn again.
+    private func same(_ pose: Pose, _ view: MTKView, _ now: Double) -> Bool {
+        let calm = world.calm(now)
+        let swayed: Float = 2 * length((base.turn.inverse * pose.turn).imag), strayed: Float = length(pose.place - base.place)
+        if !calm || swayed > 0.003 || strayed > 0.004 { stirredAt = now; base = pose }
+        // On a table: 45 seconds without the smallest movement. A head is never that still.
+        let watched = world.casts != .nothing || world.panes.contains { $0.kind == .lumix || $0.kind == .binoculars }
+        let lies = !watched && now - stirredAt > 45 && world.motion.still(now) > 45
+        if lies != rests { rests = lies; pace(view, now) }
+
+        let limits: [Float] = [0.0004, 0.0009, 0.0013, 0.0026] // radians: a third of a dot, two thirds, one, two
+        let limit: Float = rests ? 0.0026 : limits[heat], wait: Double = rests ? 0.095 : 0.03
+        let turned: Float = 2 * length((drew.pose.turn.inverse * pose.turn).imag), went: Float = length(pose.place - drew.pose.place)
+        var changed = !calm || turned > limit || now - drew.at > wait
+        if rests || heat > 1 { changed = changed || went > limit } else { changed = changed || world.frame?.time != drew.picture }
+        guard changed else { world.spared += 1; return true }
+        drew.at = now
+        drew.pose = pose
+        return false
+    }
+
+    /// Where on the screen these points are, for each eye, with a little margin. rim: around something, seen from the head.
+    private static func parts(_ rim: [Vec3], _ shift: Float, _ layout: ViewLayout, _ wide: Int, _ tall: Int) -> [MTLScissorRect] {
+        let size = Vec2(Float(wide), Float(tall)), half = layout.stereo ? wide / 2 : wide
+        var all: [MTLScissorRect] = []
+        for eye in 0..<(layout.stereo ? 2 : 1) {
+            let map = EyeMap(layout: layout, size: size, parallax: eye == 0 ? shift : -shift)
+            let aside: Float = eye == 0 ? 0 : size.x / 2 * (1 - layout.shift)
+            var low = Vec2(repeating: .infinity), high = Vec2(repeating: -.infinity)
+            for one in rim {
+                guard let at = map.place(one) else { return [MTLScissorRect(x: 0, y: 0, width: wide, height: tall)] } // partly behind you
+                low = simd_min(low, at)
+                high = simd_max(high, at)
+            }
+            let first = half * eye, last = half * (eye + 1)
+            let left: Float = max(Float(first), low.x + aside - 12), right: Float = min(Float(last), high.x + aside + 12)
+            let top: Float = max(0, low.y - 12), bottom: Float = min(size.y, high.y + 12)
+            guard right - left >= 1, bottom - top >= 1 else { continue }
+            let x = Int(left), y = Int(top)
+            all.append(MTLScissorRect(x: x, y: y, width: min(last, Int(right) + 1) - x, height: min(tall, Int(bottom) + 1) - y))
+        }
+        return all
+    }
+
+    private static func rim(_ quad: Quad, _ back: simd_quatf) -> [Vec3] {
+        let c = quad.corners
+        return (0..<16).map { i -> Vec3 in
+            let from = c[i / 4], to = c[(i / 4 + 1) % 4], part = Float(i % 4) / 4
+            return back.act(from + (to - from) * part)
+        }
+    }
+
+    /// Around a dot. middle: x, y at z = -1.
+    private static func rim(_ middle: Vec2, _ radius: Float) -> [Vec3] {
+        (0..<8).map { i -> Vec3 in
+            let a = Float(i) * Float.pi / 4
+            return Vec3(middle.x + radius * cos(a), middle.y + radius * sin(a), -1)
+        }
     }
 
     func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {}
@@ -179,29 +285,20 @@ final class Renderer: NSObject, MTKViewDelegate {
     }
 
     func draw(in view: MTKView) {
-        // The picture will be seen one refresh later: turn it to where the head will be by then.
-        let now = CACurrentMediaTime() + 1.0 / 60
+        // The picture will be seen a moment later: turn it to where the head will be by then.
+        let began = CACurrentMediaTime(), now = began + ahead
         world.tick(now)
         counted += 1
-        if now - checkedAt > 2 { // 120 pictures a second, but not in a phone that is already hot
-            let real = Double(counted) / max(0.1, now - checkedAt), most = UIScreen.main.maximumFramesPerSecond
-            counted = 0
-            checkedAt = now
-            let hot = ProcessInfo.processInfo.thermalState.rawValue >= ProcessInfo.ThermalState.serious.rawValue
-            world.cool(hot)
-            // Now 80, now 110 a second looks jerky: an even 60 is smoother. After a while it may try again.
-            if view.preferredFramesPerSecond > 60, real < Double(view.preferredFramesPerSecond) * 0.85 { slow += 1 } else { slow = 0 }
-            if slow >= 2 { slow = 0; calmUntil = now + 90 }
-            let wanted = hot || now < calmUntil ? min(60, most) : most
-            if view.preferredFramesPerSecond != wanted { view.preferredFramesPerSecond = wanted; slow = 0 }
-        }
+        if now - checkedAt > 2 { pace(view, now) }
+        let pose = world.pose(at: now)
+        if same(pose, view, now) { return }
         guard let commands = queue.makeCommandBuffer() else { return }
         let panes = world.panes
         for pane in panes { draw(pane, commands) }
         // The web page is an ordinary view: it must move together with the picture under it.
         let withPage = panes.contains { $0.kind.hasPage }
         if let layer = view.layer as? CAMetalLayer, layer.presentsWithTransaction != withPage { layer.presentsWithTransaction = withPage }
-        let pose = world.pose(at: now), head = pose.turn, back = head.inverse
+        let head = pose.turn, back = head.inverse
         var u = Uniforms()
         var video = empty, depth = empty, closer = empty, tint = empty
         var kept: [CVMetalTexture] = []
@@ -221,6 +318,7 @@ final class Renderer: NSObject, MTKViewDelegate {
             u.video = frame.lens.numbers
             u.warp = simd_float3x3(world.pose(at: frame.time).turn.inverse * head)
             u.show.x = 1
+            drew.picture = frame.time
         }
         let seen = world.depth
         if let seen, let ready = depthTexture(seen) {
@@ -232,7 +330,8 @@ final class Renderer: NSObject, MTKViewDelegate {
             u.show.z = world.colours ? 1 : 0
         }
         let zoom = world.zoom
-        u.binoculars = SIMD4(zoom, 0.42, 0, 0)
+        let plain: Float = heat > 2 ? 2 : (heat > 1 || sparing ? 1 : 0)
+        u.binoculars = SIMD4(zoom, 0.42, 0, plain)
         if zoom > 0, let seen, let frame = world.closer, now - frame.time < 1, // a moment without a new one: better the last than another camera's
            let made = texture(of: frame.pixels), let picture = CVMetalTextureGetTexture(made) {
             kept.append(made)
@@ -264,7 +363,9 @@ final class Renderer: NSObject, MTKViewDelegate {
             u.show.w = pointer.points ? 1 : 0
         }
 
-        let beyond = u.show.x > 0 && dim(video, tint, u, commands) ? light : empty
+        // Once for every picture of the camera, not for every one on the screen.
+        if u.show.x > 0, dimmedAt != drew.picture, dim(video, tint, u, commands) { dimmedAt = drew.picture }
+        let beyond = u.show.x > 0 && dimmedAt == drew.picture ? light : empty
         guard let pass = view.currentRenderPassDescriptor, let drawable = view.currentDrawable,
               let encoder = commands.makeRenderCommandEncoder(descriptor: pass) else { commands.commit(); return }
         let marks = world.marks(now, pose)
@@ -311,6 +412,15 @@ final class Renderer: NSObject, MTKViewDelegate {
         }
         let wide = Double(view.drawableSize.width), high = Double(view.drawableSize.height)
         place(encoder, &u, wide, high)
+        let across = drawable.texture.width, along = drawable.texture.height
+        /// Only there: a window or a dot is small, and all around it nothing has to be worked out.
+        func within(_ rim: [Vec3], _ shift: Float) {
+            for part in Self.parts(rim, shift, layout, across, along) {
+                encoder.setScissorRect(part)
+                encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+            }
+            encoder.setScissorRect(MTLScissorRect(x: 0, y: 0, width: across, height: along))
+        }
 
         typealias Page = (corners: [Vec3], away: Float, opacity: Float, size: CGSize)
         var page: Page?, call: Page?
@@ -332,7 +442,7 @@ final class Renderer: NSObject, MTKViewDelegate {
             encoder.setFragmentBytes(&w, length: MemoryLayout<PaneUniforms>.stride, index: 1)
             encoder.setFragmentTexture(drawing.textures.current, index: 0)
             let ahead = quad.corners.contains { back.act($0).z < 0 } // not behind you
-            if ahead { encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3) }
+            if ahead { within(Self.rim(quad, back), parallax(away)) }
             if casts == .all, ahead { w.look.x = 0; parts.append((w, drawing.textures.current)) }
             if pane.kind.hasPage {
                 let box = pane.kind.pageBox.insetBy(dx: Kind.frame, dy: Kind.frame)
@@ -352,26 +462,44 @@ final class Renderer: NSObject, MTKViewDelegate {
                 }
             }
         }
+        strokes(near: true, encoder, &u, wide, high) // drawn closer than every window: over them
         let points = world.dots(pose, parallax)
         if !points.isEmpty {
             encoder.setRenderPipelineState(dots)
-            encoder.setFragmentBytes(points, length: points.count * MemoryLayout<SIMD4<Float>>.stride, index: 1)
-            encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+            // One by one, the last first: in the list the first lies on top.
+            for index in stride(from: points.count - 2, to: 0, by: -2) {
+                let at = points[index], one: [SIMD4<Float>] = [SIMD4<Float>(1, 0, 0, 0), at, points[index + 1]]
+                encoder.setFragmentBytes(one, length: one.count * MemoryLayout<SIMD4<Float>>.stride, index: 1)
+                within(Self.rim(Vec2(at.x, at.y), at.z * 2.1), at.w)
+            }
         }
         let onKey = world.glow.map { $0.kind == .keyboard && $0.lit > 0.4 } ?? false // the dot would cover the letter
         if u.cursor.w > 0, !world.onlyTips, !onKey {
             encoder.setRenderPipelineState(cursor)
-            encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+            within(Self.rim(Vec2(u.cursor.x, u.cursor.y), 0.085), u.optics.y)
         }
         encoder.endEncoding()
 
         func lay() {
             let tip = pointer.map { back.act($0.direction) }, full = pointer?.progress ?? 0, ready = pointer?.ready ?? false
             let callFirst = (call?.away ?? .infinity) < (page?.away ?? .infinity)
-            stage.show(page?.corners, of: page?.size, EyeMap(layout: layout, size: size, parallax: page.map { parallax($0.away) } ?? 0), opacity: page?.opacity ?? 0, finger: tip, progress: full, ready: ready, inFront: !callFirst)
-            friend.show(call?.corners, of: call?.size, EyeMap(layout: layout, size: size, parallax: call.map { parallax($0.away) } ?? 0), opacity: call?.opacity ?? 0, finger: tip, progress: full, ready: false, inFront: callFirst)
+            // What is hidden already need not be hidden again for every picture.
+            if page != nil || pageShown {
+                stage.show(page?.corners, of: page?.size, EyeMap(layout: layout, size: size, parallax: page.map { parallax($0.away) } ?? 0), opacity: page?.opacity ?? 0, finger: tip, progress: full, ready: ready, inFront: !callFirst)
+            }
+            if call != nil || callShown {
+                friend.show(call?.corners, of: call?.size, EyeMap(layout: layout, size: size, parallax: call.map { parallax($0.away) } ?? 0), opacity: call?.opacity ?? 0, finger: tip, progress: full, ready: false, inFront: callFirst)
+            }
+            pageShown = page != nil
+            callShown = call != nil
         }
 
+        #if !targetEnvironment(simulator)
+        drawable.addPresentedHandler { [weak self] shown in
+            let took = shown.presentedTime - began
+            DispatchQueue.main.async { self?.learn(took) }
+        }
+        #endif
         let untilDrawn = kept // the camera pictures must live until then
         commands.addCompletedHandler { _ in _ = untilDrawn }
         if withPage {
