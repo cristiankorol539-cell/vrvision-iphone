@@ -327,7 +327,7 @@ final class Renderer: NSObject, MTKViewDelegate {
             u.toDepth = seen.toDepth.rotation * simd_float3x3(world.pose(at: seen.time).turn.inverse * head)
             u.apart = SIMD4(seen.toDepth.shift, u.apart.w)
             u.show.y = 1
-            u.show.z = world.colours ? 1 : 0
+            u.show.z = world.painted ? 2 : world.colours ? 1 : 0
         }
         let zoom = world.zoom
         let plain: Float = heat > 2 ? 2 : (heat > 1 || sparing ? 1 : 0)
@@ -599,7 +599,7 @@ final class Renderer: NSObject, MTKViewDelegate {
         }
         if seen.time != depthTime {
             depthTime = seen.time
-            depthTextures?.fill(seen.map.metres, rowBytes: seen.map.width * 4)
+            depthTextures?.fill(world.shapes > 0.001 ? seen.map.filled() : seen.map.metres, rowBytes: seen.map.width * 4)
         }
         return depthTextures?.current
     }

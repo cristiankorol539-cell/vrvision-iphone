@@ -130,6 +130,7 @@ final class World {
 
     private var lowLight = LowLight()
     private var nightMode = LowLight.Mode(rawValue: UserDefaults.standard.integer(forKey: "night")) ?? .auto
+    var painted: Bool { nightMode == .paint && hasLidar }
     private(set) var shapes: Float = 0 // how much of the LiDAR's shapes, where the camera sees nothing
     var gain: Float { lowLight.gain }
 
@@ -1166,7 +1167,7 @@ final class World {
             setAround((around + 1) % (hasLidar ? 3 : 2), t) // without the depth you would not see your hands
         case .cinema: if cinema == nil { startCinema() } else { endCinema() }
         case .night:
-            setNight((nightMode.rawValue + 1) % (hasLidar ? 3 : 2))
+            setNight((nightMode.rawValue + 1) % (hasLidar ? 4 : 2))
         case .voice:
             guard Voice.allowed else { tell("Разреши микрофон: Настройки → VR Vision", 5); return }
             listens.toggle()
@@ -1420,7 +1421,7 @@ final class World {
         case .around(let next):
             if next == 2, !hasLidar { setAround(1, t); reply("Озеро работает только с лидаром") } else { setAround(next, t); tell(Self.arounds[next]) }
         case .night(let next):
-            if next == 2, !hasLidar { setNight(1); reply("Лидара нет, делаю ярче") } else { setNight(next); tell("Ночь: \(nightMode.title)") }
+            if next >= 2, !hasLidar { setNight(1); reply("Лидара нет, делаю ярче") } else { setNight(next); tell("Ночь: \(nightMode.title)") }
         case .play(let on):
             if !on, timer.ringing { stopTimer(); timer.left = 300; return }
             if !on { Web.shared.flow(false) }
@@ -1908,7 +1909,7 @@ final class World {
         lock.lock()
         lighter = lowLight.gain
         lock.unlock()
-        shapes += ((nightMode == .lidar && hasLidar ? 1 : 0) - shapes) * ease(dt, over: 0.3)
+        shapes += ((nightMode.feels && hasLidar ? 1 : 0) - shapes) * ease(dt, over: 0.3)
         // The other place fades when you walk away: you must see where you go.
         if night > 0.001 || dusk > 0.001 || around > 0 {
             let gone = around == 0 ? 0 : length(pose(at: CACurrentMediaTime()).place - aroundFrom)
@@ -1993,7 +1994,7 @@ final class World {
             ])
             row(454, 150, [
                 button(.around, "Окружение", around == 2 ? "moon.stars.fill" : "mountain.2.fill", note: Self.arounds[around], on: around > 0, colour: around > 0 ? 0x2B4C9B : 0),
-                button(.night, "Ночь", nightMode == .lidar ? "cube.transparent" : "eye.fill", note: nightMode.title, on: nightMode != .auto, colour: nightMode == .auto ? 0 : 0x1F7A4D),
+                button(.night, "Ночь", nightMode.feels ? "cube.transparent" : "eye.fill", note: nightMode.title, on: nightMode != .auto, colour: nightMode == .auto ? 0 : 0x1F7A4D),
                 button(.open(.lumix), "Lumix", "camera.fill", note: isOpen(.lumix), colour: 0x2F5D8C),
                 button(.open(.timer), "Таймер", "timer", note: timer.endAt != nil ? clockText : isOpen(.timer), colour: 0xC96A10),
                 button(.open(.settings), "Настройки", "gearshape.fill", note: isOpen(.settings), colour: 0x5C6472),
