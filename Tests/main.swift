@@ -592,7 +592,11 @@ check("somebody goes on talking: she does not wait for ever", listen(film, until
 var sketch = Sketch()
 sketch.floor = 0
 var drawnAt = 0.0
-for i in 0...90 { drawnAt += 1.0 / 30; sketch.draw(Vec3(Float(i) / 90 * 0.6, 1.2, -0.8) + Vec3(0, 0, i % 2 == 0 ? 0.004 : -0.004), drawnAt) } // a trembling hand draws a level line
+for i in 0...90 { // a trembling hand draws a level line
+    drawnAt += 1.0 / 30
+    let x: Float = Float(i) / 150, z: Float = i % 2 == 0 ? -0.796 : -0.804
+    sketch.draw(Vec3(x, 1.2, z), drawnAt)
+}
 sketch.lift(colour: 1, half: 0.005, falls: false)
 check("one line, nothing under the pen", sketch.lines.count == 1 && sketch.live.isEmpty)
 let level = sketch.lines[0]
@@ -614,7 +618,9 @@ check("it is the same after saving", other.lines.count == 1 && other.lines[0].po
 // One end is lower: it hits first, the line turns over, bounces and lies still on the floor.
 var wire = Sketch()
 wire.floor = 0
-wire.add((0...60).map { let x = Float($0) / 60; return Vec3(x * 0.5, 1 + x * 0.3, -1) }, colour: 0, half: 0.005, falls: true)
+var slope: [Vec3] = []
+for i in 0...60 { let part = Float(i) / 60; slope.append(Vec3(part * 0.5, 1 + part * 0.3, -1)) }
+wire.add(slope, colour: 0, half: 0.005, falls: true)
 var firstHit = 0.0, hardest: Float = 0, lowest: Float = 1, fallen = 0.0
 while fallen < 6, wire.lines.first?.falls == true {
     fallen += 1.0 / 60
@@ -630,7 +636,8 @@ check("it never sinks into the floor", lowest > -0.03)
 check("it comes to rest", fallen < 5 && wire.lines.count == 1)
 let flat = wire.lines[0].points.map { wire.lines[0].world($0).y }
 check("it lies on the floor", flat.max()! < 0.03 && flat.min()! > -0.003)
-check("it keeps its shape", near(length(wire.lines[0].world(wire.lines[0].points[0]) - wire.lines[0].world(wire.lines[0].points[60])), length(Vec3(0.5, 0.3, 0)), 0.002))
+let oneEnd: Vec3 = wire.lines[0].world(wire.lines[0].points[0]), otherEnd: Vec3 = wire.lines[0].world(wire.lines[0].points[60])
+check("it keeps its shape", near(length(oneEnd - otherEnd), length(Vec3(0.5, 0.3, 0)), 0.002))
 
 // Taken and thrown: it flies away in that direction.
 var thrown = Sketch()
@@ -639,7 +646,10 @@ thrown.add([Vec3(0, 1.4, -0.6), Vec3(0.05, 1.4, -0.6), Vec3(0.1, 1.4, -0.6)], co
 let eyeHere = Vec3(0, 1.6, 0)
 check("too far from the hand", !thrown.take(Vec3(0.5, 1.4, -0.6), from: eyeHere, 0))
 check("the hand takes it, even when the depth is not exact", thrown.take(Vec3(0.05, 1.42, -0.68), from: eyeHere, 0))
-for i in 1...12 { thrown.carry(Vec3(0.05, 1.42, -0.68) + Vec3(0, 0.01, -0.06) * Float(i), Double(i) / 30) }
+for i in 1...12 {
+    let part = Float(i), hand = Vec3(0.05, 1.42 + 0.01 * part, -0.68 - 0.06 * part)
+    thrown.carry(hand, Double(i) / 30)
+}
 thrown.release(falls: true)
 check("it flies as fast as the hand", thrown.lines[0].speed.z < -1.2 && thrown.lines[0].speed.z > -2.2)
 for _ in 0..<300 { thrown.update(1.0 / 60) }
