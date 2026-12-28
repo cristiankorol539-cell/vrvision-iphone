@@ -3,6 +3,7 @@ import UIKit
 /// The windows you can open.
 enum Kind: Int, CaseIterable {
     case menu, web, timer, binoculars, settings, phone, game, camera // the numbers are saved: new ones go to the end
+    case voice // what Bayra hears and answers: a line that nobody can touch
 
     var size: CGSize {
         switch self {
@@ -14,6 +15,7 @@ enum Kind: Int, CaseIterable {
         case .settings: return CGSize(width: 1280, height: 760)
         case .game: return CGSize(width: 1000, height: 560)
         case .camera: return CGSize(width: 1000, height: 500)
+        case .voice: return CGSize(width: 1000, height: 130)
         }
     }
 
@@ -46,6 +48,7 @@ enum Kind: Int, CaseIterable {
         case .binoculars: return (0.5, 0.95, 0, -24)
         case .settings: return (0.72, 0.95, 0, -4)
         case .game, .camera: return (0.5, 0.95, 0, -24)
+        case .voice: return (0.42, 0.85, 0, -23)
         }
     }
 }
@@ -56,7 +59,7 @@ enum Action: Hashable {
     case open(Kind), site(Site), close, move, wall, smaller, bigger, gather
     case addMinute(Int), resetTimer, runTimer
     case zoom(Int)
-    case speed, colours, larger, around, night, cinema
+    case speed, colours, larger, around, night, cinema, voice
     case shoot, photo, film
     case web(WebAction), touch(Int)
 
@@ -187,11 +190,14 @@ enum Panel {
             }
             return
         }
-        let textSize = min(40, box.height * 0.4)
+        var textSize = min(40, box.height * 0.4)
         let title = element.title as NSString
-        let width = title.length == 0 ? 0 : title.size(withAttributes: [.font: UIFont.systemFont(ofSize: textSize, weight: .bold)]).width
+        var width = title.length == 0 ? 0 : title.size(withAttributes: [.font: UIFont.systemFont(ofSize: textSize, weight: .bold)]).width
+        var gap: CGFloat = width > 0 && !element.symbol.isEmpty ? 14 : 0
+        // In a narrow button everything becomes a little smaller.
+        let fits = min(1, (box.width - 36) / max(1, width + gap + (element.symbol.isEmpty ? 0 : textSize)))
+        textSize *= fits; width *= fits; gap *= fits
         let picture: CGFloat = element.symbol.isEmpty ? 0 : textSize
-        let gap: CGFloat = width > 0 && picture > 0 ? 14 : 0
         var x = box.midX - (width + picture + gap) / 2
         let lift: CGFloat = element.note.isEmpty ? 0 : 16
         if picture > 0 {

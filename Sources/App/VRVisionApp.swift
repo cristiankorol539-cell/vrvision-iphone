@@ -19,7 +19,9 @@ struct StartView: View {
     @AppStorage("inRoom") private var inRoom = true
     @AppStorage("twoEyes") private var twoEyes = true
     @AppStorage("eyes") private var eyes = 63.0
+    @AppStorage("voice") private var voice = true
     @AppStorage("report") private var report = ""
+    @State private var mute = false
     @State private var running = false
     @State private var refused = false
     @State private var copied = false
@@ -61,6 +63,7 @@ struct StartView: View {
             WebPage()
         }
         .onAppear { site = Web.shared.site }
+        .onDisappear { Web.shared.pause() }
     }
 
     private var start: some View {
@@ -89,6 +92,13 @@ struct StartView: View {
                 .pickerStyle(.segmented)
                 Text(hint).font(.footnote).foregroundStyle(.secondary)
 
+                Toggle("Байра: управление голосом", isOn: $voice)
+                Text(voice ? "Скажи «Байра», услышишь «Да, я тут», и попроси: «открой ютуб», «поставь передо мной», «включи кино», «найди Кизару», «таймер на пять минут». Микрофон работает, только пока ты в очках. Речь распознаёт сам iPhone: ничего не записывается и никуда не отправляется."
+                           : "Микрофон выключен.")
+                    .font(.footnote).foregroundStyle(.secondary)
+                if voice, mute {
+                    Text("Байра не слышит: Настройки → VR Vision → включи «Микрофон» и «Распознавание речи».").font(.footnote).foregroundStyle(.orange)
+                }
                 Toggle("Два глаза (для очков)", isOn: $twoEyes)
                 Stepper("Между глазами: \(eyes.formatted(.number.precision(.fractionLength(0...1)))) мм", value: $eyes, in: 54...74, step: 0.5)
 
@@ -139,11 +149,13 @@ struct StartView: View {
 
     private func open() {
         AVCaptureDevice.requestAccess(for: .video) { allowed in
-            // Both questions now: inside the goggles nobody can press the answer.
-            Recorder.ask {
+            // All questions now: inside the goggles nobody can press the answer.
+            func begin() {
                 refused = !allowed
+                mute = voice && !Voice.allowed
                 running = allowed
             }
+            Recorder.ask { if voice { Voice.ask(begin) } else { begin() } }
         }
     }
 }

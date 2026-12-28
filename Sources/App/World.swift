@@ -46,7 +46,7 @@ final class World {
     static let sizes: [(name: String, larger: Float)] = [("Как в жизни", 1), ("Крупнее", 1.15), ("Ещё крупнее", 1.3)]
     private static let big: Set<Kind> = [.web, .phone, .settings, .binoculars, .game, .camera] // the menu moves down for them
 
-    private static let passing: Set<Kind> = [.menu, .binoculars, .game, .camera] // not worth remembering for the next time
+    private static let passing: Set<Kind> = [.menu, .binoculars, .game, .camera, .voice] // not worth remembering for the next time
 
     let settings: Settings
     let motion = Motion()
@@ -96,7 +96,7 @@ final class World {
     private var fingerAt = -Double.infinity
     private var fingerDistance: Float?
     private var wall: (point: Vec3, normal: Vec3, t: Double)?
-    private var moving: (kind: Kind, offset: simd_quatf, since: Double, stillAt: Vec3, stillFrom: Double, moved: Bool)?
+    private var moving: (kind: Kind, from: Vec3, aim: Vec3, stillAt: Vec3, stillFrom: Double, moved: Bool)?
     private var timer = Timer()
     private var zoomStep = 0
     private var speed = min(2, max(0, UserDefaults.standard.object(forKey: "speed") as? Int ?? 1))
@@ -128,6 +128,16 @@ final class World {
     private var filmFrom: Double?
     private var saving: String?
 
+    // Bayra
+    private let voice = Voice()
+    private var ear = Ear()
+    private var listens = UserDefaults.standard.object(forKey: "voice") as? Bool ?? true
+    private var attentive = false, waits = false
+    private var words = (text: "", until: -Double.infinity) // what she shows
+    private var shown = ""
+    private var calls = 0, orders = 0, misses = 0
+    private var riddles: [String] = [] // what she did not understand
+
     private var started = CACurrentMediaTime()
     private var drawn = 0, looks = 0, fingers = 0, measured = 0, pushes = 0, holds = 0
     private var closest = Float.infinity
@@ -150,9 +160,14 @@ final class World {
 
     func start() {
         started = CACurrentMediaTime()
-        // Also with the ring switch on silent: a press must be heard.
-        try? AVAudioSession.sharedInstance().setCategory(.playback, options: .mixWithOthers)
-        try? AVAudioSession.sharedInstance().setActive(true)
+        voice.onWords = { [weak self] text in self?.ear.hear(text, CACurrentMediaTime()) }
+        voice.onSpoken = { [weak self] in
+            guard let self, self.waits else { return }
+            self.waits = false
+            self.ear.wake(CACurrentMediaTime())
+        }
+        voice.onNews = { [weak self] text in self?.tell("Байра: " + text, 5) }
+        if listens, Voice.allowed { voice.start() } else { Voice.onlySound() }
         motion.start()
         gallery.best = UserDefaults.standard.integer(forKey: "best")
         recorder.onDone = { [weak self] saved in
@@ -160,6 +175,7 @@ final class World {
             if saved { self.saving = "Сохранено в «Фото»" }
             else { self.saving = Recorder.allowed ? "Не сохранилось" : "Разреши доступ: Настройки → VR Vision → Фото" }
             if !saved, self.filmFrom != nil { self.recorder.stop(); self.filmFrom = nil }
+            if let saving = self.saving, !self.isOpen(.camera) { self.tell(saving) }
             self.lookAt = 0
         }
         // Whoever answers a call takes no photo, and what was filmed so far is kept.
@@ -211,7 +227,9 @@ final class World {
         if plays { gallery.stop(); keepBest() }
         Sounds.alarm(false)
         recorder.stop()
-        if inRoom { room.save(kept, again: true) { [room] in room.stop() } }
+        voice.stop()
+        // The big screen of a film is no place to remember.
+        if inRoom { if cinema == nil { room.save(kept, again: true) { [room] in room.stop() } } else { room.stop() } }
         cameras.stop()
         motion.stop()
     }
@@ -293,7 +311,10 @@ final class World {
         let pixels = light > 2 ? darkroom.small(frame.pixels, light) ?? frame.pixels : frame.pixels
         let near = depth.flatMap { abs($0.time - frame.time) < 0.15 ? $0 : nil }
         // The head may have turned between the picture and the depth.
-        let turned = near.map { simd_float3x3(pose(at: $0.time).turn.inverse * head.turn) }
+        let turned: simd_float3x3? = near.map { near in
+            let back: simd_quatf = pose(at: near.time).turn.inverse
+            return simd_float3x3(back * head.turn)
+        }
         func measure(_ ray: Vec3) -> Float? {
             guard let near, let turned else { return nil }
             let toDepth = Rigid(rotation: near.toDepth.rotation * turned, shift: near.toDepth.shift)
@@ -302,7 +323,9 @@ final class World {
         }
         // Straight ahead of the camera, in metres.
         func metres(_ place: Vec2) -> Float? {
-            guard let near, let turned, let at = near.lens.project(near.toDepth.rotation * turned * frame.lens.ray(place)) else { return nil }
+            guard let near, let turned else { return nil }
+            let ray: Vec3 = turned * frame.lens.ray(place)
+            guard let at = near.lens.project(near.toDepth.rotation * ray) else { return nil }
             return near.map.nearest(at, radius: 1)
         }
         let found = finder.look(at: pixels, eased: true, holding: busy) { hand, aspect in
@@ -441,7 +464,7 @@ final class World {
     }
 
     private func fire(_ direction: Vec3, _ t: Double) {
-        guard !panes.contains(where: { $0.quad.moved(by: -here).hit(direction) != nil }) else { return } // that is a window
+        guard !panes.contains(where: { $0.kind != .voice && $0.quad.moved(by: -here).hit(direction) != nil }) else { return } // that is a window
         kicks += 1
         flash = (direction, CACurrentMediaTime()) // not when it was seen: that is already a moment ago
         Sounds.shot()
@@ -453,7 +476,7 @@ final class World {
 
     /// How far a target may stand in this direction. nil: a window hangs there.
     private func space(_ direction: Vec3, _ head: Pose) -> Float? {
-        if panes.contains(where: { $0.quad.moved(by: -head.place).scaled(1.2).hit(direction) != nil }) { return nil }
+        if panes.contains(where: { $0.kind != .voice && $0.quad.moved(by: -head.place).scaled(1.2).hit(direction) != nil }) { return nil }
         let ray = head.turn.inverse.act(direction)
         guard let depth, let place = depth.lens.project(ray), let metres = depth.map.nearest(place, radius: 2), metres > 0.8 else { return 2.7 }
         return metres * length(ray) / max(0.2, -ray.z)
@@ -482,7 +505,7 @@ final class World {
     }
 
     private var nearFirst: [Int] {
-        panes.indices.sorted { length(panes[$0].quad.centre - here) < length(panes[$1].quad.centre - here) }
+        panes.indices.filter { panes[$0].kind != .voice }.sorted { length(panes[$0].quad.centre - here) < length(panes[$1].quad.centre - here) }
     }
 
     /// Pointing at nothing for a moment brings the menu, wherever you are. Returns how far the ring is.
@@ -577,7 +600,7 @@ final class World {
 
     /// From now on ARKit keeps this window where it is.
     private func settle(_ index: Int) {
-        guard inRoom, panes[index].anchor == nil else { return }
+        guard inRoom, panes[index].anchor == nil, panes[index].kind != .voice else { return }
         let centre = panes[index].goal.centre
         var m = matrix_identity_float4x4
         m.columns.3 = SIMD4(centre, 1)
@@ -604,7 +627,7 @@ final class World {
         endCinema()
         letGoOfAll()
         // What was opened meanwhile was placed before the room was known.
-        for index in panes.indices { put(index, home(panes[index].kind)) }
+        for index in panes.indices where panes[index].kind != .voice { put(index, home(panes[index].kind)) }
         for one in list {
             guard let kind = Kind(rawValue: one.kind), let quad = one.quad else { continue }
             if kind.isPage { // there is only one page: the one you opened just now wins
@@ -636,7 +659,7 @@ final class World {
     private func drag(_ direction: Vec3, _ t: Double) {
         guard var m = moving, let index = panes.firstIndex(where: { $0.kind == m.kind }) else { moving = nil; return }
         let old = panes[index].goal.moved(by: -here)
-        let to = m.offset.act(direction)
+        let to = carried(m.aim, from: m.from, to: direction)
         panes[index].goal = Quad.facing(to, distance: length(old.centre), width: length(old.right), aspect: m.kind.aspect).moved(by: here)
         if length(direction - m.stillAt) > 0.045 {
             m.moved = m.moved || length(direction - m.stillAt) > 0.045
@@ -655,6 +678,7 @@ final class World {
         let index = panes.firstIndex { $0.kind == kind }
         switch action {
         case .open, .site, .close, .gather: quietUntil = t + 0.8
+        case .cinema: quietUntil = t + 1.5 // the screen grows under the resting finger
         default: break
         }
         switch action {
@@ -672,11 +696,11 @@ final class World {
             loosen(index)
             panes[index].locked = false
             let centre = normalize(panes[index].quad.centre - here)
-            moving = (kind, simd_quatf(from: direction, to: centre), t, direction, t, false)
+            moving = (kind, direction, centre, direction, t, false)
         case .wall:
             guard let index, let wall, t - wall.t < 3 else { Sounds.refuse(); return }
             let old = panes[index].goal.moved(by: -here), aim = normalize(old.centre)
-            let ahead = pose(at: t).turn.act(Vec3(0, 0, -1))
+            let ahead = pose(at: t).turn.act(Vec3(0, 1, 0)) // which way is up on the ceiling or on a table
             // Straight behind the window, or else where you look.
             let centre = Plane(point: wall.point, normal: wall.normal).away(from: here, along: aim).map { aim * $0 } ?? wall.point - here
             let quad = Quad.flat(at: centre + wall.normal * 0.02, normal: wall.normal,
@@ -685,7 +709,8 @@ final class World {
         case .smaller, .bigger:
             guard let index else { return }
             let quad = panes[index].goal, now = length(quad.right) / length(quad.centre - here)
-            let next = min(1.6, max(0.25, now * (action == .bigger ? 1.12 : 1 / 1.12)))
+            // Close to it, it may already look bigger than that: plus never makes it smaller.
+            let next = action == .bigger ? max(now, min(1.6, now * 1.12)) : min(now, max(0.25, now / 1.12))
             put(index, quad.scaled(next / now), locked: panes[index].locked)
         case .addMinute(let minutes):
             if timer.endAt != nil { timer.endAt! += Double(minutes) * 60 }
@@ -702,15 +727,15 @@ final class World {
             UserDefaults.standard.set(speed, forKey: "speed")
         case .colours: colours.toggle()
         case .around:
-            around = (around + 1) % (hasLidar ? 3 : 2) // without the depth you would not see your hands
-            aroundFrom = pose(at: t).place
-            cinema?.around = around
+            setAround((around + 1) % (hasLidar ? 3 : 2), t) // without the depth you would not see your hands
         case .cinema: if cinema == nil { startCinema() } else { endCinema() }
         case .night:
-            let next = (nightMode.rawValue + 1) % (hasLidar ? 3 : 2)
-            nightMode = LowLight.Mode(rawValue: next) ?? .auto
-            UserDefaults.standard.set(next, forKey: "night")
-            nightCamera()
+            setNight((nightMode.rawValue + 1) % (hasLidar ? 3 : 2))
+        case .voice:
+            guard Voice.allowed else { tell("Разреши микрофон: Настройки → VR Vision", 5); return }
+            listens.toggle()
+            UserDefaults.standard.set(listens, forKey: "voice")
+            if listens { voice.start() } else { voice.stop(); ear = Ear(); waits = false }
         case .shoot: if plays { gallery.stop(); keepBest() } else { play(t) }
         case .photo: photoAt = photoAt == nil ? t + 3 : nil
         case .film:
@@ -722,6 +747,195 @@ final class World {
         case .touch:
             guard let index, let place = panes[index].quad.moved(by: -here).hit(direction), let at = kind.onPage(place) else { return }
             Web.shared.touch(at)
+        }
+    }
+
+    private func setAround(_ next: Int, _ t: Double) {
+        around = next
+        aroundFrom = pose(at: t).place
+        guard cinema != nil else { return }
+        cinema!.around = next
+        if hasLidar, next != 2 { endCinema() } // the walls are back, and would hide the big screen
+    }
+
+    private func setNight(_ next: Int) {
+        nightMode = LowLight.Mode(rawValue: next) ?? .auto
+        UserDefaults.standard.set(next, forKey: "night")
+        nightCamera()
+    }
+
+    // MARK: Bayra
+
+    private func isOpen(_ kind: Kind) -> Bool { panes.contains { $0.kind == kind } }
+
+    /// Called for every picture.
+    private func listen(_ now: Double) {
+        if voice.runs {
+            voice.check(now)
+            if let event = ear.wait(now) {
+                voice.renew()
+                answer(event, now)
+            } else if ear.isLong, !ear.attentive(now) { // a film, or people talking: forget it
+                ear.clear()
+                voice.renew()
+            }
+        }
+        let called = voice.runs && ear.attentive(now)
+        if called != attentive {
+            attentive = called
+            Web.shared.hush(called)
+            if called { Sounds.touch() }
+        }
+        caption(now)
+    }
+
+    /// The line under your view: what she has heard so far, or what she answers. It follows the head, without haste.
+    private func caption(_ now: Double) {
+        let at = panes.firstIndex { $0.kind == .voice }
+        let line = attentive && !ear.said.isEmpty ? ear.said : now < words.until ? words.text : attentive ? "Слушаю…" : nil
+        guard let text = line else {
+            if let at { panes.remove(at: at) }
+            return
+        }
+        if text != shown { shown = text; lookAt = 0 }
+        let place = home(.voice), eye = pose(at: now).place
+        guard let index = at else { panes.append(Pane(.voice, place, look(.voice))); return }
+        if length(normalize(place.centre - eye) - normalize(panes[index].goal.centre - eye)) > 0.12 || length(place.centre - panes[index].goal.centre) > 0.15 { panes[index].goal = place }
+    }
+
+    private func tell(_ text: String, _ seconds: Double = 2.5) { words = (text, CACurrentMediaTime() + seconds) }
+
+    /// waiting: she listens on, without her name.
+    private func reply(_ text: String, waiting: Bool = false) {
+        tell(text)
+        guard voice.runs else { return }
+        waits = waiting
+        if waiting { ear.wake(CACurrentMediaTime()) }
+        voice.say(text)
+    }
+
+    private func answer(_ event: Ear.Event, _ now: Double) {
+        let asked = ear.lastSaid
+        switch event {
+        case .called:
+            calls += 1
+            misses = 0
+            reply("Да, я тут", waiting: true)
+        case .puzzled:
+            riddles = Array((riddles + [asked]).suffix(4))
+            misses += 1
+            if misses > 1 { misses = 0; ear.sleep(); tell("Не поняла: \(asked)", 4) } else { reply("Не поняла, повтори", waiting: true) }
+        case .wishes(let wishes):
+            orders += 1
+            misses = 0
+            Sounds.press()
+            quietUntil = max(quietUntil, now + 0.8) // windows change under a finger that points somewhere
+            here = pose(at: now).place
+            for wish in wishes { fulfil(wish, CACurrentMediaTime()) }
+            lookAt = 0
+        }
+    }
+
+    /// The window you look at. The menu only when there is nothing else.
+    private func watched(_ t: Double) -> Kind? {
+        let ahead = pose(at: t).turn.act(Vec3(0, 0, -1)), all = panes.filter { $0.kind != .voice }, others = all.filter { $0.kind != .menu }
+        func straight(_ pane: Pane) -> Float { dot(normalize(pane.quad.centre - here), ahead) }
+        return (others.isEmpty ? all : others).max { straight($0) < straight($1) }?.kind
+    }
+
+    /// Opens it, or brings it to you when it is open somewhere.
+    private func show(_ kind: Kind, _ site: Site? = nil) {
+        let there = isOpen(kind)
+        if let site, Web.shared.site != site || !there { run(.site(site), on: .menu, Vec3(0, 0, -1), CACurrentMediaTime()) } else if !there { open(kind) }
+        guard there, kind != .web || cinema == nil, let index = panes.firstIndex(where: { $0.kind == kind }) else { return }
+        put(index, home(kind, up: kind == .menu && panes.contains { Self.big.contains($0.kind) } ? -44 : nil))
+        panes[index].bornAt = CACurrentMediaTime()
+    }
+
+    private func fulfil(_ wish: Wish, _ t: Double) {
+        let ahead = Vec3(0, 0, -1)
+        func press(_ action: Action, _ times: Int = 1) {
+            guard let kind = watched(t) else { reply("Нет открытых окон"); return }
+            for _ in 0..<times { run(action, on: kind, ahead, t) }
+        }
+        func page(_ what: () -> Void) { if panes.contains(where: { $0.kind.isPage }) { what() } else { reply("Сначала открой страницу") } }
+        /// Closer or further, but as wide as it is.
+        func move(_ by: Float) {
+            guard let kind = watched(t), let index = panes.firstIndex(where: { $0.kind == kind }) else { reply("Нет открытых окон"); return }
+            let old = panes[index].goal.moved(by: -here), away = min(6, max(0.35, length(old.centre) * by))
+            put(index, Quad.facing(old.centre, distance: away, width: length(old.right), aspect: kind.aspect).moved(by: here))
+        }
+        switch wish {
+        case .open(let thing):
+            show(thing.kind, thing.site)
+            tell(thing.site.map { "Открываю \($0.title)" } ?? "Готово")
+        case .shut(let thing):
+            guard let kind = thing?.kind ?? watched(t), isOpen(kind) else { reply("Уже закрыто"); return }
+            close(kind)
+            tell("Закрыла")
+        case .shutAll:
+            for kind in panes.map(\.kind) where kind != .voice { close(kind) }
+            tell("Всё убрала. Меню: «Байра, открой меню»", 4)
+        case .gather:
+            if panes.contains(where: { $0.kind != .voice }) { gather() } else { open(.menu) }
+            tell("Всё перед тобой")
+        case .wall:
+            guard hasLidar else { reply("Стену я вижу только с лидаром"); return }
+            guard let wall, t - wall.t < 3 else { reply("Не вижу стену. Посмотри на неё"); return }
+            press(.wall)
+            tell("Повесила")
+        case .bigger: press(.bigger, 3); tell("Больше")
+        case .smaller: press(.smaller, 3); tell("Меньше")
+        case .nearer: if zoom > 0 { run(.zoom(1), on: .binoculars, ahead, t) } else { move(0.7) }; tell("Ближе")
+        case .further: if zoom > 0 { run(.zoom(-1), on: .binoculars, ahead, t) } else { move(1.4) }; tell("Дальше")
+        case .cinema(let on):
+            guard on else { endCinema(); tell("Кино выключено"); return }
+            if !isOpen(.web) { show(.web, .youtube) }
+            if cinema == nil { startCinema() }
+            tell("Приятного просмотра")
+        case .around(let next):
+            if next == 2, !hasLidar { setAround(1, t); reply("Озеро работает только с лидаром") } else { setAround(next, t); tell(Self.arounds[next]) }
+        case .night(let next):
+            if next == 2, !hasLidar { setNight(1); reply("Лидара нет, делаю ярче") } else { setNight(next); tell("Ночь: \(nightMode.title)") }
+        case .play(let on):
+            if !on, timer.ringing { stopTimer(); timer.left = 300; return }
+            page { Web.shared.play(on); tell(on ? "Играет" : "Пауза") }
+        case .skip(let seconds): page { Web.shared.skip(seconds); tell(seconds < 0 ? "Назад на \(Words.spoken(-seconds))" : "Вперёд на \(Words.spoken(seconds))") }
+        case .scroll(let down): page { Web.shared.run(down ? .down : .up) }
+        case .back: page { Web.shared.run(.back) }
+        case .pick(let number): page { Web.shared.pick(number); tell("Включаю номер \(number)") }
+        case .find(let text, let thing):
+            guard let site = thing.site else { return }
+            if Web.shared.site != site || !isOpen(site.kind) { show(site.kind, site) } // one that hangs on the wall stays there
+            tell(Web.shared.find(text, in: site) ? "Ищу: \(text)" : "Открываю \(site.title)", 4)
+        case .volume: reply("Громкость меняют кнопки на телефоне")
+        case .timer(let seconds):
+            stopTimer()
+            timer.left = Double(seconds)
+            timer.endAt = t + Double(seconds)
+            if !isOpen(.timer) { open(.timer) }
+            reply("Таймер на \(Words.spoken(seconds))")
+        case .stopTimer:
+            stopTimer()
+            timer.left = 300
+            if isOpen(.timer) { close(.timer) }
+            tell("Таймер остановлен")
+        case .photo:
+            photoAt = t + 1
+            tell("Снимаю, замри")
+        case .film(let on):
+            guard on != (filmFrom != nil) else { tell(on ? "Уже снимаю" : "Я и не снимаю"); return }
+            if on, !isOpen(.camera) { open(.camera) }
+            run(.film, on: .camera, ahead, t)
+            tell(on ? "Снимаю видео" : "Сохраняю…")
+        case .shoot:
+            if !isOpen(.game) { open(.game) }
+            if !plays { run(.shoot, on: .game, ahead, t) }
+            tell("Огонь!")
+        case .time: reply("Сейчас \(Self.clock.string(from: Date()))")
+        case .help: reply("Скажи: открой ютуб, включи кино, ближе, на стену или таймер на пять минут"); tell("Открой ютуб · Включи кино · Ближе · На стену", 7)
+        case .thanks: reply("Пожалуйста")
+        case .quiet: reply("Хорошо. Понадоблюсь, позови")
         }
     }
 
@@ -792,7 +1006,7 @@ final class World {
         endCinema()
         letGoOfAll()
         let big = panes.contains { Self.big.contains($0.kind) }
-        for index in panes.indices {
+        for index in panes.indices where panes[index].kind != .voice {
             let kind = panes[index].kind
             put(index, kind == .menu && big ? home(.menu, up: -44) : home(kind))
             panes[index].bornAt = CACurrentMediaTime()
@@ -838,6 +1052,7 @@ final class World {
         if let at = photoAt {
             if now >= at { photoAt = nil; saving = "Сохраняю…"; recorder.photo(); Sounds.picture(); lookAt = 0 }
         }
+        listen(now)
         guard now - lookAt > 0.1 else { return } // clocks and words do not need every picture
         lookAt = now
         for index in panes.indices { panes[index].look = look(panes[index].kind) }
@@ -927,7 +1142,7 @@ final class World {
             look.lines = [
                 Line(text: "VR Vision", box: CGRect(x: 56, y: 34, width: 600, height: 80), size: 58, bold: true),
                 Line(text: Self.clock.string(from: Date()), box: CGRect(x: 1040, y: 34, width: 200, height: 80), size: 58, bold: true),
-                Line(text: "Кнопка: наведи палец и держи. Окно: возьми щипком, как планшет", box: CGRect(x: 36, y: 708, width: 1208, height: 44), size: 29, alpha: 0.85, centred: true),
+                Line(text: voice.runs ? "Скажи «Байра, открой ютуб» или наведи палец на кнопку и держи" : "Кнопка: наведи палец и держи. Окно: возьми щипком, как планшет", box: CGRect(x: 36, y: 708, width: 1208, height: 44), size: 29, alpha: 0.85, centred: true),
             ]
             row(122, 150, Site.allCases.map { tile($0) })
             row(288, 150, [
@@ -995,8 +1210,12 @@ final class World {
             row(140, 190, [
                 button(.speed, "Нажатие", "hand.point.up.left.fill", note: Self.speeds[speed].name),
                 button(.larger, "Картинка", "plus.magnifyingglass", note: inRoom ? Self.sizes[self.size].name : "Только в комнате", works: inRoom),
-                button(.colours, "Цвета глубины", "cube.transparent", note: hasLidar ? (colours ? "Включены" : "Выключены") : "Нужен лидар", on: colours, works: hasLidar),
+                button(.voice, "Байра", "waveform", note: !Voice.allowed ? "Нет доступа" : listens ? "Слушает" : "Выключена", on: voice.runs),
+                button(.colours, "Глубина", "cube.transparent", note: hasLidar ? (colours ? "Включены" : "Выключены") : "Нужен лидар", on: colours, works: hasLidar),
             ])
+        case .voice:
+            let text = shown.count > 46 ? "…" + shown.suffix(45) : shown
+            look.lines = [Line(text: text, box: CGRect(x: 20, y: 38, width: 960, height: 60), size: 40, bold: true, centred: true)]
         case .web, .phone:
             let box = kind.pageBox, cells = kind.cells
             let cell = CGSize(width: box.width / CGFloat(cells.columns), height: box.height / CGFloat(cells.rows))
@@ -1015,7 +1234,7 @@ final class World {
                 }
             }
         }
-        if kind != .menu { look.elements += Panel.bar(kind, hasWall: hasLidar, moving: moving?.kind == kind) }
+        if kind != .menu, kind != .voice { look.elements += Panel.bar(kind, hasWall: hasLidar, moving: moving?.kind == kind) }
         look.held = held?.kind == kind || moving?.kind == kind
         look.locked = panes.first { $0.kind == kind }?.locked ?? false
         return look
@@ -1039,6 +1258,7 @@ final class World {
         if let wall, CACurrentMediaTime() - wall.t < 1.5 { lines[0] += String(format: " · стена: %.1f м", length(wall.point - here)) }
         lines.append(inRoom ? "Комната: \(room.state)" : "\(plan?.rawValue ?? "нет камеры") · \(planNotes)")
         if gain > 1.2 { lines[1] += String(format: " · темно, светлее в %.1f раза", gain) }
+        if listens { lines.append("Байра: \(voice.state) · \(voice.levels)") }
         lines.append("Листать: задержи палец на странице и смахни. Потерял меню: укажи в пустое место и подержи")
         return lines.joined(separator: "\n")
     }
@@ -1054,6 +1274,7 @@ final class World {
             if ["page", "cinema"].contains(wanted) {
                 Web.shared.view.loadHTMLString("<body style='margin:0;background:#063;color:#fff;font:40px sans-serif'><div style='position:absolute;inset:0;border:14px solid #fc0'></div><p style='text-align:center;margin-top:150px'>PAGE <span id=n>0</span></p><script>setInterval(()=>n.textContent++,100)</script>", baseURL: nil)
             }
+            if wanted == "voice" { fulfil(.find("рик и морти", .youtube), CACurrentMediaTime()); words.until += 60 }
             if wanted == "sky" { around = 2 }
             if wanted == "cinema" { startCinema(); around = 2 }
             if wanted == "game" { play(CACurrentMediaTime()) }
@@ -1061,7 +1282,7 @@ final class World {
             let from = CACurrentMediaTime()
             Foundation.Timer.scheduledTimer(withTimeInterval: 1.0 / 30, repeats: true) { [self] _ in
                 let t = CACurrentMediaTime() - from
-                guard let pane = panes.last else { return }
+                guard let pane = panes.last(where: { $0.kind != .voice }) else { return }
                 if wanted == "game" { // a good shot and a bad one in turn
                     let now = CACurrentMediaTime()
                     wall = (Vec3(0, 0, -3), Vec3(0, 0, 1), now)
@@ -1071,13 +1292,14 @@ final class World {
                     if now - flash.t > 0.9 { fire(misses ? normalize(way + Vec3(0.12, 0.16, 0)) : way, now); misses.toggle() }
                     return
                 }
+                if ["cinema", "voice"].contains(wanted) { return } // a finger resting on "Кино" would end the film
                 if wanted == "walk" { // half a metre to the side: the windows must stay where they are
                     lock.lock()
                     latestPose = (0, Pose(place: Vec3(Float(min(0.5, t * 0.2)), 0, 0)))
                     lock.unlock()
                     return
                 }
-                if wanted == "menu", let target = panes.last?.look.elements[safe: 1]?.box { // rests on a button
+                if wanted == "menu", let target = pane.look.elements[safe: 1]?.box { // rests on a button
                     let x = Float(target.midX / pane.kind.size.width), y = Float(target.midY / pane.kind.size.height)
                     handle(CACurrentMediaTime(), tip: normalize(pane.quad.corner + pane.quad.right * x + pane.quad.down * y), points: t.truncatingRemainder(dividingBy: 1) < 0.55, distance: nil, took: 0)
                     return
@@ -1108,10 +1330,38 @@ final class World {
         ]
         if closest.isFinite { lines.append(String(format: "Расстояние: от %.0f до %.0f см", closest * 100, furthest * 100)) }
         lines.append("Нажатий тычком: \(pushes), удержанием: \(holds), свайпов: \(swipes), выстрелов: \(kicks), чужих рук отсеяно: \(strangers)")
+        if listens {
+            lines.append("Байра: \(voice.state), \(voice.levels), звали \(calls), выполнила \(orders)")
+            if !riddles.isEmpty { lines.append("Не поняла: " + riddles.map { "«\($0)»" }.joined(separator: ", ")) }
+        }
         lines.append("Нагрев: \(["нет", "слабый", "сильный", "опасный"][min(3, ProcessInfo.processInfo.thermalState.rawValue)]), экран \(UIScreen.main.maximumFramesPerSecond) Гц")
         lines.append("Датчик движения: \(motion.works ? "работает" : "молчит")")
         lines.append("Экран: \(Int(Double(drawn) / seconds)) к/с, рука: \(Int(handTime * 1000)) мс, проба: \(Int(seconds)) с")
         return lines.joined(separator: "\n")
+    }
+}
+
+private extension Thing {
+    var site: Site? {
+        switch self {
+        case .youtube: return .youtube
+        case .tiktok: return .tiktok
+        case .instagram: return .instagram
+        case .telegram: return .telegram
+        default: return nil
+        }
+    }
+
+    var kind: Kind {
+        switch self {
+        case .menu: return .menu
+        case .game: return .game
+        case .camera: return .camera
+        case .binoculars: return .binoculars
+        case .timer: return .timer
+        case .settings: return .settings
+        case .youtube, .tiktok, .instagram, .telegram: return site?.kind ?? .web
+        }
     }
 }
 

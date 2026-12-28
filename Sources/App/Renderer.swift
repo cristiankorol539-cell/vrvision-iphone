@@ -195,7 +195,7 @@ final class Renderer: NSObject, MTKViewDelegate {
         let windows = panes.map { (kind: $0.kind, bornAt: $0.bornAt, quad: $0.quad.moved(by: -pose.place), world: $0.quad) }
             .sorted { length($0.quad.centre) > length($1.quad.centre) }
         // The dot lies on the window it points to.
-        let touched = pointer.flatMap { p in windows.last { $0.quad.hit(p.direction) != nil } } ?? windows.last
+        let touched = pointer.flatMap { p in windows.last { $0.kind != .voice && $0.quad.hit(p.direction) != nil } } ?? windows.last { $0.kind != .voice }
         let plays = world.plays
         u.optics = SIMD4(layout.lens, parallax(plays ? 2 : touched.map { length($0.quad.centre) } ?? 1), layout.stereo ? settings.eyes / 2000 : 0, plays ? 1 : 0)
         u.sky = simd_float3x3(head)
@@ -250,7 +250,7 @@ final class Renderer: NSObject, MTKViewDelegate {
                 let c: Vec3 = quad.corner + quad.right * left + quad.down * top
                 let r: Vec3 = quad.right * wide, d: Vec3 = quad.down * high
                 // The page lies over everything, so it steps back behind a wall or a closer window.
-                let covered = world.hidden(pane.world, pose) || windows.contains { !$0.kind.isPage && length($0.quad.centre) < away && quad.hit($0.quad.centre) != nil }
+                let covered = world.hidden(pane.world, pose) || windows.contains { !$0.kind.isPage && $0.kind != .voice && length($0.quad.centre) < away && quad.hit($0.quad.centre) != nil }
                 if !covered { page = ([c, c + r, c + r + d, c + d].map { back.act($0) }, away, soft, pane.kind.page) }
             }
         }

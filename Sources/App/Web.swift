@@ -26,6 +26,7 @@ final class Web: NSObject, WKNavigationDelegate, WKUIDelegate {
     let view: WKWebView
     private(set) var site = Site(rawValue: UserDefaults.standard.integer(forKey: "site")) ?? .youtube
     private var left: [Site: URL] = [:] // where you were
+    private var diedAt = -Double.infinity
 
     private override init() {
         let setup = WKWebViewConfiguration()
@@ -44,17 +45,59 @@ final class Web: NSObject, WKNavigationDelegate, WKUIDelegate {
         view.scrollView.contentInsetAdjustmentBehavior = .never
     }
 
-    func wake() { if view.url == nil { view.load(URLRequest(url: left[site] ?? site.home)) } }
+    func wake() {
+        resume()
+        if view.url == nil { view.load(URLRequest(url: left[site] ?? site.home)) }
+    }
+
+    private func resume() { view.setAllMediaPlaybackSuspended(false, completionHandler: nil) }
 
     func go(_ wanted: Site) {
         guard wanted != site else { wake(); return }
         if let now = view.url, now.host?.hasSuffix(site.host) == true { left[site] = now }
         site = wanted
         UserDefaults.standard.set(wanted.rawValue, forKey: "site")
+        resume()
         view.load(URLRequest(url: left[wanted] ?? wanted.home))
     }
 
-    func pause() { script("document.querySelectorAll('video').forEach(v => v.pause())") }
+    /// Also a film that would only begin after this moment.
+    func pause() { view.setAllMediaPlaybackSuspended(true, completionHandler: nil) }
+
+    // MARK: By voice
+
+    func play(_ on: Bool) { script("(function(){var v=\(PageScript.film); if(v){ \(on ? "v.muted=false; v.play()" : "v.pause()") }})()") }
+    func skip(_ seconds: Int) { script("(function(){var v=\(PageScript.film); if(v) v.currentTime+=\(seconds)})()") }
+
+    /// No sound while somebody talks to Bayra: she would hear the film too.
+    func hush(_ on: Bool) {
+        script("document.querySelectorAll('video').forEach(v => { if (\(on)) { if (!v.muted && !v.paused) { v.muted = true; v.__hushed = true } } else if (v.__hushed) { v.muted = false; v.__hushed = false } })")
+    }
+
+    /// False: this site cannot be searched from outside.
+    func find(_ text: String, in wanted: Site) -> Bool {
+        let start = ["https://m.youtube.com/results?search_query=", "https://www.tiktok.com/search?q=", "https://www.instagram.com/explore/search/keyword/?q=", ""][wanted.rawValue]
+        let plain = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789")
+        guard !start.isEmpty, let words = text.addingPercentEncoding(withAllowedCharacters: plain), let url = URL(string: start + words) else { return false }
+        if wanted != site { go(wanted) }
+        resume()
+        view.load(URLRequest(url: url))
+        return true
+    }
+
+    /// The first, second, third film in the list.
+    func pick(_ number: Int) {
+        script("""
+        (function(n){
+          var seen={}, list=[];
+          document.querySelectorAll('a[href*="/watch?"],a[href*="/shorts/"],a[href*="/video/"]').forEach(function(a){
+            var b=a.getBoundingClientRect(), id=a.href.split('&')[0];
+            if(b.width>40&&b.height>20&&b.bottom>0&&!seen[id]){ seen[id]=1; list.push(a); }
+          });
+          if(list[n-1]) list[n-1].click();
+        })(\(number))
+        """)
+    }
 
     func run(_ action: WebAction) {
         let middle = Vec2(0.5, 0.5)
@@ -64,7 +107,7 @@ final class Web: NSObject, WKNavigationDelegate, WKUIDelegate {
         case .on10: script("(function(){var v=\(PageScript.film); if(v) v.currentTime+=10})()")
         case .up: swipe(.down, at: middle)
         case .down: swipe(.up, at: middle)
-        case .back: if view.canGoBack { view.goBack() }
+        case .back: if view.backForwardList.backItem?.url.host?.hasSuffix(site.host) == true { view.goBack() } // not into another site
         case .home: view.load(URLRequest(url: site.home))
         }
     }
@@ -105,14 +148,23 @@ final class Web: NSObject, WKNavigationDelegate, WKUIDelegate {
     /// Links that want a new window open in the same one.
     func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration,
                  for navigationAction: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? {
-        webView.load(navigationAction.request)
+        if ["http", "https"].contains(navigationAction.request.url?.scheme ?? "") { webView.load(navigationAction.request) }
         return nil
     }
 
     /// Pages like to call their own app: stay here.
     func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction) async -> WKNavigationActionPolicy {
         let scheme = navigationAction.request.url?.scheme ?? ""
-        return ["http", "https", "about", "blob", "data"].contains(scheme) ? .allow : .cancel
+        // This value is not in Apple's papers: allowed, but only here and not in the site's own app.
+        let stay = WKNavigationActionPolicy(rawValue: WKNavigationActionPolicy.allow.rawValue + 2) ?? .allow
+        return ["http", "https", "about", "blob", "data"].contains(scheme) ? stay : .cancel
+    }
+
+    /// The page's own process has died: a black window would stay.
+    func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        let now = CACurrentMediaTime(), again = now - diedAt < 20
+        diedAt = now
+        if again { webView.load(URLRequest(url: site.home)) } else { webView.reload() }
     }
 }
 
