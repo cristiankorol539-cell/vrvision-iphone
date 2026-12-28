@@ -29,7 +29,7 @@ struct StartView: View {
     @State private var site = Site.youtube
 
     private enum Cover: Int, Identifiable {
-        case browser, accounts, friends
+        case browser, accounts, friends, lumix
         var id: Int { rawValue }
     }
 
@@ -51,6 +51,7 @@ struct StartView: View {
                     case .browser: browser
                     case .accounts: AccountsView { wanted in Web.shared.go(wanted); cover = .browser }
                     case .friends: FriendsView()
+                    case .lumix: LumixView()
                     }
                 }
                 #if targetEnvironment(simulator)
@@ -99,6 +100,7 @@ struct StartView: View {
                 HStack(spacing: 14) {
                     Button { cover = .friends } label: { Label("Друзья: чат и звонки", systemImage: "bubble.left.and.bubble.right.fill").frame(maxWidth: .infinity) }
                     Button { cover = .accounts } label: { Label("Аккаунты", systemImage: "person.crop.circle").frame(maxWidth: .infinity) }
+                    Button { cover = .lumix } label: { Label("Lumix", systemImage: "camera.fill").frame(maxWidth: .infinity) }
                 }
                 .buttonStyle(.bordered)
                 Text("Добавь друга и отправь ему ссылку: он откроет её в браузере, и вы сможете писать и звонить. В очках это плитки «Чат» и «Звонок». Твою комнату друг видит, только если ты сам нажмёшь «Друг видит».")
@@ -137,6 +139,8 @@ struct StartView: View {
                 Text("Как листать: задержи палец на странице, пока точка не станет яркой, и быстро смахни. Медленное движение руки ничего не листает.")
                     .font(.callout)
                 Text("Тир: целься указательным пальцем, а чтобы выстрелить, резко дёрни руку вверх, как от отдачи.")
+                    .font(.callout)
+                Text("Рисовать в воздухе: открой плитку «Рисовать», сожми пальцы и веди. Разожми, и линия останется висеть. «Падение» включает тяжесть.")
                     .font(.callout)
                 Text("Выйти: подержи палец на экране одну секунду.").font(.footnote).foregroundStyle(.secondary)
 

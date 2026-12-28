@@ -52,19 +52,7 @@ final class World {
     let settings: Settings
     let motion = Motion()
     /// The big camera's live picture.
-    let monitor: LumixLink = {
-        var name = UserDefaults.standard.string(forKey: "lumixName") ?? ""
-        if name.isEmpty { // the camera only talks to somebody with an identity of this form
-            name = "4D454930-0100-1000-8001-" + Inbox.random().prefix(12).uppercased()
-            UserDefaults.standard.set(name, forKey: "lumixName")
-        }
-        #if targetEnvironment(simulator)
-        if let test = ProcessInfo.processInfo.environment["LUMIX"]?.split(separator: ":"), test.count == 2 {
-            return LumixLink(host: String(test[0]), port: UInt16(test[1]) ?? 80, identity: name)
-        }
-        #endif
-        return LumixLink(identity: name)
-    }()
+    let monitor = LumixLink.app
     let inRoom: Bool
     private let room = Room()
     private var latestPose: (time: Double, pose: Pose)?
@@ -1644,20 +1632,6 @@ final class World {
         if glow != nil { glow!.flash -= glow!.flash * ease(dt, over: 0.12) }
     }
 
-    /// What to do so that the big camera shows its picture.
-    private static func advice(_ state: LumixLink.State) -> (String, String) {
-        if state.phase == .confirm { return ("Камера спрашивает", "Нажми «Да» на экране Lumix. Это нужно один раз.") }
-        if state.phase == .live { return ("Жду картинку…", "Камера на связи. Если картинки долго нет, выключи и включи Wi-Fi на камере.") }
-        switch state.trouble {
-        case .wifi: return ("Подключись к Wi-Fi камеры", "На Lumix включи Wi-Fi → «Удалённая съёмка». Потом на iPhone: Настройки → Wi-Fi → сеть с именем G85. Интернет при этом идёт через мобильную связь.")
-        case .permission: return ("iPhone не пускает к камере", "Настройки → VR Vision → «Локальная сеть»: включи.")
-        case .silent: return ("Камера молчит", "Проверь, что она включена и на её экране открыта удалённая съёмка.")
-        case .busy: return ("Камера занята", "К ней уже подключено другое приложение, например Lumix Sync. Закрой его.")
-        case .refused: return ("Камера отказала", "Выключи и включи Wi-Fi на камере, потом открой это окно снова.")
-        case .none: return ("Ищу камеру…", "Lumix G85 по Wi-Fi, без ноутбука.")
-        }
-    }
-
     // MARK: What the windows show
 
     func look(_ kind: Kind) -> Look {
@@ -1774,7 +1748,7 @@ final class World {
         case .lumix:
             let state = monitor.state, works = state.phase == .live, screen = kind.pageBox.insetBy(dx: Kind.frame, dy: Kind.frame)
             if state.phase != .live || state.silent {
-                let (title, text) = Self.advice(state)
+                let (title, text) = LumixLink.advice(state)
                 look.lines = [
                     Line(text: title, box: CGRect(x: 70, y: 210, width: 1140, height: 80), size: 56, bold: true, centred: true),
                     Line(text: text, box: CGRect(x: 100, y: 310, width: 1080, height: 330), size: 38, alpha: 0.9, centred: true),
