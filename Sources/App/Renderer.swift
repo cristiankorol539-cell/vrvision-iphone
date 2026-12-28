@@ -482,11 +482,24 @@ final class Renderer: NSObject, MTKViewDelegate {
                 blit.endEncoding()
             }
         }
-        guard !drawing.busy, drawing.drawn != pane.look else { return }
-        let look = pane.look
+        var look = pane.look
+        if pane.kind == .lumix { look.live = world.monitor.picture.map { Live(number: $0.number, data: $0.data) } }
+        guard !drawing.busy, drawing.drawn != look else { return }
+        // Thirty times a second only the camera's picture changes: the buttons need not be painted again.
+        var before = drawing.drawn
+        before?.live = look.live
+        let only = before == look ? look.live : nil
         drawing.busy = true
         drawing.drawn = look
         painter.async {
+            if let only {
+                UIGraphicsPushContext(drawing.canvas)
+                Panel.draw(only, in: look.kind)
+                UIGraphicsPopContext()
+                drawing.textures.prepare(bytes, rowBytes: drawing.canvas.bytesPerRow)
+                DispatchQueue.main.async { drawing.ready = true }
+                return
+            }
             drawing.canvas.clear(CGRect(origin: .zero, size: look.kind.size))
             UIGraphicsPushContext(drawing.canvas)
             Panel.draw(look)

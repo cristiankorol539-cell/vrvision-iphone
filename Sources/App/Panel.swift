@@ -7,6 +7,7 @@ enum Kind: Int, CaseIterable {
     case keyboard
     case chat, call, sites
     case paint
+    case lumix // the monitor of the big camera
 
     var size: CGSize {
         switch self {
@@ -24,6 +25,7 @@ enum Kind: Int, CaseIterable {
         case .call: return CGSize(width: 1280, height: 1020)
         case .sites: return CGSize(width: 1280, height: 640)
         case .paint: return CGSize(width: 1000, height: 620)
+        case .lumix: return CGSize(width: 1280, height: 1020)
         }
     }
 
@@ -63,6 +65,7 @@ enum Kind: Int, CaseIterable {
         case .call: return (0.95, 1.15, 0, 4)
         case .sites: return (0.72, 0.95, 0, -2)
         case .paint: return (0.46, 0.85, 34, -14)
+        case .lumix: return (0.95, 1.15, 0, 4)
         }
     }
 }
@@ -79,10 +82,12 @@ enum Action: Hashable {
     case friend(Int), quick(Int), compose, dictate, send, older, newer, telegram
     case phone, hang, mute, reveal, other
     case tool(Int), ink(Int), thick, falling, undo, wipe
+    case lumix(Lumix.Order)
 
     var repeats: Bool {
         switch self {
         case .smaller, .bigger, .addMinute, .zoom, .web(.up), .web(.down), .web(.back10), .web(.on10), .key(.erase), .key(.space), .key(.text), .older, .newer: return true
+        case .lumix(.nearer), .lumix(.further): return true
         default: return false
         }
     }
@@ -127,6 +132,13 @@ struct Look: Equatable {
     var alarm = false
     var held = false   // in your hand
     var locked = false // hangs on the wall
+    var live: Live?    // a picture that changes all the time
+}
+
+/// One picture of the big camera.
+struct Live: Equatable {
+    let number: Int, data: Data
+    static func == (a: Live, b: Live) -> Bool { a.number == b.number }
 }
 
 enum Panel {
@@ -184,10 +196,11 @@ enum Panel {
         (look.held ? (look.locked ? UIColor.systemGreen : UIColor(red: 0.3, green: 0.72, blue: 1, alpha: 1)) : UIColor(white: 1, alpha: 0.22)).setStroke()
         shape.lineWidth = look.held ? 18 : 3
         shape.stroke()
-        if look.kind.hasPage {
+        if look.kind.hasPage || look.kind == .lumix {
             UIColor.black.setFill()
             UIBezierPath(roundedRect: look.kind.pageBox.insetBy(dx: 2, dy: 2), byRoundingCorners: [.topLeft, .topRight], cornerRadii: CGSize(width: 54, height: 54)).fill()
         }
+        if let live = look.live { draw(live, in: look.kind) }
 
         for bubble in look.bubbles {
             (bubble.mine ? colour(0x1F6FEB) : UIColor(white: 0.28, alpha: 0.95)).setFill()
@@ -202,6 +215,21 @@ enum Panel {
         }
         if look.locked { symbol("lock.fill", at: CGPoint(x: all.maxX - 44, y: all.maxY - 18), size: 22, colour: UIColor(white: 1, alpha: 0.8)) }
         for element in look.elements where !element.hidden { draw(element) }
+    }
+
+    /// Only the picture: the rest of the window stays as it is.
+    static func draw(_ live: Live, in kind: Kind) {
+        guard let image = UIImage(data: live.data), image.size.width > 0, image.size.height > 0, let canvas = UIGraphicsGetCurrentContext() else { return }
+        let box = kind.pageBox.insetBy(dx: Kind.frame, dy: Kind.frame)
+        let part = min(box.width / image.size.width, box.height / image.size.height)
+        let size = CGSize(width: image.size.width * part, height: image.size.height * part)
+        canvas.saveGState()
+        UIBezierPath(roundedRect: box, cornerRadius: 40).addClip()
+        UIColor.black.setFill()
+        canvas.fill(box)
+        canvas.interpolationQuality = .medium
+        image.draw(in: CGRect(x: box.midX - size.width / 2, y: box.midY - size.height / 2, width: size.width, height: size.height), blendMode: .copy, alpha: 1)
+        canvas.restoreGState()
     }
 
     private static func colour(_ code: UInt32) -> UIColor {
@@ -219,7 +247,8 @@ enum Panel {
         if box.height > 140 { // a tile: a sign, its name, and what is going on
             let height = box.height, tall = height > 170, low = element.note.isEmpty ? height * 0.08 : 0
             symbol(element.symbol, at: CGPoint(x: box.midX, y: box.minY + height * 0.27 + low), size: height * 0.28, colour: ink)
-            write(element.title, in: CGRect(x: box.minX, y: box.minY + height * 0.43 + low, width: box.width, height: 54), size: tall ? 40 : 34, weight: .bold, colour: ink, alignment: .center)
+            let most: CGFloat = tall ? 40 : 34, long = (element.title as NSString).size(withAttributes: [.font: UIFont.systemFont(ofSize: most, weight: .bold)]).width
+            write(element.title, in: CGRect(x: box.minX, y: box.minY + height * 0.43 + low, width: box.width, height: 54), size: min(most, most * (box.width - 16) / max(1, long)), weight: .bold, colour: ink, alignment: .center)
             if !element.note.isEmpty {
                 let usual: CGFloat = tall ? 32 : 30, wide = (element.note as NSString).size(withAttributes: [.font: UIFont.systemFont(ofSize: usual, weight: .medium)]).width
                 write(element.note, in: CGRect(x: box.minX, y: box.minY + height * 0.71, width: box.width, height: 42), size: min(usual, usual * (box.width - 16) / max(1, wide)), weight: .medium, colour: ink, alignment: .center)

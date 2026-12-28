@@ -45,12 +45,26 @@ final class World {
     static let speeds: [(name: String, seconds: Double)] = [("Быстро", 0.5), ("Обычно", 0.7), ("Спокойно", 1.0)]
     static let zooms: [Float] = [2, 3, 5, 8]
     static let sizes: [(name: String, larger: Float)] = [("Как в жизни", 1), ("Крупнее", 1.15), ("Ещё крупнее", 1.3)]
-    private static let big: Set<Kind> = [.web, .phone, .settings, .binoculars, .game, .camera, .chat, .call, .sites] // the menu moves down for them
+    private static let big: Set<Kind> = [.web, .phone, .settings, .binoculars, .game, .camera, .chat, .call, .sites, .lumix] // the menu moves down for them
 
-    private static let passing: Set<Kind> = [.menu, .binoculars, .game, .camera, .voice, .keyboard, .chat, .call, .sites, .paint] // not worth remembering for the next time
+    private static let passing: Set<Kind> = [.menu, .binoculars, .game, .camera, .voice, .keyboard, .chat, .call, .sites, .paint, .lumix] // not worth remembering for the next time
 
     let settings: Settings
     let motion = Motion()
+    /// The big camera's live picture.
+    let monitor: LumixLink = {
+        var name = UserDefaults.standard.string(forKey: "lumixName") ?? ""
+        if name.isEmpty { // the camera only talks to somebody with an identity of this form
+            name = "4D454930-0100-1000-8001-" + Inbox.random().prefix(12).uppercased()
+            UserDefaults.standard.set(name, forKey: "lumixName")
+        }
+        #if targetEnvironment(simulator)
+        if let test = ProcessInfo.processInfo.environment["LUMIX"]?.split(separator: ":"), test.count == 2 {
+            return LumixLink(host: String(test[0]), port: UInt16(test[1]) ?? 80, identity: name)
+        }
+        #endif
+        return LumixLink(identity: name)
+    }()
     let inRoom: Bool
     private let room = Room()
     private var latestPose: (time: Double, pose: Pose)?
@@ -201,6 +215,7 @@ final class World {
     func start() {
         started = CACurrentMediaTime()
         greeted = false
+        if isOpen(.lumix) { monitor.begin() }
         Web.shared.onField = { [weak self] found, touched in
             guard let self else { return }
             self.field = found
@@ -271,6 +286,7 @@ final class World {
     }
 
     func stop() {
+        monitor.end()
         if let away { NotificationCenter.default.removeObserver(away) }
         if plays { gallery.stop(); keepBest() }
         Sounds.alarm(false)
@@ -944,6 +960,7 @@ final class World {
         case .falling: falls.toggle(); sketch.gravity(falls)
         case .undo: sketch.undo()
         case .wipe: sketch.clear()
+        case .lumix(let order): monitor.order(order)
         case .site(let site):
             if isOpen(.sites) { close(.sites) }
             if Web.shared.site == site, panes.contains(where: { $0.kind == site.kind }) { close(site.kind); return }
@@ -1465,6 +1482,7 @@ final class World {
         settle(panes.count - 1)
         if kind == .binoculars { cameras.closer(true) }
         if kind.isPage { Web.shared.wake() }
+        if kind == .lumix { monitor.begin() }
         // The big ones take the menu's place: it moves below them.
         if Self.big.contains(kind), let menu = panes.firstIndex(where: { $0.kind == .menu }) {
             put(menu, home(.menu, up: -44))
@@ -1475,6 +1493,7 @@ final class World {
         if kind == .web { endCinema() }
         if let index = panes.firstIndex(where: { $0.kind == kind }) { loosen(index); panes.remove(at: index) }
         if kind == .binoculars { cameras.closer(false) }
+        if kind == .lumix { monitor.end() }
         if kind.isPage {
             Web.shared.pause()
             if isOpen(.keyboard), !toChat { close(.keyboard) }
@@ -1625,6 +1644,20 @@ final class World {
         if glow != nil { glow!.flash -= glow!.flash * ease(dt, over: 0.12) }
     }
 
+    /// What to do so that the big camera shows its picture.
+    private static func advice(_ state: LumixLink.State) -> (String, String) {
+        if state.phase == .confirm { return ("Камера спрашивает", "Нажми «Да» на экране Lumix. Это нужно один раз.") }
+        if state.phase == .live { return ("Жду картинку…", "Камера на связи. Если картинки долго нет, выключи и включи Wi-Fi на камере.") }
+        switch state.trouble {
+        case .wifi: return ("Подключись к Wi-Fi камеры", "На Lumix включи Wi-Fi → «Удалённая съёмка». Потом на iPhone: Настройки → Wi-Fi → сеть с именем G85. Интернет при этом идёт через мобильную связь.")
+        case .permission: return ("iPhone не пускает к камере", "Настройки → VR Vision → «Локальная сеть»: включи.")
+        case .silent: return ("Камера молчит", "Проверь, что она включена и на её экране открыта удалённая съёмка.")
+        case .busy: return ("Камера занята", "К ней уже подключено другое приложение, например Lumix Sync. Закрой его.")
+        case .refused: return ("Камера отказала", "Выключи и включи Wi-Fi на камере, потом открой это окно снова.")
+        case .none: return ("Ищу камеру…", "Lumix G85 по Wi-Fi, без ноутбука.")
+        }
+    }
+
     // MARK: What the windows show
 
     func look(_ kind: Kind) -> Look {
@@ -1667,6 +1700,7 @@ final class World {
             row(454, 150, [
                 button(.around, "Окружение", around == 2 ? "moon.stars.fill" : "mountain.2.fill", note: Self.arounds[around], on: around > 0, colour: around > 0 ? 0x2B4C9B : 0),
                 button(.night, "Ночь", nightMode == .lidar ? "cube.transparent" : "eye.fill", note: nightMode.title, on: nightMode != .auto, colour: nightMode == .auto ? 0 : 0x1F7A4D),
+                button(.open(.lumix), "Lumix", "camera.fill", note: isOpen(.lumix), colour: 0x2F5D8C),
                 button(.open(.timer), "Таймер", "timer", note: timer.endAt != nil ? clockText : isOpen(.timer), colour: 0xC96A10),
                 button(.open(.settings), "Настройки", "gearshape.fill", note: isOpen(.settings), colour: 0x5C6472),
                 button(.gather, "Ко мне", "arrow.down.right.and.arrow.up.left"),
@@ -1736,6 +1770,30 @@ final class World {
                 button(.falling, "Падение", "arrow.down.to.line", note: falls ? "Всё падает" : "Всё висит", on: falls),
                 button(.undo, "Назад", "arrow.uturn.backward", works: sketch.canUndo),
                 button(.wipe, "Очистить", "trash.fill", works: !sketch.lines.isEmpty),
+            ])
+        case .lumix:
+            let state = monitor.state, works = state.phase == .live, screen = kind.pageBox.insetBy(dx: Kind.frame, dy: Kind.frame)
+            if state.phase != .live || state.silent {
+                let (title, text) = Self.advice(state)
+                look.lines = [
+                    Line(text: title, box: CGRect(x: 70, y: 210, width: 1140, height: 80), size: 56, bold: true, centred: true),
+                    Line(text: text, box: CGRect(x: 100, y: 310, width: 1080, height: 330), size: 38, alpha: 0.9, centred: true),
+                ]
+            } else {
+                // Point at a place in the picture: the camera focuses there.
+                for place in 0..<48 {
+                    let x = place % 8, y = place / 8, wide = screen.width / 8, high = screen.height / 6
+                    var spot = Element(action: .lumix(.focus((x * 2 + 1) * 1000 / 16, (y * 2 + 1) * 1000 / 12)), box: CGRect(x: screen.minX + wide * CGFloat(x), y: screen.minY + high * CGFloat(y), width: wide, height: high))
+                    spot.hidden = true
+                    look.elements.append(spot)
+                }
+            }
+            let left = state.minutes.isEmpty ? "" : "Осталось \(state.minutes) мин", power = state.battery.isEmpty ? "" : "Батарея \(state.battery)"
+            row(748, 118, [
+                button(.lumix(state.filming ? .stop : .film), state.filming ? "Стоп" : "Запись", state.filming ? "stop.fill" : "record.circle", note: state.note.isEmpty ? left : state.note, colour: state.filming ? 0xD9302C : 0x5C6472, works: works),
+                button(.lumix(.photo), "Фото", "camera.fill", note: power, colour: 0x2F5D8C, works: works && !state.filming),
+                button(.lumix(.nearer), "Ближе", "minus.circle", note: "Резкость", works: works),
+                button(.lumix(.further), "Дальше", "plus.circle", note: "Резкость", works: works),
             ])
         case .sites:
             look.lines = [
@@ -1897,7 +1955,7 @@ final class World {
     private func rehearse() {
         let wanted = ProcessInfo.processInfo.environment["LOOK"] ?? "menu"
         DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [self] in
-            if let kind = ["youtube": Kind.web, "page": .phone, "timer": .timer, "binoculars": .binoculars, "settings": .settings, "walk": .web, "cinema": .web, "keyboard": .web, "game": .game, "camera": .camera][wanted] {
+            if let kind = ["youtube": Kind.web, "page": .phone, "timer": .timer, "binoculars": .binoculars, "settings": .settings, "walk": .web, "cinema": .web, "keyboard": .web, "game": .game, "camera": .camera, "lumix": .lumix][wanted] {
                 if kind.isPage { run(.site(kind == .phone ? .tiktok : .youtube), on: .menu, Vec3(0, 0, -1), 0) } else { open(kind) }
             }
             if wanted == "sites" { open(.sites) }
@@ -1970,7 +2028,7 @@ final class World {
                     if now - flash.t > 0.9 { fire(misses ? normalize(way + Vec3(0.12, 0.16, 0)) : way, now); misses.toggle() }
                     return
                 }
-                if ["cinema", "voice", "call", "chat", "sites", "paint"].contains(wanted) { return } // a finger resting on "Кино" would end the film
+                if ["cinema", "voice", "call", "chat", "sites", "paint", "lumix"].contains(wanted) { return } // a finger resting on "Кино" would end the film
                 if wanted == "walk" { // half a metre to the side: the windows must stay where they are
                     lock.lock()
                     latestPose = (0, Pose(place: Vec3(Float(min(0.5, t * 0.2)), 0, 0)))
@@ -2053,6 +2111,7 @@ private extension Thing {
         case .keyboard: return .keyboard
         case .chat: return .chat
         case .paint: return .paint
+        case .lumix: return .lumix
         case .call: return .call
         case .sites: return .sites
         default: return site?.kind ?? .web
