@@ -48,7 +48,7 @@ final class Room: NSObject, ARSessionDelegate {
     private var looked = 0.0, notedAt = 0.0 // how long we looked for the old room, only while something could be seen
     private var fresh = false, normal = false
     private var way: ARWorldTrackingConfiguration?
-    private var inDark = false
+    private var inDark = false, helped = false
     private var failures = 0
 
     var state: String { lock.lock(); defer { lock.unlock() }; return text }
@@ -79,10 +79,19 @@ final class Room: NSObject, ARSessionDelegate {
         go([.resetTracking, .removeExistingAnchors])
     }
 
-    /// In the dark: half as many pictures, and each of them gets twice the light.
-    func dark(_ on: Bool) {
+    /// How the camera takes its pictures now. It tells whether the room is dark, whatever the picture looks like.
+    var exposure: (seconds: Double, sensitivity: Float)? {
+        ARWorldTrackingConfiguration.configurableCaptureDeviceForPrimaryCamera.map { ($0.exposureDuration.seconds, $0.iso) }
+    }
+
+    /// night: half as many pictures, and each of them gets twice the light. For that the picture stops for a moment,
+    /// so only you decide about it. help: more light in every picture; that changes nothing else.
+    func dark(_ on: Bool, help: Bool) {
         queue.async { [self] in
-            guard on != inDark else { return }
+            let light = on && help
+            defer { helped = light }
+            guard on != inDark else { if light != helped { helped = light; expose(after: 0) }; return }
+            helped = light
             inDark = on
             if searching == nil { way?.initialWorldMap = nil }
             go([]) // the room and its windows stay as they are
@@ -100,11 +109,11 @@ final class Room: NSObject, ARSessionDelegate {
         expose()
     }
 
-    private func expose() {
+    private func expose(after wait: Double = 0.7) {
         // ARKit sets the camera itself when it starts, so ask a moment later.
-        queue.asyncAfter(deadline: .now() + 0.7) { [self] in
+        queue.asyncAfter(deadline: .now() + wait) { [self] in
             guard let device = ARWorldTrackingConfiguration.configurableCaptureDeviceForPrimaryCamera, (try? device.lockForConfiguration()) != nil else { return }
-            device.setExposureTargetBias(inDark ? min(2, device.maxExposureTargetBias) : 0)
+            device.setExposureTargetBias(helped ? min(2, device.maxExposureTargetBias) : 0)
             device.unlockForConfiguration()
         }
     }
@@ -246,6 +255,7 @@ final class Room: NSObject, ARSessionDelegate {
         guard failures < 3 else { return }
         failures += 1
         inDark = false // the usual way always worked
+        helped = false
         queue.asyncAfter(deadline: .now() + 1) { [self] in
             if searching == nil { way?.initialWorldMap = nil } // do not look for the old room again
             go([])
@@ -269,7 +279,8 @@ final class Room {
     func pin(_ transform: simd_float4x4) -> UUID { UUID() }
     func unpin(_ id: UUID) {}
     func save(_ kept: [Kept], again: Bool = false, then: @escaping () -> Void = {}) { then() }
-    func dark(_ on: Bool) {}
+    var exposure: (seconds: Double, sensitivity: Float)? { nil }
+    func dark(_ on: Bool, help: Bool) {}
     func stop() {}
 }
 #endif

@@ -25,8 +25,13 @@ struct StartView: View {
     @State private var running = false
     @State private var refused = false
     @State private var copied = false
-    @State private var browsing = false
+    @State private var cover: Cover?
     @State private var site = Site.youtube
+
+    private enum Cover: Int, Identifiable {
+        case browser, accounts, friends
+        var id: Int { rawValue }
+    }
 
     private var hasLidar: Bool { Phone.lidar != nil }
 
@@ -40,7 +45,14 @@ struct StartView: View {
             .ignoresSafeArea()
         } else {
             start
-                .fullScreenCover(isPresented: $browsing) { browser }
+                .background { CallHolder().frame(width: 1, height: 1).opacity(0.02) }
+                .fullScreenCover(item: $cover) { what in
+                    switch what {
+                    case .browser: browser
+                    case .accounts: AccountsView { wanted in Web.shared.go(wanted); cover = .browser }
+                    case .friends: FriendsView()
+                    }
+                }
                 #if targetEnvironment(simulator)
                 .onAppear { if ProcessInfo.processInfo.environment["LOOK"] != nil { running = true } }
                 #endif
@@ -55,9 +67,10 @@ struct StartView: View {
                 Picker("Страница", selection: $site) {
                     ForEach(Site.allCases) { Text($0.title).tag($0) }
                 }
-                .pickerStyle(.segmented)
                 .onChange(of: site) { Web.shared.go(site) }
-                Button("Готово") { browsing = false }.bold()
+                Spacer()
+                Button("Аккаунты") { cover = .accounts }
+                Button("Готово") { cover = nil }.bold()
             }
             .padding(.horizontal, 24).padding(.vertical, 10)
             WebPage()
@@ -82,6 +95,14 @@ struct StartView: View {
                 if refused {
                     Text("Нет доступа к камере. Включи его: Настройки → VR Vision → Камера.").foregroundStyle(.orange)
                 }
+
+                HStack(spacing: 14) {
+                    Button { cover = .friends } label: { Label("Друзья: чат и звонки", systemImage: "bubble.left.and.bubble.right.fill").frame(maxWidth: .infinity) }
+                    Button { cover = .accounts } label: { Label("Аккаунты", systemImage: "person.crop.circle").frame(maxWidth: .infinity) }
+                }
+                .buttonStyle(.bordered)
+                Text("Добавь друга и отправь ему ссылку: он откроет её в браузере, и вы сможете писать и звонить. В очках это плитки «Чат» и «Звонок». Твою комнату друг видит, только если ты сам нажмёшь «Друг видит».")
+                    .font(.footnote).foregroundStyle(.secondary)
 
                 if Room.works {
                     Picker("Окна", selection: $inRoom) {
@@ -118,11 +139,6 @@ struct StartView: View {
                 Text("Тир: целься указательным пальцем, а чтобы выстрелить, резко дёрни руку вверх, как от отдачи.")
                     .font(.callout)
                 Text("Выйти: подержи палец на экране одну секунду.").font(.footnote).foregroundStyle(.secondary)
-                Button { browsing = true } label: {
-                    Label("Войти в YouTube, TikTok, Instagram, Telegram", systemImage: "person.crop.circle").frame(maxWidth: .infinity)
-                }
-                .buttonStyle(.bordered)
-                Text("Войди тут один раз, с клавиатурой. В очках откроется та же страница.").font(.footnote).foregroundStyle(.secondary)
 
                 if !report.isEmpty {
                     Divider()
@@ -172,7 +188,7 @@ final class GogglesController: UIViewController {
     private let world: World
     private let onExit: (String) -> Void
     private var renderer: Renderer?
-    private let stage = WebStage()
+    private let stage = WebStage(Web.shared.view), friend = WebStage(Caller.shared.view)
     private var picture: MTKView?
 
     init(settings: Settings, onExit: @escaping (String) -> Void) {
@@ -194,10 +210,12 @@ final class GogglesController: UIViewController {
         picture.isOpaque = true
         picture.autoresizingMask = [.flexibleWidth, .flexibleHeight]
         let all = UIView(frame: picture.frame)
-        stage.frame = all.bounds
-        stage.autoresizingMask = [.flexibleWidth, .flexibleHeight]
         all.addSubview(picture)
-        all.addSubview(stage)
+        for one in [stage, friend] {
+            one.frame = all.bounds
+            one.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+            all.addSubview(one)
+        }
         self.picture = picture
         view = all
         let hold = UILongPressGestureRecognizer(target: self, action: #selector(leave(_:)))
@@ -209,8 +227,9 @@ final class GogglesController: UIViewController {
         super.viewDidAppear(animated)
         guard renderer == nil, let picture else { return }
         do {
-            let made = try Renderer(view: picture, world: world, stage: stage)
+            let made = try Renderer(view: picture, world: world, stage: stage, friend: friend)
             stage.takePage()
+            friend.takePage()
             renderer = made
             picture.delegate = made
             UIApplication.shared.isIdleTimerDisabled = true

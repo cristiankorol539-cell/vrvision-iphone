@@ -5,16 +5,35 @@ import simd
 
 /// The pages you can open in the goggles.
 enum Site: Int, CaseIterable, Identifiable {
-    case youtube, tiktok, instagram, telegram
+    case youtube, tiktok, instagram, telegram, gmail, x, facebook, twitch, soundcloud, google // the numbers are saved
+
+    static let first: [Site] = [.youtube, .tiktok, .instagram, .telegram] // these are in the menu
 
     var id: Int { rawValue }
-    var title: String { ["YouTube", "TikTok", "Instagram", "Telegram"][rawValue] }
-    var symbol: String { ["play.rectangle.fill", "music.note", "camera.fill", "paperplane.fill"][rawValue] }
-    var colour: UInt32 { [0xD9302C, 0x26262B, 0xC13584, 0x2A9BD8][rawValue] }
+    var title: String { ["YouTube", "TikTok", "Instagram", "Telegram", "Gmail", "X", "Facebook", "Twitch", "SoundCloud", "Google"][rawValue] }
+    var symbol: String {
+        ["play.rectangle.fill", "music.note", "camera.fill", "paperplane.fill", "envelope.fill", "bird.fill", "person.2.fill", "gamecontroller.fill", "cloud.fill", "magnifyingglass"][rawValue]
+    }
+    var colour: UInt32 { [0xD9302C, 0x26262B, 0xC13584, 0x2A9BD8, 0xB5483A, 0x26262B, 0x1B63C6, 0x7B45D6, 0xD9601A, 0x3F6FB5][rawValue] }
     /// Films lie, everything else stands like a phone.
-    var kind: Kind { self == .youtube ? .web : .phone }
+    var kind: Kind { self == .youtube || self == .twitch ? .web : .phone }
     var home: URL {
-        URL(string: ["https://m.youtube.com/", "https://www.tiktok.com/foryou", "https://www.instagram.com/", "https://web.telegram.org/k/"][rawValue])!
+        URL(string: ["https://m.youtube.com/", "https://www.tiktok.com/foryou", "https://www.instagram.com/", "https://web.telegram.org/k/", "https://mail.google.com/mail/mu/",
+                     "https://x.com/home", "https://m.facebook.com/", "https://m.twitch.tv/", "https://m.soundcloud.com/", "https://www.google.com/"][rawValue])!
+    }
+
+    /// The cookie that is only there when you are signed in: its name and whose it is.
+    fileprivate var badge: (name: String, host: String)? {
+        switch self {
+        case .youtube, .gmail, .google: return ("SAPISID", "google.com") // one account for all three
+        case .tiktok: return ("sessionid", "tiktok.com")
+        case .instagram: return ("sessionid", "instagram.com")
+        case .telegram: return nil // it keeps that elsewhere
+        case .x: return ("auth_token", "x.com")
+        case .facebook: return ("c_user", "facebook.com")
+        case .twitch: return ("auth-token", "twitch.tv")
+        case .soundcloud: return ("oauth_token", "soundcloud.com")
+        }
     }
 }
 
@@ -63,12 +82,11 @@ final class Web: NSObject, WKNavigationDelegate, WKUIDelegate {
         let setup = WKWebViewConfiguration()
         setup.allowsInlineMediaPlayback = true
         setup.mediaTypesRequiringUserActionForPlayback = []
-        setup.applicationNameForUserAgent = "Version/18.5 Mobile/15E148 Safari/604.1"
-        // A film that takes the whole phone screen would be useless in the goggles.
-        let stay = "HTMLVideoElement.prototype.webkitEnterFullscreen = function() {}; HTMLVideoElement.prototype.webkitEnterFullScreen = function() {};"
-        setup.userContentController.addUserScript(WKUserScript(source: stay, injectionTime: .atDocumentStart, forMainFrameOnly: false))
+        let version = UIDevice.current.systemVersion.split(separator: ".").prefix(2).joined(separator: ".")
+        setup.applicationNameForUserAgent = "Version/\(version) Mobile/15E148 Safari/604.1"
         view = PageView(frame: CGRect(origin: .zero, size: Kind.web.page), configuration: setup)
         super.init()
+        prepare()
         view.navigationDelegate = self
         view.uiDelegate = self
         view.isOpaque = false
@@ -81,6 +99,53 @@ final class Web: NSObject, WKNavigationDelegate, WKUIDelegate {
         guard view.inGoggles, !view.refuses, let frame = (note.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? NSValue)?.cgRectValue, frame.height > 20 else { return }
         view.refuses = true
         view.endEditing(true)
+    }
+
+    /// What every page gets from us, before it begins.
+    private func prepare() {
+        let scripts = view.configuration.userContentController
+        scripts.removeAllUserScripts()
+        // A film that takes the whole phone screen would be useless in the goggles.
+        let stay = "HTMLVideoElement.prototype.webkitEnterFullscreen = function() {}; HTMLVideoElement.prototype.webkitEnterFullScreen = function() {};"
+        scripts.addUserScript(WKUserScript(source: stay, injectionTime: .atDocumentStart, forMainFrameOnly: false))
+        if let answer = consent.script { scripts.addUserScript(WKUserScript(source: answer, injectionTime: .atDocumentEnd, forMainFrameOnly: false)) }
+    }
+
+    /// What to answer when a site asks about cookies. Asked once, for all sites.
+    var consent: Consent {
+        get { UserDefaults.standard.string(forKey: "consent").flatMap { Consent(rawValue: $0) } ?? .needed }
+        set { UserDefaults.standard.set(newValue.rawValue, forKey: "consent"); prepare() }
+    }
+
+    /// Whether you are signed in, as far as it can be seen from outside.
+    func signedIn(_ then: @escaping (Set<Site>) -> Void) {
+        view.configuration.websiteDataStore.httpCookieStore.getAllCookies { cookies in
+            let now = Date()
+            var found = Set(Site.allCases.filter { site in
+                guard let badge = site.badge else { return false }
+                return cookies.contains { $0.name == badge.name && $0.domain.hasSuffix(badge.host) && !$0.value.isEmpty && ($0.expiresDate ?? .distantFuture) > now }
+            })
+            if UserDefaults.standard.bool(forKey: "inTelegram") { found.insert(.telegram) }
+            then(found)
+        }
+    }
+
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        guard webView.url?.host == "web.telegram.org" else { return }
+        webView.evaluateJavaScript("!!(localStorage.user_auth || localStorage.account1 && JSON.parse(localStorage.account1).userId)") { answer, _ in
+            if let there = answer as? Bool { UserDefaults.standard.set(there, forKey: "inTelegram") }
+        }
+    }
+
+    /// Opens the chat with somebody in Telegram, with the text already in it. You press "send" yourself.
+    func message(_ name: String, _ text: String) {
+        let plain = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789")
+        func safe(_ some: String) -> String { some.addingPercentEncoding(withAllowedCharacters: plain) ?? "" }
+        let inner = "tg://resolve?domain=\(safe(name))&text=\(safe(text))"
+        guard let url = URL(string: "https://web.telegram.org/k/#?tgaddr=\(safe(inner))") else { return }
+        guard site == .telegram, view.url?.host == "web.telegram.org" else { left[.telegram] = url; return }
+        // The same page with another ending would not start anew.
+        view.evaluateJavaScript("location.hash='#?tgaddr=\(safe(inner))'", completionHandler: nil)
     }
 
     func wake() {
@@ -114,7 +179,8 @@ final class Web: NSObject, WKNavigationDelegate, WKUIDelegate {
 
     /// False: this site cannot be searched from outside.
     func find(_ text: String, in wanted: Site) -> Bool {
-        let start = ["https://m.youtube.com/results?search_query=", "https://www.tiktok.com/search?q=", "https://www.instagram.com/explore/search/keyword/?q=", ""][wanted.rawValue]
+        let start = ["https://m.youtube.com/results?search_query=", "https://www.tiktok.com/search?q=", "https://www.instagram.com/explore/search/keyword/?q=", "", "",
+                     "https://x.com/search?q=", "https://m.facebook.com/search/top/?q=", "https://m.twitch.tv/search?term=", "https://m.soundcloud.com/search?q=", "https://www.google.com/search?q="][wanted.rawValue]
         let plain = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789")
         guard !start.isEmpty, let words = text.addingPercentEncoding(withAllowedCharacters: plain), let url = URL(string: start + words) else { return false }
         if wanted != site { go(wanted) }
@@ -217,6 +283,13 @@ final class Web: NSObject, WKNavigationDelegate, WKUIDelegate {
         return ["http", "https", "about", "blob", "data"].contains(scheme) ? stay : .cancel
     }
 
+    /// In the goggles nobody can answer a question: what you allowed on the start screen counts there.
+    func webView(_ webView: WKWebView, requestMediaCapturePermissionFor origin: WKSecurityOrigin, initiatedByFrame frame: WKFrameInfo,
+                 type: WKMediaCaptureType, decisionHandler: @escaping @MainActor (WKPermissionDecision) -> Void) {
+        if type == .microphone, UserDefaults.standard.bool(forKey: "siteMicrophone") { decisionHandler(.grant) }
+        else { decisionHandler(view.inGoggles ? .deny : .prompt) }
+    }
+
     /// The page's own process has died: a black window would stay.
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
         let now = CACurrentMediaTime(), again = now - diedAt < 20
@@ -226,7 +299,7 @@ final class Web: NSObject, WKNavigationDelegate, WKUIDelegate {
 }
 
 private extension Site {
-    var host: String { ["youtube.com", "tiktok.com", "instagram.com", "telegram.org"][rawValue] }
+    var host: String { ["youtube.com", "tiktok.com", "instagram.com", "telegram.org", "google.com", "x.com", "facebook.com", "twitch.tv", "soundcloud.com", ""][rawValue] }
 }
 
 /// The page on the phone's own screen: to sign in and to search with the keyboard.
@@ -256,9 +329,11 @@ final class WebStage: UIView {
     private let holder = UIView()
     private let finger = CAShapeLayer()
     private var page = Kind.web.page
+    private let web: PageView
 
-    override init(frame: CGRect) {
-        super.init(frame: frame)
+    init(_ web: PageView) {
+        self.web = web
+        super.init(frame: .zero)
         isUserInteractionEnabled = false
         eye.clipsToBounds = true
         holder.clipsToBounds = true
@@ -280,7 +355,6 @@ final class WebStage: UIView {
     required init?(coder: NSCoder) { fatalError("not used") }
 
     func takePage() {
-        let web = Web.shared.view
         web.endEditing(true)
         web.inGoggles = true
         web.autoresizingMask = []
@@ -294,7 +368,7 @@ final class WebStage: UIView {
         guard size != page else { return }
         page = size
         holder.bounds = CGRect(origin: .zero, size: size)
-        Web.shared.view.frame = CGRect(origin: .zero, size: size)
+        web.frame = CGRect(origin: .zero, size: size)
     }
 
     private static func inside(_ p: Vec2, _ corners: [Vec2]) -> Bool {
@@ -305,8 +379,9 @@ final class WebStage: UIView {
     }
 
     /// corners: of the page, in view space (top left, then clockwise). finger: where it points and how full its ring is.
-    func show(_ corners: [Vec3]?, of size: CGSize?, _ map: EyeMap, opacity: Float, finger tip: Vec3?, progress: Float, ready: Bool) {
+    func show(_ corners: [Vec3]?, of size: CGSize?, _ map: EyeMap, opacity: Float, finger tip: Vec3?, progress: Float, ready: Bool, inFront: Bool = false) {
         CATransaction.begin()
+        layer.zPosition = inFront ? 1 : 0
         CATransaction.setDisableActions(true)
         defer { CATransaction.commit() }
         if let size { fit(size) }

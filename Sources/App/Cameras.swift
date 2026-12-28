@@ -100,7 +100,11 @@ final class Cameras: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, AVC
     private var closerOutput: AVCaptureVideoDataOutput?
     private var closerLink: AVCaptureConnection?
     private var closerWanted = false
-    private var inDark = false
+    private var inDark = false, helped = false
+    private var restarts: [Double] = [] // when the camera had to be started again
+    private var running: (plan: Plan, quality: Int)?
+    private var hot = false
+    private var pressure: NSKeyValueObservation?
 
     #if targetEnvironment(simulator)
     /// The build machine has no camera: a painted room instead, to see the windows in it.
@@ -160,21 +164,41 @@ final class Cameras: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, AVC
         }
     }
 
-    /// In the dark: fewer pictures, and each of them gets more light.
-    func dark(_ on: Bool) {
+    /// In the dark: fewer pictures, and each of them gets more light. help: also a lighter picture than usual.
+    func dark(_ on: Bool, help: Bool) {
         control.async { [self] in
+            let light = on && help
+            guard on != inDark || light != helped else { return }
             inDark = on
-            light()
+            helped = light
+            self.light()
         }
     }
+
+    /// How the camera takes its pictures now.
+    var exposure: (seconds: Double, sensitivity: Float)? { picture.map { ($0.exposureDuration.seconds, $0.iso) } }
 
     private func light() {
         guard let picture, let range = picture.activeFormat.videoSupportedFrameRateRanges.first, (try? picture.lockForConfiguration()) != nil else { return }
         let slowest: Double = inDark ? 24 : 30
         if range.minFrameRate <= slowest { picture.activeVideoMaxFrameDuration = CMTime(value: 1, timescale: Int32(slowest)) }
         if picture.isLowLightBoostSupported { picture.automaticallyEnablesLowLightBoostWhenAvailable = inDark }
-        picture.setExposureTargetBias(inDark ? min(2, picture.maxExposureTargetBias) : 0)
+        picture.setExposureTargetBias(helped ? min(2, picture.maxExposureTargetBias) : 0)
         picture.unlockForConfiguration()
+    }
+
+    /// A phone under pressure switches its camera off. Fewer pictures in time, and it need not.
+    private func watchPressure() {
+        pressure = picture?.observe(\.systemPressureState, options: [.initial, .new]) { [weak self] device, _ in
+            let level = device.systemPressureState.level, now = level == .serious || level == .critical
+            self?.control.async {
+                guard let self, now != self.hot, let picture = self.picture, let running = self.running, (try? picture.lockForConfiguration()) != nil else { return }
+                self.hot = now
+                let rate = Self.qualities[running.quality].rate
+                picture.activeVideoMinFrameDuration = CMTime(value: 1, timescale: Int32(now ? min(30, rate) : rate))
+                picture.unlockForConfiguration()
+            }
+        }
     }
 
     func stop() {
@@ -187,6 +211,9 @@ final class Cameras: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, AVC
     private func close() {
         for one in watching { NotificationCenter.default.removeObserver(one) }
         watching = []
+        pressure = nil
+        hot = false
+        running = nil
         session?.stopRunning()
         session = nil
         closerOutput = nil
@@ -199,25 +226,45 @@ final class Cameras: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, AVC
         while !plans.isEmpty {
             let plan = plans.removeFirst()
             var reason = "не подошёл ни один режим"
-            for quality in Self.qualities {
-                do {
-                    let made = try build(plan, quality)
-                    session = made
-                    clock = made.synchronizationClock
-                    watch(made, plan)
-                    made.startRunning()
-                    clock = made.synchronizationClock
-                    light()
-                    tell(plan, quality)
-                    return
-                } catch {
-                    reason = error.localizedDescription
-                }
+            for quality in Self.qualities.indices {
+                do { try begin(plan, quality); return } catch { reason = error.localizedDescription }
             }
             notes.append("\(plan.rawValue): \(reason)")
         }
         let text = notes.joined(separator: "; ")
         DispatchQueue.main.async { self.onPlan?(nil, text) }
+    }
+
+    private func begin(_ plan: Plan, _ quality: Int) throws {
+        let made = try build(plan, Self.qualities[quality])
+        session = made
+        clock = made.synchronizationClock
+        running = (plan, quality)
+        watch(made, plan)
+        made.startRunning()
+        clock = made.synchronizationClock
+        light()
+        watchPressure()
+        tell(plan, Self.qualities[quality])
+    }
+
+    /// The camera has stopped. First the same one again: another camera would be another picture.
+    private func again(_ made: AVCaptureSession, _ plan: Plan, _ reason: String) {
+        let now = CMClock.hostTimeClock.time.seconds, quality = running?.quality ?? 0
+        restarts = restarts.filter { now - $0 < 60 } + [now]
+        switch restarts.count {
+        case 1: made.startRunning()
+        case 2, 3:
+            close()
+            control.asyncAfter(deadline: .now() + 0.4) { [self] in
+                guard session == nil else { return }
+                do { try begin(plan, quality) } catch { next() }
+            }
+        default:
+            restarts = []
+            notes.append("\(plan.rawValue): \(reason)")
+            next()
+        }
     }
 
     private func tell(_ plan: Plan, _ quality: Quality) {
@@ -243,11 +290,15 @@ final class Cameras: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, AVC
             self?.control.async {
                 guard let self, self.session === made else { return }
                 if error?.code == AVError.Code.mediaServicesWereReset.rawValue { made.startRunning(); return } // not the camera's fault
-                self.notes.append("\(plan.rawValue): \(error?.localizedDescription ?? "камера остановилась")")
-                self.next()
+                self.again(made, plan, error?.localizedDescription ?? "камера остановилась")
             }
         }
         watching.append(failed)
+        // Another app had the camera, or a call came in: go on as soon as it is free.
+        let back = NotificationCenter.default.addObserver(forName: AVCaptureSession.interruptionEndedNotification, object: made, queue: nil) { [weak self] _ in
+            self?.control.async { if let self, self.session === made, !made.isRunning { made.startRunning() } }
+        }
+        watching.append(back)
     }
 
     // MARK: Building a session

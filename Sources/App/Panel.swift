@@ -5,6 +5,7 @@ enum Kind: Int, CaseIterable {
     case menu, web, timer, binoculars, settings, phone, game, camera // the numbers are saved: new ones go to the end
     case voice // what Bayra hears and answers: a line that nobody can touch
     case keyboard
+    case chat, call, sites
 
     var size: CGSize {
         switch self {
@@ -18,6 +19,9 @@ enum Kind: Int, CaseIterable {
         case .camera: return CGSize(width: 1000, height: 500)
         case .voice: return CGSize(width: 1000, height: 130)
         case .keyboard: return Keyboard.size
+        case .chat: return CGSize(width: 1280, height: 980)
+        case .call: return CGSize(width: 1280, height: 1020)
+        case .sites: return CGSize(width: 1280, height: 640)
         }
     }
 
@@ -26,6 +30,7 @@ enum Kind: Int, CaseIterable {
     /// These show a web page: its size as the page sees it.
     var page: CGSize { self == .phone ? CGSize(width: 360, height: 640) : CGSize(width: 720, height: 405) }
     var isPage: Bool { self == .web || self == .phone }
+    var hasPage: Bool { isPage || self == .call } // the friend's picture is a page, too, but nothing in it can be touched
     /// The part of the window with the page, from its top. A little frame stays around the page.
     var pageBox: CGRect { CGRect(x: 0, y: 0, width: size.width, height: (size.width * page.height / page.width).rounded()) }
     static let frame: CGFloat = 14
@@ -52,6 +57,9 @@ enum Kind: Int, CaseIterable {
         case .game, .camera: return (0.5, 0.95, 0, -24)
         case .voice: return (0.42, 0.85, 0, -23)
         case .keyboard: return (0.76, 0.8, 0, -18)
+        case .chat: return (0.86, 1.05, 0, 3)
+        case .call: return (0.95, 1.15, 0, 4)
+        case .sites: return (0.72, 0.95, 0, -2)
         }
     }
 }
@@ -65,10 +73,12 @@ enum Action: Hashable {
     case speed, colours, larger, around, night, cinema, voice
     case shoot, photo, film
     case web(WebAction), touch(Int), key(Key)
+    case friend(Int), quick(Int), compose, dictate, send, older, newer, telegram
+    case phone, hang, mute, reveal, other
 
     var repeats: Bool {
         switch self {
-        case .smaller, .bigger, .addMinute, .zoom, .web(.up), .web(.down), .web(.back10), .web(.on10), .key(.erase), .key(.space), .key(.text): return true
+        case .smaller, .bigger, .addMinute, .zoom, .web(.up), .web(.down), .web(.back10), .web(.on10), .key(.erase), .key(.space), .key(.text), .older, .newer: return true
         default: return false
         }
     }
@@ -96,12 +106,20 @@ struct Line: Equatable {
     var centred = false
 }
 
+/// One message.
+struct Bubble: Equatable {
+    var text: String, note: String
+    var box: CGRect
+    var mine: Bool
+}
+
 /// Everything a window shows. It is drawn again only when something here changes; the light under
 /// the finger moves all the time, so the shader does that.
 struct Look: Equatable {
     var kind: Kind
     var elements: [Element] = []
     var lines: [Line] = []
+    var bubbles: [Bubble] = []
     var alarm = false
     var held = false   // in your hand
     var locked = false // hangs on the wall
@@ -144,6 +162,16 @@ enum Panel {
 
     // MARK: Drawing
 
+    static let textSize: CGFloat = 34
+
+    /// How big a bubble with this text is.
+    static func bubble(_ text: String, widest: CGFloat) -> CGSize {
+        let style = NSMutableParagraphStyle()
+        style.alignment = .left
+        let size = (text as NSString).boundingRect(with: CGSize(width: widest - 48, height: 2000), options: [.usesLineFragmentOrigin, .usesFontLeading],
+                                                   attributes: [.font: UIFont.monospacedDigitSystemFont(ofSize: textSize, weight: .medium), .paragraphStyle: style], context: nil)
+        return CGSize(width: max(150, size.width.rounded(.up) + 50), height: size.height.rounded(.up) + 28 + 26)
+    }
     static func draw(_ look: Look) {
         let all = CGRect(origin: .zero, size: look.kind.size)
         (look.alarm ? UIColor(red: 0.75, green: 0.25, blue: 0.05, alpha: 0.92) : UIColor(white: 0.1, alpha: 0.65)).setFill() // readable in front of a white wall, too
@@ -152,11 +180,18 @@ enum Panel {
         (look.held ? (look.locked ? UIColor.systemGreen : UIColor(red: 0.3, green: 0.72, blue: 1, alpha: 1)) : UIColor(white: 1, alpha: 0.22)).setStroke()
         shape.lineWidth = look.held ? 18 : 3
         shape.stroke()
-        if look.kind.isPage {
+        if look.kind.hasPage {
             UIColor.black.setFill()
             UIBezierPath(roundedRect: look.kind.pageBox.insetBy(dx: 2, dy: 2), byRoundingCorners: [.topLeft, .topRight], cornerRadii: CGSize(width: 54, height: 54)).fill()
         }
 
+        for bubble in look.bubbles {
+            (bubble.mine ? colour(0x1F6FEB) : UIColor(white: 0.28, alpha: 0.95)).setFill()
+            UIBezierPath(roundedRect: bubble.box, cornerRadius: 30).fill()
+            let inside = bubble.box.insetBy(dx: 24, dy: 14)
+            write(bubble.text, in: inside, size: textSize, weight: .medium)
+            write(bubble.note, in: CGRect(x: inside.minX, y: inside.maxY - 24, width: inside.width, height: 30), size: 23, weight: .medium, colour: UIColor(white: 1, alpha: 0.7), alignment: .right)
+        }
         for line in look.lines {
             write(line.text, in: line.box, size: line.size, weight: line.bold ? .bold : .medium,
                   colour: UIColor(white: 1, alpha: line.alpha), alignment: line.centred ? .center : .left)

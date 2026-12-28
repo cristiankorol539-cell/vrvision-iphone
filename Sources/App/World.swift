@@ -1,4 +1,5 @@
 import AVFoundation
+import Metal
 import QuartzCore
 import UIKit
 import simd
@@ -44,9 +45,9 @@ final class World {
     static let speeds: [(name: String, seconds: Double)] = [("Быстро", 0.5), ("Обычно", 0.7), ("Спокойно", 1.0)]
     static let zooms: [Float] = [2, 3, 5, 8]
     static let sizes: [(name: String, larger: Float)] = [("Как в жизни", 1), ("Крупнее", 1.15), ("Ещё крупнее", 1.3)]
-    private static let big: Set<Kind> = [.web, .phone, .settings, .binoculars, .game, .camera] // the menu moves down for them
+    private static let big: Set<Kind> = [.web, .phone, .settings, .binoculars, .game, .camera, .chat, .call, .sites] // the menu moves down for them
 
-    private static let passing: Set<Kind> = [.menu, .binoculars, .game, .camera, .voice, .keyboard] // not worth remembering for the next time
+    private static let passing: Set<Kind> = [.menu, .binoculars, .game, .camera, .voice, .keyboard, .chat, .call, .sites] // not worth remembering for the next time
 
     let settings: Settings
     let motion = Motion()
@@ -121,7 +122,8 @@ final class World {
     private(set) var shapes: Float = 0 // how much of the LiDAR's shapes, where the camera sees nothing
     var gain: Float { lowLight.gain }
 
-    private var bright = false, brightAt = 0.0 // light enough: the camera needs no help
+    private var sense = DarkSense(), senseAt = 0.0 // is it dark in the room? That, not the picture, decides whether the camera gets help
+    private var switches = 0
     private var away: NSObjectProtocol?
 
     private var gallery = Gallery()
@@ -142,6 +144,7 @@ final class World {
     private var shown = ""
     private var calls = 0, orders = 0, misses = 0
     private var riddles: [String] = [] // what she did not understand
+    private var inCall = false // the friend has the microphone
     private var heard = "", greeted = false // the last words from the microphone; said once whether she listens
 
     // The keyboard
@@ -150,6 +153,20 @@ final class World {
     private var fieldAt = 0.0
     private var menuWaits = false // it comes back after the writing
     private var again = 0         // the same key, pressed on and on
+
+    // Friends
+    private let caller = Caller.shared
+    private let messenger = Messenger.shared
+    private var chatWith: String? // whose messages are shown, and who gets called
+    private var older = 0         // so many messages back
+    private var draft = "", toChat = false // the keyboard writes a message, not into a page
+    private var dictates = false, raw = "" // the next sentence is a message; the sentence as the phone wrote it
+    private var bubbles: [String: CGSize] = [:]
+    private var talk = Caller.Talk.no
+    private var ringAt = 0.0
+    let caster = MTLCreateSystemDefaultDevice().flatMap { Caster($0) }
+    /// What the friend may see just now.
+    var casts: Caller.Show { talk == .on && !caller.broken ? caller.show : .nothing }
 
     private var started = CACurrentMediaTime()
     private var drawn = 0, looks = 0, fingers = 0, measured = 0, pushes = 0, holds = 0
@@ -177,10 +194,11 @@ final class World {
         Web.shared.onField = { [weak self] found, touched in
             guard let self else { return }
             self.field = found
-            if touched, found != nil, !self.isOpen(.keyboard) { self.open(.keyboard); self.quietUntil = CACurrentMediaTime() + 0.6 }
+            if touched, found != nil, !self.isOpen(.keyboard) || self.toChat { self.openKeyboard(chat: false); self.field = found; self.quietUntil = CACurrentMediaTime() + 0.6 }
             self.lookAt = 0
         }
-        voice.onWords = { [weak self] text in self?.heard = String(text.suffix(60)); self?.ear.hear(text, CACurrentMediaTime()) }
+        meet()
+        voice.onWords = { [weak self] text in self?.raw = text; self?.heard = String(text.suffix(60)); self?.ear.hear(text, CACurrentMediaTime()) }
         voice.onSpoken = { [weak self] in
             guard let self, self.waits else { return }
             self.waits = false
@@ -250,6 +268,7 @@ final class World {
         if attentive { attentive = false; Web.shared.hush(false) } // or the film would stay without sound
         voice.stop()
         Web.shared.onField = nil
+        part()
         // The big screen of a film is no place to remember.
         if inRoom { if cinema == nil { room.save(kept, again: true) { [room] in room.stop() } } else { room.stop() } }
         cameras.stop()
@@ -278,7 +297,7 @@ final class World {
         if measure { levelsAt = frame.time }
         lock.unlock()
         if measure {
-            let found = Self.light(frame.pixels).sorted() // only once: it is sorted again for every picture
+            let found = Self.light(frame.pixels).sorted()
             lock.lock()
             levels = found
             lock.unlock()
@@ -306,8 +325,8 @@ final class World {
     }
 
     private func nightCamera() {
-        let on = nightMode != .auto && !bright
-        if inRoom { room.dark(on) } else { cameras.dark(on) }
+        let on = nightMode != .auto
+        if inRoom { room.dark(on, help: sense.dark) } else { cameras.dark(on, help: sense.dark) }
     }
 
     private func take(_ depth: DepthFrame) {
@@ -475,6 +494,7 @@ final class World {
     private func flick(_ direction: Vec3, _ head: Pose, _ t: Double, onPage: Bool) {
         // Hands move quickly while you write, too.
         guard !isOpen(.keyboard), let pane = panes.first(where: { $0.kind.isPage }) else { return }
+        guard !isOpen(.call) || panes.first(where: { $0.kind == .call })?.quad.moved(by: -here).hit(direction) == nil else { return }
         let right = normalize(pane.quad.right), up = -normalize(pane.quad.down), seen = head.turn.inverse.act(direction)
         let place = Vec2(dot(direction, right), dot(direction, up)), view = Vec2(seen.x, seen.y) / max(0.2, -seen.z)
         guard let way = swipe.update(t, place: place, view: view, onPage: onPage) else { return }
@@ -787,13 +807,16 @@ final class World {
     private func run(_ action: Action, on kind: Kind, _ direction: Vec3, _ t: Double) {
         let index = panes.firstIndex { $0.kind == kind }
         switch action {
-        case .open, .site, .close, .gather: quietUntil = t + 0.8
+        case .open, .site, .close, .gather, .phone, .hang, .compose, .telegram: quietUntil = t + 0.8
         case .cinema: quietUntil = t + 1.5 // the screen grows under the resting finger
         default: break
         }
         switch action {
+        case .open(.keyboard): if isOpen(.keyboard), !toChat { close(.keyboard) } else { openKeyboard(chat: false) }
         case .open(let wanted): toggle(wanted)
+        case .friend, .quick, .compose, .dictate, .send, .older, .newer, .telegram, .phone, .hang, .mute, .reveal, .other: social(action, t)
         case .site(let site):
+            if isOpen(.sites) { close(.sites) }
             if Web.shared.site == site, panes.contains(where: { $0.kind == site.kind }) { close(site.kind); return }
             let other: Kind = site.kind == .web ? .phone : .web // there is only one page
             if panes.contains(where: { $0.kind == other }) { close(other) }
@@ -845,7 +868,7 @@ final class World {
             guard Voice.allowed else { tell("Разреши микрофон: Настройки → VR Vision", 5); return }
             listens.toggle()
             UserDefaults.standard.set(listens, forKey: "voice")
-            if listens { voice.start() } else { voice.stop(); ear = Ear(); waits = false }
+            if listens { if !inCall { voice.start() } } else { voice.stop(); ear = Ear(); waits = false }
         case .shoot: if plays { gallery.stop(); keepBest() } else { play(t) }
         case .photo: photoAt = photoAt == nil ? t + 3 : nil
         case .film:
@@ -865,6 +888,16 @@ final class World {
         let latin = keyboard.isLatin, text = keyboard.press(key)
         if keyboard.isLatin != latin { UserDefaults.standard.set(!latin, forKey: "latin") }
         fieldAt = t
+        if toChat {
+            lookAt = 0
+            switch key {
+            case .erase: if !draft.isEmpty { draft.removeLast() }
+            case .enter: sendDraft()
+            case .hide: close(.keyboard); quietUntil = t + 0.8
+            default: if let text { draft += text }
+            }
+            return
+        }
         switch key {
         case .erase: Web.shared.erase()
         case .enter, .hide:
@@ -895,6 +928,15 @@ final class World {
 
     /// Called for every picture.
     private func listen(_ now: Double) {
+        let calling = talk == .on
+        if calling != inCall {
+            inCall = calling
+            if calling {
+                voice.stop()
+                voice.call()
+                tell(caller.show == .nothing ? "На связи. Твою комнату друг не видит" : "На связи", 4)
+            } else if listens, Voice.allowed { voice.start() } else { Voice.onlySound() }
+        }
         if voice.runs {
             voice.check(now)
             if let event = ear.wait(now) {
@@ -909,7 +951,7 @@ final class World {
         if called != attentive {
             attentive = called
             Web.shared.hush(called)
-            if called { Sounds.touch() }
+            if called { Sounds.touch() } else { dictates = false }
         }
         caption(now)
     }
@@ -918,7 +960,7 @@ final class World {
     private func caption(_ now: Double) {
         if listens, !greeted, now - started > 4 {
             greeted = true
-            tell(voice.state == "слушает" ? "Байра слушает. Скажи: «Байра, открой ютуб»" : "Байра: \(voice.state)", 6)
+            tell(!Voice.allowed ? "Байра не слышит: Настройки → VR Vision → «Микрофон» и «Распознавание речи»" : voice.state == "слушает" ? "Байра слушает. Скажи: «Байра, открой ютуб»" : "Байра: \(voice.state)", 6)
         }
         let at = panes.firstIndex { $0.kind == .voice }
         let line = attentive && !ear.said.isEmpty ? ear.said : now < words.until ? words.text : attentive ? "Слушаю…" : nil
@@ -945,6 +987,15 @@ final class World {
 
     private func answer(_ event: Ear.Event, _ now: Double) {
         let asked = ear.lastSaid
+        if dictates, !asked.isEmpty { // it is a message, whatever it sounds like
+            dictates = false
+            ear.sleep()
+            draft += (draft.isEmpty || draft.hasSuffix(" ") ? "" : " ") + raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            lookAt = 0
+            Sounds.press()
+            tell("Проверь и нажми «Отправить»", 4)
+            return
+        }
         switch event {
         case .called:
             calls += 1
@@ -1001,7 +1052,10 @@ final class World {
         }
         switch wish {
         case .open(let thing):
-            if thing == .keyboard, !panes.contains(where: { $0.kind.isPage }) { reply("Сначала открой страницу"); return }
+            if thing == .keyboard {
+                if isOpen(.chat) { openKeyboard(chat: true) } else if panes.contains(where: { $0.kind.isPage }) { openKeyboard(chat: false) } else { reply("Сначала открой страницу или чат") }
+                return
+            }
             show(thing.kind, thing.site)
             tell(thing.site.map { "Открываю \($0.title)" } ?? "Готово")
         case .shut(let thing):
@@ -1044,6 +1098,17 @@ final class World {
             if Web.shared.site != site || !isOpen(site.kind) { show(site.kind, site) } // one that hangs on the wall stays there
             tell(Web.shared.find(text, in: site) ? "Ищу: \(text)" : "Открываю \(site.title)", 4)
         case .write(let text):
+            let words = Words.split(text)
+            if let (friend, rest) = messenger.book.addressed(words) { // «напиши Виталию привет»
+                chatWith = friend.id
+                guard !rest.isEmpty else { show(.chat); openKeyboard(chat: true); return }
+                let spoken = raw.split(separator: " ").suffix(rest.count).joined(separator: " ") // with its capitals and signs
+                let said = Words.split(spoken) == rest ? spoken : rest.joined(separator: " ")
+                messenger.send(said, to: friend)
+                tell("\(friend.name) ← \(said)", 4)
+                return
+            }
+            if isOpen(.chat), field == nil { draft += (draft.isEmpty ? "" : " ") + text; tell("Проверь и скажи «Байра, отправь»", 4); return }
             page {
                 Web.shared.write(text) { [weak self] found in
                     if found == nil { self?.reply("Сначала нажми на поле, куда писать") } else { self?.tell("Пишу: \(text)", 4) }
@@ -1075,6 +1140,23 @@ final class World {
             tell("Огонь!")
         case .time: reply("Сейчас \(Self.clock.string(from: Date()))")
         case .help: reply("Скажи: открой ютуб, включи кино, ближе, на стену или таймер на пять минут"); tell("Открой ютуб · Включи кино · Ближе · На стену", 7)
+        case .phone(let words):
+            if let (friend, _) = messenger.book.addressed(words) { chatWith = friend.id }
+            guard let friend = callee else { reply("Сначала добавь друга на первом экране приложения"); return }
+            if talk == .no { caller.call(friend.id) }
+            tell("Звоню: \(friend.name)", 4)
+        case .pickUp: if talk == .incoming, let partner = caller.partner { caller.call(partner) } else { reply("Никто не звонит") }
+        case .hangUp: if talk == .no { if isOpen(.call) { close(.call) } } else { caller.hang() }
+        case .reveal(let on): if talk == .on { caller.reveal(on ? .room : .nothing) } else { reply("Это работает во время звонка") }
+        case .send: if draft.isEmpty { reply("Нечего отправлять") } else { sendDraft() }
+        case .read:
+            let news = messenger.book.friends.filter { messenger.book.unread($0.id) > 0 }
+            guard let friend = news.first else { reply("Новых сообщений нет"); return }
+            let texts = messenger.book.with(friend.id).filter { !$0.mine && !$0.seen }.suffix(3).map(\.text)
+            chatWith = friend.id
+            messenger.seen(friend.id)
+            reply("\(friend.name) пишет: " + texts.joined(separator: ". "))
+            tell("\(friend.name): " + texts.joined(separator: " · "), 9)
         case .thanks: reply("Пожалуйста")
         case .quiet: reply("Хорошо. Понадоблюсь, позови")
         }
@@ -1112,6 +1194,129 @@ final class World {
         if let index = panes.firstIndex(where: { $0.kind == .web }) { put(index, before.goal, locked: before.locked) }
     }
 
+    // MARK: Friends
+
+    private func meet() {
+        caller.onChange = { [weak self] in self?.callChanged() }
+        caller.onNeed = { [weak self] in self?.caster?.needWhole() }
+        caller.onRate = { [weak self] in self?.caster?.rate($0) }
+        caster?.onConfig = { [weak self] in self?.caller.config($0) }
+        caster?.onPicture = { [weak self] in self?.caller.frame($0, whole: $1, at: $2) }
+        messenger.onMessage = { [weak self] message, friend in
+            guard let self else { return }
+            Sounds.hit()
+            self.lookAt = 0
+            if self.isOpen(.chat), self.chatWith == friend.id { self.older = 0 } else { self.tell("\(friend.name): \(message.text)", 7) }
+            if self.chatWith == nil { self.chatWith = friend.id }
+        }
+        messenger.start()
+        callChanged() // somebody may ring already
+    }
+
+    private func part() {
+        caller.hang()
+        caller.onChange = nil
+        caller.onNeed = nil
+        caller.onRate = nil
+        messenger.onMessage = nil
+        caster?.onPicture = nil
+        caster?.stop()
+    }
+
+    private func callChanged() {
+        messenger.refresh()
+        lookAt = 0
+        guard caller.talk != talk else { return }
+        let before = talk
+        talk = caller.talk
+        if let partner = caller.partner, talk != .no { chatWith = partner }
+        switch talk {
+        case .incoming:
+            ringAt = 0
+            if !isOpen(.call) { open(.call) }
+            tell("\(friend?.name ?? "Друг") звонит. Скажи: «Байра, ответь»", 8)
+        case .out:
+            ringAt = 0
+            if !isOpen(.call) { open(.call) }
+        case .on:
+            Sounds.press()
+            caster?.needWhole()
+            if !isOpen(.call) { open(.call) }
+        case .no:
+            caster?.stop()
+            if isOpen(.call) { close(.call) }
+            if before == .on { tell("Звонок закончился", 3) }
+        }
+    }
+
+    private var friend: Friend? { chatWith.flatMap { messenger.book.friend($0) } ?? messenger.book.latestFirst.first }
+    /// Whoever can be called: not the people from Telegram, a bot cannot ring.
+    private var callee: Friend? {
+        if let friend, friend.telegram == nil { return friend }
+        return messenger.book.latestFirst.first { $0.telegram == nil }
+    }
+
+    private func openKeyboard(chat: Bool) {
+        if isOpen(.keyboard) {
+            if toChat == chat { return }
+            close(.keyboard)
+        }
+        toChat = chat
+        open(.keyboard)
+    }
+
+    private func sendDraft() {
+        guard let friend, !draft.trimmingCharacters(in: .whitespaces).isEmpty else { return }
+        messenger.send(draft, to: friend)
+        draft = ""
+        older = 0
+        Sounds.touch()
+    }
+
+    private func social(_ action: Action, _ t: Double) {
+        switch action {
+        case .friend(let index):
+            guard let one = messenger.book.latestFirst[safe: index] else { return }
+            if one.id != friend?.id { draft = "" }
+            chatWith = one.id
+            older = 0
+            quietUntil = t + 0.5
+        case .quick(let index): if let friend, let text = Self.quick[safe: index] { messenger.send(text, to: friend); older = 0 }
+        case .compose: if isOpen(.keyboard), toChat { close(.keyboard) } else { openKeyboard(chat: true) }
+        case .dictate:
+            guard voice.runs else { tell(talk == .on ? "Во время звонка микрофон у друга" : "Сначала включи Байру в настройках", 4); return }
+            voice.renew()
+            raw = ""
+            dictates = true
+            ear.sleep()
+            ear.wake(CACurrentMediaTime())
+            tell("Говори, я запишу", 4)
+        case .send: sendDraft()
+        case .older: if let friend { older = min(max(0, messenger.book.with(friend.id).count - 3), older + 3) }
+        case .newer: older = max(0, older - 3)
+        case .telegram:
+            guard let name = friend?.at else { return }
+            Web.shared.message(name, draft)
+            draft = ""
+            show(.phone, .telegram)
+        case .phone:
+            if talk == .incoming, let partner = caller.partner { caller.call(partner); return }
+            guard talk == .no, let callee else { return }
+            chatWith = callee.id
+            caller.call(callee.id)
+        case .hang: caller.hang()
+        case .mute: caller.mute(!caller.muted)
+        case .reveal: caller.reveal(Caller.Show(rawValue: (caller.show.rawValue + 1) % 3) ?? .nothing)
+        case .other:
+            let all = messenger.book.friends.filter { $0.telegram == nil }
+            guard let now = all.firstIndex(where: { $0.id == callee?.id }) else { return }
+            chatWith = all[(now + 1) % all.count].id
+        default: break
+        }
+    }
+
+    private static let quick = ["Да", "Нет", "Ок", "Позже"]
+
     // MARK: Windows
 
     private func toggle(_ kind: Kind) {
@@ -1119,6 +1324,7 @@ final class World {
     }
 
     func open(_ kind: Kind) {
+        if kind.isPage, let call = panes.firstIndex(where: { $0.kind == .call }) { put(call, home(.call, left: 46)) } // a film and a friend side by side
         if kind == .keyboard { // it takes the menu's place
             field = nil
             fieldAt = 0
@@ -1142,8 +1348,10 @@ final class World {
         if kind == .binoculars { cameras.closer(false) }
         if kind.isPage {
             Web.shared.pause()
-            if isOpen(.keyboard) { close(.keyboard) }
+            if isOpen(.keyboard), !toChat { close(.keyboard) }
         }
+        if kind == .chat, isOpen(.keyboard), toChat { close(.keyboard) }
+        if kind == .call, talk != .no { caller.hang() } // the microphone must not stay open
         if kind == .keyboard, menuWaits { menuWaits = false; if !isOpen(.menu) { open(.menu) } }
         if kind == .timer, timer.ringing { stopTimer(); timer.left = 300 }
         if kind == .game, plays { gallery.stop(); keepBest() }
@@ -1166,20 +1374,22 @@ final class World {
     /// Where it belongs, with everything else that is open now.
     private func place(for kind: Kind) -> Quad {
         if kind == .menu, panes.contains(where: { Self.big.contains($0.kind) }) { return home(.menu, up: -44) }
-        guard kind == .keyboard, let page = panes.first(where: { $0.kind.isPage }) else { return home(kind) }
+        guard kind == .keyboard, let page = panes.first(where: { toChat ? $0.kind == .chat : $0.kind.isPage }) else { return home(kind) }
         // Right under the page and closer than it, over its buttons: you see at once what you write.
         let head = pose(at: CACurrentMediaTime()), quad = page.goal.moved(by: -head.place), usual = kind.home
-        let edge = quad.corner + quad.right / 2 + quad.down * Float(page.kind.pageBox.height / page.kind.size.height)
+        let edge = quad.corner + quad.right / 2 + quad.down * (toChat ? 0.68 : Float(page.kind.pageBox.height / page.kind.size.height))
         let half = atan(usual.width / kind.aspect / 2 / usual.away), up = (asin(normalize(edge).y) - half) * 180 / .pi - 1
         let ahead = head.turn.act(Vec3(0, 0, -1)), seen = dot(normalize(quad.centre), ahead) > 0.7
         return home(kind, up: min(-12, max(-38, up)), ahead: seen ? quad.centre : nil)
     }
 
-    private func home(_ kind: Kind, up: Float? = nil, ahead: Vec3? = nil) -> Quad {
+    private func home(_ kind: Kind, up: Float? = nil, ahead: Vec3? = nil, left: Float? = nil) -> Quad {
         let head = pose(at: CACurrentMediaTime()), look = ahead ?? head.turn.act(Vec3(0, 0, -1))
         // The phone reaches further down: these stand beside it then.
         let beside = [Kind.binoculars, .game, .camera].contains(kind) && isOpen(.phone)
-        let yaw = atan2(-look.x, -look.z) + (beside ? -27 : kind.home.left) * .pi / 180
+        // What you look at stays free: the friend comes to its left, the messages to its right.
+        let film = isOpen(.web) || isOpen(.phone), aside: Float = kind == .call && film ? 46 : kind == .chat && (film || isOpen(.call)) ? -46 : kind.home.left
+        let yaw = atan2(-look.x, -look.z) + (left ?? (beside ? -27 : aside)) * .pi / 180
         let pitch = (up ?? (beside ? -8 : kind.home.up)) * .pi / 180
         let direction = Vec3(-sin(yaw) * cos(pitch), sin(pitch), -cos(yaw) * cos(pitch))
         return .facing(direction, distance: kind.home.away, width: kind.home.width, aspect: kind.aspect).moved(by: head.place)
@@ -1216,8 +1426,10 @@ final class World {
         if let at = photoAt {
             if now >= at { photoAt = nil; saving = "Сохраняю…"; recorder.photo(); Sounds.picture(); lookAt = 0 }
         }
+        if talk == .incoming || talk == .out, now - ringAt > (talk == .out ? 4 : 2.5) { ringAt = now; if talk == .out { Sounds.touch() } else { Sounds.finish() } }
+        if isOpen(.chat), let friend, older == 0, messenger.book.unread(friend.id) > 0 { messenger.seen(friend.id) }
         listen(now)
-        if now - fieldAt > 0.7, isOpen(.keyboard) { fieldAt = now; Web.shared.askField() } // the page may change it, too
+        if now - fieldAt > 0.7, isOpen(.keyboard), !toChat { fieldAt = now; Web.shared.askField() } // the page may change it, too
         guard now - lookAt > 0.1 else { return } // clocks and words do not need every picture
         lookAt = now
         for index in panes.indices { panes[index].look = look(panes[index].kind) }
@@ -1229,11 +1441,13 @@ final class World {
         let light = levels
         lock.unlock()
         lowLight.update(light, nightMode, dt: dt)
-        // Somebody switches the light on, or it is morning: the camera goes back to its usual way.
-        if nightMode == .auto { bright = false }
-        else if !light.isEmpty, tickAt - brightAt > 3 {
-            let usual = light.sorted()[light.count * 6 / 10]
-            if bright == (usual < (bright ? 0.2 : 0.5)) { bright.toggle(); brightAt = tickAt; nightCamera() }
+        // Somebody switches the light on, or it is morning: the camera needs no help any more.
+        if nightMode != .auto, !light.isEmpty, tickAt - senseAt > 0.25 {
+            senseAt = tickAt
+            if let how = inRoom ? room.exposure : cameras.exposure, sense.update(tickAt, picture: light[light.count * 6 / 10], seconds: how.seconds, sensitivity: how.sensitivity) {
+                switches += 1
+                nightCamera()
+            }
         }
         lock.lock()
         lighter = lowLight.gain
@@ -1310,11 +1524,14 @@ final class World {
                 Line(text: Self.clock.string(from: Date()), box: CGRect(x: 1040, y: 34, width: 200, height: 80), size: 58, bold: true),
                 Line(text: voice.runs ? "Скажи «Байра, открой ютуб» или наведи палец на кнопку и держи" : "Кнопка: наведи палец и держи. Окно: возьми щипком, как планшет", box: CGRect(x: 36, y: 706, width: 1208, height: 46), size: 34, alpha: 0.9, centred: true),
             ]
-            row(122, 150, Site.allCases.map { tile($0) })
+            row(122, 150, Site.first.map { tile($0) } + [button(.open(.sites), "Ещё", "square.grid.2x2.fill", note: Site.first.contains(Web.shared.site) || isOpen(Web.shared.site.kind).isEmpty ? isOpen(.sites) : Web.shared.site.title, colour: 0x3E4C63)])
+            let unread = messenger.book.allUnread
             row(288, 150, [
-                button(.open(.game), "Тир", "target", note: gallery.best > 0 ? "Рекорд \(gallery.best)" : isOpen(.game), colour: 0xB3261E),
+                button(.open(.chat), "Чат", "bubble.left.and.bubble.right.fill", note: unread > 0 ? "Новых: \(unread)" : isOpen(.chat), on: unread > 0, colour: 0x1F6FEB),
+                button(.open(.call), "Звонок", "video.fill", note: talk == .on ? talkText : talk == .incoming ? "Звонят!" : isOpen(.call), colour: 0x2B9E4F),
                 button(.open(.camera), "Камера", "camera.viewfinder", note: filmFrom != nil ? "Снимаю" : isOpen(.camera), colour: 0x6B4FBB),
                 button(.open(.binoculars), "Бинокль", "binoculars.fill", note: isOpen(.binoculars), colour: 0x178F86),
+                button(.open(.game), "Тир", "target", note: gallery.best > 0 ? "Рекорд \(gallery.best)" : isOpen(.game), colour: 0xB3261E),
                 button(.open(.timer), "Таймер", "timer", note: timer.endAt != nil ? clockText : isOpen(.timer), colour: 0xC96A10),
             ])
             row(454, 150, [
@@ -1379,12 +1596,36 @@ final class World {
                 button(.voice, "Байра", "waveform", note: !Voice.allowed ? "Нет доступа" : listens ? "Слушает" : "Выключена", on: voice.runs),
                 button(.colours, "Глубина", "cube.transparent", note: hasLidar ? (colours ? "Включена" : "Выключена") : "Нужен лидар", on: colours, works: hasLidar),
             ])
+        case .sites:
+            look.lines = [
+                Line(text: "Все сайты", box: CGRect(x: 56, y: 34, width: 700, height: 80), size: 58, bold: true),
+                Line(text: "Войти в аккаунты удобнее на первом экране приложения, там обычная клавиатура", box: CGRect(x: 36, y: 452, width: 1208, height: 46), size: 32, alpha: 0.85, centred: true),
+            ]
+            row(122, 150, Site.allCases.prefix(5).map { tile($0) })
+            row(288, 150, Site.allCases.dropFirst(5).map { tile($0) })
+        case .call:
+            let y = kind.pageBox.maxY + 18, name = callee?.name ?? "друг"
+            switch talk {
+            case .no:
+                var keys = [button(.phone, callee == nil ? "Друзей пока нет" : "Позвонить", "video.fill", note: callee == nil ? "Добавь на первом экране" : name, colour: 0x2B9E4F, works: callee != nil)]
+                if messenger.book.friends.filter({ $0.telegram == nil }).count > 1 { keys.append(button(.other, "Другой друг", "person.2.fill")) }
+                row(y, 116, keys)
+            case .out: row(y, 116, [button(.hang, "Отменить", "phone.down.fill", note: name, colour: 0xD9302C)])
+            case .incoming: row(y, 116, [button(.phone, "Ответить", "video.fill", note: name, colour: 0x2B9E4F), button(.hang, "Отклонить", "phone.down.fill", colour: 0xD9302C)])
+            case .on:
+                row(y, 116, [
+                    button(.mute, caller.muted ? "Без звука" : "Микрофон", caller.muted ? "mic.slash.fill" : "mic.fill", note: caller.deaf ? "Нет доступа" : talkText, on: caller.muted),
+                    button(.reveal, "Друг видит", caller.show == .nothing ? "eye.slash.fill" : "eye.fill", note: caller.show.title, on: caller.show != .nothing, colour: caller.show == .nothing ? 0 : 0xC96A10),
+                    button(.hang, "Завершить", "phone.down.fill", colour: 0xD9302C),
+                ])
+            }
+        case .chat: chat(&look)
         case .voice:
             let long = shown.count > 40, text = shown.count > 76 ? "…" + shown.suffix(75) : shown
             look.lines = [Line(text: text, box: CGRect(x: 20, y: long ? 18 : 38, width: 960, height: long ? 96 : 60), size: long ? 36 : 40, bold: true, centred: true)]
         case .keyboard:
-            let text = field?.shown ?? "", hint = field == nil ? "Нажми на поле на странице" : field!.hint.isEmpty ? "Пиши сюда" : field!.hint
-            look.lines = [Line(text: text.isEmpty ? hint : (text.count > 38 ? "…" + text.suffix(37) : text) + (field == nil ? "" : "|"),
+            let text = toChat ? draft : field?.shown ?? "", hint = toChat ? "Сообщение: \(friend?.name ?? "")" : field == nil ? "Нажми на поле на странице" : field!.hint.isEmpty ? "Пиши сюда" : field!.hint
+            look.lines = [Line(text: text.isEmpty ? hint : (text.count > 38 ? "…" + text.suffix(37) : text) + (field == nil && !toChat ? "" : "|"),
                                box: CGRect(x: 52, y: 22, width: size.width - 104, height: 80), size: 52, bold: true, alpha: text.isEmpty ? 0.55 : 1)]
             look.elements = keyboard.keys.map { one in
                 var made = Element(action: .key(one.key), box: one.box)
@@ -1392,7 +1633,11 @@ final class World {
                 case .text(let letter): made.title = letter.uppercased(); made.letter = true // like on every keyboard: easier to read
                 case .space: made.title = "Пробел"
                 case .erase: made.symbol = "delete.left.fill"; made.letter = true
-                case .enter: made.title = field?.search == true ? "Найти" : "Ввод"; made.symbol = field?.search == true ? "magnifyingglass" : "return"; made.colour = 0x2F6FDE
+                case .enter:
+                    let search = field?.search == true && !toChat
+                    made.title = toChat ? "Отправить" : search ? "Найти" : "Ввод"
+                    made.symbol = toChat ? "paperplane.fill" : search ? "magnifyingglass" : "return"
+                    made.colour = 0x2F6FDE
                 case .shift: made.symbol = keyboard.capital ? "shift.fill" : "shift"; made.on = keyboard.capital; made.letter = true
                 case .language: made.title = keyboard.isLatin ? "РУ" : "EN"
                 case .signs: made.title = keyboard.page == .signs ? (keyboard.isLatin ? "ABC" : "АБВ") : "123"
@@ -1422,6 +1667,65 @@ final class World {
         look.held = held?.kind == kind || moving?.kind == kind
         look.locked = panes.first { $0.kind == kind }?.locked ?? false
         return look
+    }
+
+    /// Friends on the left, what was written on the right, and under it everything for an answer.
+    private func chat(_ look: inout Look) {
+        let book = messenger.book, all = book.latestFirst, left: CGFloat = 420, wide: CGFloat = 824
+        guard let friend else {
+            look.lines = [
+                Line(text: "Пока никого нет", box: CGRect(x: 0, y: 260, width: 1280, height: 90), size: 64, bold: true, centred: true),
+                Line(text: "На первом экране приложения нажми «Друзья», добавь друга\nи отправь ему ссылку. Там же подключается Telegram", box: CGRect(x: 0, y: 370, width: 1280, height: 110), size: 38, alpha: 0.85, centred: true),
+            ]
+            return
+        }
+        for (index, one) in all.prefix(6).enumerated() {
+            let unread = book.unread(one.id), here = messenger.online.contains(one.id)
+            look.elements.append(Element(action: .friend(index), box: CGRect(x: 36, y: 36 + CGFloat(index) * 134, width: 360, height: 122), title: one.name,
+                                         note: unread > 0 ? "Новых: \(unread)" : one.telegram != nil ? "Telegram" : here ? "В сети" : "Не в сети", on: one.id == friend.id, colour: unread > 0 ? 0x1F6FEB : 0))
+        }
+        // From the newest upwards, as many as fit.
+        var bottom: CGFloat = 584
+        for message in book.with(friend.id).dropLast(older).reversed() {
+            let size = bubbles[message.id] ?? Panel.bubble(message.text, widest: 660)
+            bubbles[message.id] = size
+            let tall = min(size.height, 548)
+            guard bottom - tall >= 34 else { break }
+            let note = Self.clock.string(from: Date(timeIntervalSince1970: message.t)) + (message.mine ? message.arrived ? " ✓" : " …" : "")
+            look.bubbles.append(Bubble(text: message.text, note: note, box: CGRect(x: message.mine ? left + wide - size.width : left, y: bottom - tall, width: size.width, height: tall), mine: message.mine))
+            bottom -= tall + 12
+        }
+        if look.bubbles.isEmpty { look.lines.append(Line(text: "Напиши \(friend.name) первым", box: CGRect(x: left, y: 280, width: wide, height: 60), size: 40, alpha: 0.7, centred: true)) }
+
+        func keys(_ y: CGFloat, _ items: [(Element, CGFloat)]) {
+            let gap: CGFloat = 14, all = items.reduce(0) { $0 + $1.1 }
+            var x = left
+            for (item, part) in items {
+                var placed = item
+                placed.box = CGRect(x: x, y: y, width: (wide - gap * CGFloat(items.count - 1)) * part / all, height: 78)
+                x = placed.box.maxX + gap
+                look.elements.append(placed)
+            }
+        }
+        func key(_ action: Action, _ title: String, _ symbol: String = "", colour: UInt32 = 0, works: Bool = true, on: Bool = false) -> Element {
+            Element(action: action, box: .zero, title: title, symbol: symbol, works: works, on: on, colour: colour)
+        }
+        let short = draft.count > 34 ? "…" + draft.suffix(33) : draft
+        keys(596, [(key(.compose, draft.isEmpty ? "Написать" : short, "keyboard"), 5), (key(.dictate, dictates ? "Слушаю…" : "Сказать", "mic.fill", on: dictates), 2.2)])
+        var answers: [(Element, CGFloat)] = []
+        for (index, text) in Self.quick.enumerated() { answers.append((key(.quick(index), text), 1.6)) }
+        answers.append((key(.older, "", "arrow.up"), 1))
+        answers.append((key(.newer, "", "arrow.down", works: older > 0), 1))
+        keys(680, answers)
+        var last: [(Element, CGFloat)] = [(key(.send, "Отправить", "paperplane.fill", colour: 0x1F6FEB, works: !draft.isEmpty), 3)]
+        if friend.telegram == nil { last.append((key(.phone, "Позвонить", "video.fill", colour: 0x2B9E4F, works: talk == .no), 3)) }
+        if friend.at != nil { last.append((key(.telegram, "В Telegram", "paperplane", colour: 0x2A9BD8), 3)) }
+        keys(764, last)
+    }
+
+    private var talkText: String {
+        let seconds = Int(CACurrentMediaTime() - (caller.talkingSince ?? CACurrentMediaTime()))
+        return String(format: "%d:%02d", seconds / 60, seconds % 60)
     }
 
     private static let clock: DateFormatter = {
@@ -1454,6 +1758,20 @@ final class World {
         DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [self] in
             if let kind = ["youtube": Kind.web, "page": .phone, "timer": .timer, "binoculars": .binoculars, "settings": .settings, "walk": .web, "cinema": .web, "keyboard": .web, "game": .game, "camera": .camera][wanted] {
                 if kind.isPage { run(.site(kind == .phone ? .tiktok : .youtube), on: .menu, Vec3(0, 0, -1), 0) } else { open(kind) }
+            }
+            if wanted == "sites" { open(.sites) }
+            if wanted == "chat" {
+                messenger.pretend("test1", "Виталий", [(false, "Йо, ты где?"), (true, "Сижу в очках, смотрю ютуб на стене 😎"), (false, "Да ладно! Покажи, как это выглядит. Я сейчас дома, могу созвониться минут через десять"), (true, "Давай, жду")])
+                messenger.pretend("test2", "Максим", [(false, "Привет")])
+                chatWith = "test1"
+                open(.chat)
+            }
+            if wanted == "call" { // the friend calls: answer, and show everything
+                messenger.pretend(ProcessInfo.processInfo.environment["FRIEND"] ?? "none", "Виталий")
+                Foundation.Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [self] _ in
+                    if talk == .incoming, let partner = caller.partner { caller.call(partner) }
+                    if talk == .on, caller.show == .nothing { caller.reveal(.all) }
+                }
             }
             if ["page", "cinema"].contains(wanted) {
                 Web.shared.view.loadHTMLString("<body style='margin:0;background:#063;color:#fff;font:40px sans-serif'><div style='position:absolute;inset:0;border:14px solid #fc0'></div><p style='text-align:center;margin-top:150px'>PAGE <span id=n>0</span></p><script>setInterval(()=>n.textContent++,100)</script>", baseURL: nil)
@@ -1492,7 +1810,7 @@ final class World {
                     if now - flash.t > 0.9 { fire(misses ? normalize(way + Vec3(0.12, 0.16, 0)) : way, now); misses.toggle() }
                     return
                 }
-                if ["cinema", "voice"].contains(wanted) { return } // a finger resting on "Кино" would end the film
+                if ["cinema", "voice", "call", "chat"].contains(wanted) { return } // a finger resting on "Кино" would end the film
                 if wanted == "walk" { // half a metre to the side: the windows must stay where they are
                     lock.lock()
                     latestPose = (0, Pose(place: Vec3(Float(min(0.5, t * 0.2)), 0, 0)))
@@ -1538,6 +1856,8 @@ final class World {
             lines.append(heard.isEmpty ? "Слов не услышала ни разу" : "Последние слова: «\(heard)»")
             if !riddles.isEmpty { lines.append("Не поняла: " + riddles.map { "«\($0)»" }.joined(separator: ", ")) }
         }
+        if !caller.stats.isEmpty { lines.append("Звонок: \(caller.stats)") }
+        if nightMode != .auto { lines.append("Ночь: \(nightMode.title), камера меняла свет: \(switches)") }
         lines.append("Нагрев: \(["нет", "слабый", "сильный", "опасный"][min(3, ProcessInfo.processInfo.thermalState.rawValue)]), экран \(UIScreen.main.maximumFramesPerSecond) Гц")
         lines.append("Датчик движения: \(motion.works ? "работает" : "молчит")")
         lines.append("Экран: \(Int(Double(drawn) / seconds)) к/с, рука: \(Int(handTime * 1000)) мс, проба: \(Int(seconds)) с")
@@ -1552,6 +1872,12 @@ private extension Thing {
         case .tiktok: return .tiktok
         case .instagram: return .instagram
         case .telegram: return .telegram
+        case .gmail: return .gmail
+        case .x: return .x
+        case .facebook: return .facebook
+        case .twitch: return .twitch
+        case .soundcloud: return .soundcloud
+        case .google: return .google
         default: return nil
         }
     }
@@ -1565,7 +1891,10 @@ private extension Thing {
         case .timer: return .timer
         case .settings: return .settings
         case .keyboard: return .keyboard
-        case .youtube, .tiktok, .instagram, .telegram: return site?.kind ?? .web
+        case .chat: return .chat
+        case .call: return .call
+        case .sites: return .sites
+        default: return site?.kind ?? .web
         }
     }
 }

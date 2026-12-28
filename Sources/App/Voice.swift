@@ -96,6 +96,15 @@ final class Voice: NSObject, AVSpeechSynthesizerDelegate {
         try? session.setActive(true)
     }
 
+    /// A call needs the microphone for itself.
+    func call() {
+        queue.async {
+            let session = AVAudioSession.sharedInstance()
+            try? session.setCategory(.playAndRecord, mode: .default, options: [.mixWithOthers, .defaultToSpeaker, .allowBluetoothA2DP])
+            try? session.setActive(true)
+        }
+    }
+
     /// Called for every picture: after a phone call or with other headphones the microphone starts anew.
     func check(_ now: Double) {
         guard runs else { return }
@@ -311,7 +320,8 @@ final class Voice: NSObject, AVSpeechSynthesizerDelegate {
         let made = SFSpeechAudioBufferRecognitionRequest()
         made.requiresOnDeviceRecognition = true
         made.shouldReportPartialResults = true
-        made.contextualStrings = ["Байра", "Байра, открой ютуб", "Байра, включи кино", "тикток", "инстаграм", "телеграм", "бинокль", "тир", "на стену", "ко мне"]
+        made.contextualStrings = ["Байра", "Байра, открой ютуб", "Байра, включи кино", "тикток", "инстаграм", "телеграм", "бинокль", "тир", "на стену", "ко мне",
+                                   "Байра, ответь", "Байра, позвони", "Байра, напиши", "Байра, прочитай сообщения"]
         lock.lock()
         guard beginning else { lock.unlock(); return } // meanwhile nobody wants it any more
         round += 1

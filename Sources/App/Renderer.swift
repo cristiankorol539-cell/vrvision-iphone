@@ -1,5 +1,6 @@
 import MetalKit
 import UIKit
+import WebKit
 import simd
 
 /// The same order as in Shader.swift.
@@ -79,7 +80,7 @@ private final class PaneArt {
 
 final class Renderer: NSObject, MTKViewDelegate {
     private let world: World
-    private let stage: WebStage
+    private let stage: WebStage, friend: WebStage
     private let device: MTLDevice
     private let queue: MTLCommandQueue
     private let room: MTLRenderPipelineState
@@ -99,9 +100,10 @@ final class Renderer: NSObject, MTKViewDelegate {
 
     struct Failure: LocalizedError { let errorDescription: String? }
 
-    init(view: MTKView, world: World, stage: WebStage) throws {
+    init(view: MTKView, world: World, stage: WebStage, friend: WebStage) throws {
         self.world = world
         self.stage = stage
+        self.friend = friend
         guard let device = view.device, let queue = device.makeCommandQueue(),
               let blank = TextureRing(device, .rgba8Unorm, width: 1, height: 1, mipmaps: false)
         else { throw Failure(errorDescription: "графика не запустилась") }
@@ -181,7 +183,7 @@ final class Renderer: NSObject, MTKViewDelegate {
         let panes = world.panes
         for pane in panes { draw(pane, commands) }
         // The web page is an ordinary view: it must move together with the picture under it.
-        let withPage = panes.contains { $0.kind.isPage }
+        let withPage = panes.contains { $0.kind.hasPage }
         if let layer = view.layer as? CAMetalLayer, layer.presentsWithTransaction != withPage { layer.presentsWithTransaction = withPage }
         let pose = world.pose(at: now), head = pose.turn, back = head.inverse
         var u = Uniforms()
@@ -215,7 +217,7 @@ final class Renderer: NSObject, MTKViewDelegate {
         }
         let zoom = world.zoom
         u.binoculars = SIMD4(zoom, 0.42, 0, 0)
-        if zoom > 0, let seen, let frame = world.closer, now - frame.time < 0.3,
+        if zoom > 0, let seen, let frame = world.closer, now - frame.time < 1, // a moment without a new one: better the last than another camera's
            let made = texture(of: frame.pixels), let picture = CVMetalTextureGetTexture(made) {
             kept.append(made)
             closer = picture
@@ -249,25 +251,31 @@ final class Renderer: NSObject, MTKViewDelegate {
         let beyond = u.show.x > 0 && dim(video, tint, u, commands) ? light : empty
         guard let pass = view.currentRenderPassDescriptor, let drawable = view.currentDrawable,
               let encoder = commands.makeRenderCommandEncoder(descriptor: pass) else { commands.commit(); return }
-        encoder.setFragmentBytes(&u, length: MemoryLayout<Uniforms>.stride, index: 0)
-        encoder.setRenderPipelineState(room)
-        encoder.setFragmentTexture(video, index: 0)
-        encoder.setFragmentTexture(depth, index: 1)
-        encoder.setFragmentTexture(closer, index: 2)
-        encoder.setFragmentTexture(tint, index: 3)
-        encoder.setFragmentTexture(beyond, index: 4)
-        encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
-
         let marks = world.marks(now, pose)
-        if !marks.isEmpty {
-            encoder.setRenderPipelineState(shots)
-            encoder.setFragmentBytes(marks, length: marks.count * MemoryLayout<SIMD4<Float>>.stride, index: 1)
+        /// The room itself, also for the friend.
+        func place(_ encoder: MTLRenderCommandEncoder, _ u: inout Uniforms) {
+            encoder.setFragmentBytes(&u, length: MemoryLayout<Uniforms>.stride, index: 0)
+            encoder.setRenderPipelineState(room)
+            encoder.setFragmentTexture(video, index: 0)
+            encoder.setFragmentTexture(depth, index: 1)
+            encoder.setFragmentTexture(closer, index: 2)
+            encoder.setFragmentTexture(tint, index: 3)
+            encoder.setFragmentTexture(beyond, index: 4)
             encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+            if !marks.isEmpty {
+                encoder.setRenderPipelineState(shots)
+                encoder.setFragmentBytes(marks, length: marks.count * MemoryLayout<SIMD4<Float>>.stride, index: 1)
+                encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+            }
+            encoder.setRenderPipelineState(window)
+            encoder.setFragmentTexture(video, index: 2)
         }
+        place(encoder, &u)
 
-        encoder.setRenderPipelineState(window)
-        encoder.setFragmentTexture(video, index: 2)
-        var page: (corners: [Vec3], away: Float, opacity: Float, size: CGSize)?
+        typealias Page = (corners: [Vec3], away: Float, opacity: Float, size: CGSize)
+        var page: Page?, call: Page?
+        var parts: [(uniforms: PaneUniforms, texture: MTLTexture)] = [] // the same windows once more, for the friend
+        let casts = world.casts
         func four(_ box: CGRect) -> SIMD4<Float> { SIMD4(Float(box.minX), Float(box.minY), Float(box.width), Float(box.height)) }
         for pane in windows {
             guard let drawing = art[pane.kind], drawing.filled else { continue }
@@ -283,8 +291,10 @@ final class Renderer: NSObject, MTKViewDelegate {
             }
             encoder.setFragmentBytes(&w, length: MemoryLayout<PaneUniforms>.stride, index: 1)
             encoder.setFragmentTexture(drawing.textures.current, index: 0)
-            if quad.corners.contains(where: { back.act($0).z < 0 }) { encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3) } // not behind you
-            if pane.kind.isPage {
+            let ahead = quad.corners.contains { back.act($0).z < 0 } // not behind you
+            if ahead { encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3) }
+            if casts == .all, ahead { w.look.x = 0; parts.append((w, drawing.textures.current)) }
+            if pane.kind.hasPage {
                 let box = pane.kind.pageBox.insetBy(dx: Kind.frame, dy: Kind.frame)
                 let left = Float(box.minX / size.width), top = Float(box.minY / size.height)
                 let wide = Float(box.width / size.width), high = Float(box.height / size.height)
@@ -292,8 +302,14 @@ final class Renderer: NSObject, MTKViewDelegate {
                 let r: Vec3 = quad.right * wide, d: Vec3 = quad.down * high
                 // The page lies over everything, so it steps back behind a wall or a closer window.
                 let part = Quad(corner: c, right: r, down: d) // the keyboard may lie over the buttons
-                let covered = world.hidden(pane.world, pose) || windows.contains { !$0.kind.isPage && $0.kind != .voice && length($0.quad.centre) < away && ($0.kind == .keyboard ? part : quad).hit($0.quad.centre) != nil }
-                if !covered { page = ([c, c + r, c + r + d, c + d].map { back.act($0) }, away, soft, pane.kind.page) }
+                let covered = world.hidden(pane.world, pose) || windows.contains { !$0.kind.hasPage && $0.kind != .voice && length($0.quad.centre) < away && ($0.kind == .keyboard ? part : quad).hit($0.quad.centre) != nil }
+                if !covered {
+                    let found: Page = ([c, c + r, c + r + d, c + d].map { back.act($0) }, away, soft, pane.kind.page)
+                    if pane.kind == .call { call = found } else { page = found }
+                }
+                if casts == .all, ahead, pane.kind.isPage, let still = snapshot(now) {
+                    parts.append((PaneUniforms(place: part.toPlace * simd_float3x3(head), look: SIMD4(0, away, soft, 0), size: SIMD4(Float(still.width), Float(still.height), 0, 0)), still))
+                }
             }
         }
         let points = world.dots(pose, parallax)
@@ -309,7 +325,12 @@ final class Renderer: NSObject, MTKViewDelegate {
         }
         encoder.endEncoding()
 
-        let map = EyeMap(layout: layout, size: size, parallax: page.map { parallax($0.away) } ?? 0)
+        func lay() {
+            let tip = pointer.map { back.act($0.direction) }, full = pointer?.progress ?? 0, ready = pointer?.ready ?? false
+            let callFirst = (call?.away ?? .infinity) < (page?.away ?? .infinity)
+            stage.show(page?.corners, of: page?.size, EyeMap(layout: layout, size: size, parallax: page.map { parallax($0.away) } ?? 0), opacity: page?.opacity ?? 0, finger: tip, progress: full, ready: ready, inFront: !callFirst)
+            friend.show(call?.corners, of: call?.size, EyeMap(layout: layout, size: size, parallax: call.map { parallax($0.away) } ?? 0), opacity: call?.opacity ?? 0, finger: tip, progress: full, ready: false, inFront: callFirst)
+        }
 
         let untilDrawn = kept // the camera pictures must live until then
         commands.addCompletedHandler { _ in _ = untilDrawn }
@@ -318,14 +339,67 @@ final class Renderer: NSObject, MTKViewDelegate {
             commands.waitUntilScheduled()
             // The page and the picture under it change in the same moment.
             CATransaction.begin()
-            stage.show(page?.corners, of: page?.size, map, opacity: page?.opacity ?? 0, finger: pointer.map { back.act($0.direction) }, progress: pointer?.progress ?? 0, ready: pointer?.ready ?? false)
+            lay()
             drawable.present()
             CATransaction.commit()
         } else {
-            stage.show(page?.corners, of: page?.size, map, opacity: page?.opacity ?? 0, finger: pointer.map { back.act($0.direction) }, progress: pointer?.progress ?? 0, ready: pointer?.ready ?? false)
+            lay()
             commands.present(drawable)
             commands.commit()
         }
+
+        // For the friend: one picture instead of two, in the camera's own shape, and never in the way of yours.
+        guard casts != .nothing, u.show.x > 0, let caster = world.caster, let canvas = caster.canvas(now, hot: ProcessInfo.processInfo.thermalState.rawValue >= ProcessInfo.ThermalState.serious.rawValue) else { return }
+        let sketch = MTLRenderPassDescriptor()
+        sketch.colorAttachments[0].texture = canvas.texture
+        sketch.colorAttachments[0].loadAction = .dontCare
+        sketch.colorAttachments[0].storeAction = .store
+        guard let more = queue.makeCommandBuffer(), let sheet = more.makeRenderCommandEncoder(descriptor: sketch) else { caster.drop(); return }
+        let flat = ViewLayout.make(stereo: false, width: Float(Caster.width), height: Float(Caster.height), halfTangent: halfTangent, aspect: aspect, eyes: settings.eyes)
+        var v = u
+        v.layout = SIMD4(0, flat.eyeAspect, flat.scale, flat.shift)
+        v.optics = SIMD4(flat.lens, 0, 0, plays ? 1 : 0)
+        place(sheet, &v)
+        for var part in parts {
+            sheet.setFragmentBytes(&part.uniforms, length: MemoryLayout<PaneUniforms>.stride, index: 1)
+            sheet.setFragmentTexture(part.texture, index: 0)
+            sheet.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+        }
+        if casts == .all, u.cursor.w > 0 {
+            sheet.setRenderPipelineState(cursor)
+            sheet.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+        }
+        sheet.endEncoding()
+        more.addCompletedHandler { _ in
+            withExtendedLifetime((untilDrawn, canvas.keep)) {}
+            caster.pack(canvas.pixels, now)
+        }
+        more.commit()
+    }
+
+    private var still: MTLTexture?
+    private var stillAt = 0.0, taking = false
+
+    /// The page as a picture, a few times a second: only for the friend. You see the page itself.
+    private func snapshot(_ now: Double) -> MTLTexture? {
+        if !taking, now - stillAt > 0.2 {
+            taking = true
+            stillAt = now
+            let how = WKSnapshotConfiguration()
+            how.afterScreenUpdates = false
+            Web.shared.view.takeSnapshot(with: how) { [weak self] image, _ in
+                guard let self else { return }
+                guard let picture = image?.cgImage else { self.taking = false; return }
+                self.painter.async {
+                    let made = try? MTKTextureLoader(device: self.device).newTexture(cgImage: picture, options: [.SRGB: false, .textureUsage: MTLTextureUsage.shaderRead.rawValue])
+                    DispatchQueue.main.async {
+                        if let made { self.still = made }
+                        self.taking = false
+                    }
+                }
+            }
+        }
+        return still
     }
 
     /// The camera's picture as a texture. In two parts (light, colour) when it comes from ARKit.
