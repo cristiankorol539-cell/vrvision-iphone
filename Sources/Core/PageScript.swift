@@ -72,6 +72,34 @@ enum PageScript {
     })
     """
 
+    /// Films stay in the page. A film without "playsinline" (all of TikTok's page for computers) takes the whole
+    /// phone when it is played on an iPhone, and one picture over both eyes is useless in the goggles.
+    static let stay = """
+    (function(){
+      if(window.__vrStay) return; window.__vrStay=true;
+      var V=HTMLVideoElement.prototype, M=HTMLMediaElement.prototype, films=document.getElementsByTagName('video');
+      function keep(v){
+        try{ if(v.tagName==='VIDEO'&&!v.hasAttribute('playsinline')){ v.setAttribute('playsinline',''); v.setAttribute('webkit-playsinline',''); } }catch(e){}
+      }
+      function all(){ for(var i=0;i<films.length;i++) keep(films[i]); }
+      var play=M.play, mode=V.webkitSetPresentationMode;
+      try{ M.play=function(){ keep(this); return play.apply(this,arguments); }; }catch(e){}
+      ['webkitEnterFullscreen','webkitEnterFullScreen'].forEach(function(name){ try{ V[name]=function(){}; }catch(e){} });
+      if(mode) try{ V.webkitSetPresentationMode=function(to){ if(to==='inline') return mode.call(this,to); }; }catch(e){}
+      try{ new MutationObserver(all).observe(document,{childList:true,subtree:true}); }catch(e){}
+      all();
+      // It has got out all the same: back into the page, and on with the film if it was playing.
+      document.addEventListener('webkitbeginfullscreen',function(e){
+        var v=e.target; v.__vrWasOn=!v.paused; keep(v);
+        setTimeout(function(){ try{ v.webkitExitFullscreen(); }catch(x){} },0);
+      },true);
+      document.addEventListener('webkitendfullscreen',function(e){
+        var v=e.target; if(!v.__vrWasOn) return; v.__vrWasOn=false;
+        setTimeout(function(){ if(v.paused){ var p=v.play(); if(p&&p.catch) p.catch(function(){}); } },150);
+      },true);
+    })()
+    """
+
     /// The film in the middle of the page: pages with many films have many of them.
     static let film = """
     (function(){
