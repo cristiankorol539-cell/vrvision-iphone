@@ -7,7 +7,7 @@ import simd
 struct LowLight {
     enum Mode: Int, CaseIterable {
         case auto, more, lidar
-        var title: String { ["Сама", "Ярче", "Лидар"][rawValue] }
+        var title: String { ["Авто", "Ярче", "Лидар"][rawValue] }
     }
 
     private(set) var gain: Float = 1

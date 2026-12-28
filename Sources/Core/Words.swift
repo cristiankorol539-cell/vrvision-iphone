@@ -2,7 +2,7 @@ import Foundation
 
 /// What can be opened by voice.
 enum Thing: Equatable {
-    case menu, youtube, tiktok, instagram, telegram, game, camera, binoculars, timer, settings
+    case menu, youtube, tiktok, instagram, telegram, game, camera, binoculars, timer, settings, keyboard
     var isSite: Bool { [.youtube, .tiktok, .instagram, .telegram].contains(self) }
 }
 
@@ -10,7 +10,7 @@ enum Thing: Equatable {
 enum Wish: Equatable {
     case open(Thing), shut(Thing?), shutAll, gather, wall, bigger, smaller, nearer, further
     case cinema(Bool), around(Int), night(Int)
-    case play(Bool), skip(Int), scroll(down: Bool), back, find(String, Thing), pick(Int), volume
+    case play(Bool), skip(Int), scroll(down: Bool), back, find(String, Thing), pick(Int), write(String), volume
     case timer(Int), stopTimer, photo, film(Bool), shoot
     case time, help, thanks, quiet
 }
@@ -21,22 +21,22 @@ enum Words {
     static let names: Set<String> = ["байра", "байры", "байре", "байру", "байро", "байрам", "байран", "байрат", "баира", "баера", "байера",
                                      "майра", "пайра", "вайра", "bayra", "baira"]
     /// These are words of their own: they count only when an order follows.
-    static let almost: Set<String> = ["бара", "барра", "байка", "байрон", "бойра", "буйра", "байр", "байрак", "байта", "майора", "баера"]
+    static let almost: Set<String> = ["бара", "барра", "байка", "байрон", "бойра", "буйра", "байр", "байрак", "байта", "майора", "байер", "айра", "найра", "бейра"]
 
     private static let sites: [(stem: String, thing: Thing)] = [
         ("ютуб", .youtube), ("ютюб", .youtube), ("ютьюб", .youtube), ("ютаб", .youtube), ("утуб", .youtube), ("youtube", .youtube),
-        ("тикток", .tiktok), ("tiktok", .tiktok), ("инстаграм", .instagram), ("инст", .instagram), ("instagram", .instagram),
+        ("тикток", .tiktok), ("tiktok", .tiktok), ("инстаграм", .instagram), ("инста", .instagram), ("инсту", .instagram), ("инсте", .instagram), ("instagram", .instagram),
         ("телег", .telegram), ("telegram", .telegram),
     ]
     private static let others: [(stem: String, thing: Thing)] = [
-        ("камер", .camera), ("бинокл", .binoculars), ("таймер", .timer), ("настройк", .settings), ("меню", .menu),
+        ("камер", .camera), ("бинокл", .binoculars), ("таймер", .timer), ("настройк", .settings), ("меню", .menu), ("клавиатур", .keyboard),
     ]
     private static let things = sites + others
     private static let numbers: [String: Double] = [
         "ноль": 0, "один": 1, "одну": 1, "одна": 1, "два": 2, "две": 2, "три": 3, "четыре": 4, "пять": 5, "шесть": 6, "семь": 7, "восемь": 8,
         "девять": 9, "десять": 10, "одиннадцать": 11, "двенадцать": 12, "тринадцать": 13, "четырнадцать": 14, "пятнадцать": 15,
         "шестнадцать": 16, "семнадцать": 17, "восемнадцать": 18, "девятнадцать": 19, "двадцать": 20, "тридцать": 30, "сорок": 40,
-        "пятьдесят": 50, "шестьдесят": 60,
+        "пятьдесят": 50, "шестьдесят": 60, "семьдесят": 70, "восемьдесят": 80, "девяносто": 90, "сто": 100,
     ]
 
     /// Lower case, no signs, е for ё.
@@ -45,7 +45,7 @@ enum Words {
         let words = plain.split { !$0.isLetter && !$0.isNumber }.map(String.init)
         var joined: [String] = []
         for word in words { // written apart
-            if let last = joined.last, ["тик ток", "ю туб", "you tube", "tik tok", "бай ра", "бой ра", "май ра"].contains(last + " " + word) {
+            if let last = joined.last, ["тик ток", "ю туб", "you tube", "tik tok", "бай ра", "бой ра", "май ра"].contains(last + " " + word) || (last == "тик" && word.hasPrefix("ток")) {
                 joined[joined.count - 1] = word == "ра" ? "байра" : last + word
             } else { joined.append(word) }
         }
@@ -60,11 +60,13 @@ enum Words {
             if rest.isEmpty, at > 0, at <= 5, !wishes(Array(words[..<at])).isEmpty { return (Array(words[..<at]), true) }
             return (rest, true)
         }
-        return words.lastIndex { almost.contains($0) }.map { (Array(words[($0 + 1)...]), false) }
+        guard let at = words.lastIndex(where: { almost.contains($0) }), words.count - at <= 6 else { return nil } // a film goes on talking
+        return (Array(words[(at + 1)...]), false)
     }
 
     /// «Открой ютуб и включи кино» are two orders, «найди Рик и Морти» is one.
     static func wishes(_ words: [String]) -> [Wish] {
+        if let whole = wish(words), case .write = whole { return [whole] }
         let parts = words.split { ["и", "потом", "затем"].contains($0) }
         if parts.count > 1 {
             let each = parts.compactMap { wish(Array($0)) }
@@ -78,26 +80,37 @@ enum Words {
         func says(_ exact: String...) -> Bool { words.contains { exact.contains($0) } }
         guard !words.isEmpty else { return nil }
         let text = words.joined(separator: " ")
-        let shut = has("закр", "убер", "убра", "выключ", "выруб", "отключ", "спряч")
+        let shut = has("закро", "закры", "убер", "убир", "убра", "выключ", "выруб", "отключ", "спряч")
         let stop = shut || has("останов", "сброс", "прекрат", "законч") || says("стоп", "хватит")
 
+        // First of all: the text itself may contain any other order.
+        if let at = words.firstIndex(where: { word in ["напиш", "напеч", "набер", "введи"].contains { word.hasPrefix($0) } }), at < 2 {
+            let text = words[(at + 1)...].joined(separator: " ")
+            return text.isEmpty ? .open(.keyboard) : .write(text)
+        }
         if has("спасиб"), words.count <= 3 { return .thanks }
-        if has("отдыха", "замолч", "помолч") || says("спи") || (says("не") && has("слуша")) { return .quiet }
+        if has("отдыха", "замолч", "помолч", "молч", "выключис", "отключис") || says("спи", "отмена") || (says("не") && (has("слуша") || says("надо", "нужно"))) { return .quiet }
         if has("умее", "помощ", "помоги", "команды") { return .help }
 
         if let at = words.firstIndex(where: { word in ["найд", "найт", "поищ", "отыщ"].contains { word.hasPrefix($0) } || word == "ищи" }) {
             let site = words.compactMap(site).first ?? .youtube, query = clean(Array(words[(at + 1)...]))
             return query.isEmpty ? .open(site) : .find(query, site)
         }
-        if (has("врем") && (has("скольк", "како") || words.count <= 2)) || (has("час") && has("котор")) { return .time }
-        if has("фото", "сфот", "снимок", "щелкн"), !shut { return has("откр") ? .open(.camera) : .photo }
+        // «Не закрывай» and «всё, кроме…»: better nothing than the opposite.
+        if says("кроме") { return nil }
+        if let at = words.firstIndex(of: "не"), at + 1 < words.count, ["закр", "убир", "выкл", "откл", "откр", "вкл", "сним", "останав"].contains(where: { words[at + 1].hasPrefix($0) }) { return nil }
+        if has("пауз"), !has("таймер") { return .play(shut || has("сними", "снять", "отмен")) }
+        if text.contains("со стены") { return .gather }
+        if (has("врем") && (has("скольк", "како") || (words.count <= 2 && !has("засек", "засеч")))) || (has("час") && has("котор")) { return .time }
+        if has("фото", "сфот", "снимок", "щелкн"), !shut { return has("откр", "включ") ? .open(.camera) : .photo }
         if has("запиш", "запис", "сними", "снима", "съемк") { return .film(!stop) }
         if has("таймер", "засек", "засеч", "будильник", "разбуд", "напомн") {
+            if has("закро", "закры", "спряч"), has("таймер") { return .shut(.timer) }
             if stop { return shut && !has("таймер") ? nil : .stopTimer }
-            if let seconds = seconds(words, alone: 60), seconds > 0 { return .timer(seconds) }
+            if let seconds = seconds(words, alone: has("будильник", "разбуд") ? 0 : 60), seconds > 0 { return .timer(seconds) }
             return .open(.timer)
         }
-        if has("кино") { return .cinema(!stop) }
+        if has("кино") { return .cinema(!stop && !has("выйд", "выйт")) }
         if has("озер") { return .around(shut ? 0 : 2) }
         if has("полумрак", "затемн", "приглуш") { return .around(shut ? 0 : 1) }
         if has("комнат", "реальн") { return .around(0) }
@@ -106,12 +119,13 @@ enum Words {
         if has("светлее", "посветл", "темно") || says("ярче") { return .night(1) }
         if has("темнее") { return .night(0) }
         if has("стрел") || (says("тир", "тира") && has("нач", "игра", "сыгр")) { return stop ? .shut(.game) : .shoot }
-        if says("тир", "игра", "игру", "игры") { return shut ? .shut(.game) : .open(.game) }
+        // Not «включи игру престолов».
+        if says("тир") || (says("игра", "игру", "игры") && words.count <= 2) { return shut ? .shut(.game) : .open(.game) }
         if has("стен") { return .wall }
 
-        if has("перемот", "промот") || says("вперед") {
+        if has("перемот", "перемат", "промот", "отмот", "мотай") || (says("вперед") && !has("листа")) || (says("назад") && has("секунд", "минут")) {
             let much = seconds(words, alone: 1) ?? 10
-            return .skip(has("назад") ? -much : much)
+            return .skip(has("назад", "отмот") ? -much : much)
         }
         if has("листа", "пролист") { return .scroll(down: !(has("назад") || says("вверх", "выше"))) }
         // «Сделай ютуб побольше» is about its size, «открой ютуб» is not.
@@ -129,18 +143,22 @@ enum Words {
         if let count, !shut { return .pick(count) }
 
         if has("пауз", "останов") || says("стоп", "хватит") || (shut && has("видео", "ролик", "музык")) { return .play(false) }
-        if has("играй", "продолж", "воспроизв", "плей") { return .play(true) }
-        if has("громч", "тише", "звук", "громкост") { return .volume }
-        if shut { return says("все", "окна") ? .shutAll : .shut(nil) }
+        if has("играй", "продолж", "воспроизв", "плей") || (has("включ") && (says("дальше", "снова", "опять", "обратно") || (words.count == 2 && has("видео", "ролик")))) { return .play(true) }
+        if has("громч", "погромч", "громк", "тише", "потише", "звук", "убав", "прибав") { return .volume }
+        if shut {
+            if says("все", "окна") { return .shutAll }
+            let window = ["закро", "закры", "убер", "убир", "убра", "выключ", "выруб", "отключ", "спряч", "окн", "окош", "эт", "его", "ее", "вкладк", "страниц", "экран", "мне", "пожалуйста"]
+            return words.allSatisfy { word in window.contains { word.hasPrefix($0) } } ? .shut(nil) : nil
+        }
         if has("предыдущ") || says("вверх", "выше") { return .scroll(down: false) }
         if has("следующ") || says("вниз", "ниже") { return .scroll(down: true) }
         if let change = change(words) { return change }
-        if says("сюда") || has("собер", "верни") || ["ко мне", "передо мной", "перед мной"].contains(where: { text.contains($0) }) { return .gather }
-        if says("назад") { return .back }
+        if says("сюда") || (has("постав", "повес") && says("здесь", "тут", "перед")) || has("собер") || says("верни") || ["ко мне", "передо мной", "перед мной"].contains(where: { text.contains($0) }) { return .gather }
+        if says("назад", "вернись") { return .back }
         if has("окн", "окош") { return .open(.menu) }
-        if let first = words.first, ["включи", "вруби", "поставь", "запусти", "покажи"].contains(first) { // «включи Кизару»
-            let query = clean(words)
-            if !query.isEmpty { return .find(query, .youtube) }
+        if let at = words.firstIndex(where: { ["включи", "включай", "включить", "вруби", "поставь", "запусти", "покажи"].contains($0) }), at < 3 { // «включи Кизару»
+            let query = clean(Array(words[(at + 1)...]))
+            if !query.isEmpty, !["лайк", "свет", "субтитры", "микрофон", "сначала", "заново", "справа", "слева"].contains(query) { return .find(query, .youtube) }
         }
         return nil
     }
@@ -150,7 +168,8 @@ enum Words {
         let hanging: Set<String> = ["на", "и", "в", "во", "по", "к", "про", "с", "за", "для", "через", "мне"]
         return words.last.map(hanging.contains) == true || wishes.contains { wish in
             if case .find = wish { return true }
-            return wish == .open(.timer)
+            if case .write = wish { return true }
+            return wish == .open(.timer) || wish == .shut(nil)
         }
     }
 
@@ -192,7 +211,7 @@ enum Words {
 
     /// «Двадцать пять минут», «полчаса», «30 секунд». alone: how many seconds a number without a unit means.
     static func seconds(_ words: [String], alone: Double) -> Int? {
-        var all = 0.0, now: Double?, found = false
+        var all = 0.0, now: Double?, found = false, last = 0.0
         for word in words {
             if let number = Double(word) ?? numbers[word] { now = (now ?? 0) + number; continue }
             if word.hasPrefix("полтор") { now = 1.5; continue }
@@ -202,9 +221,10 @@ enum Words {
             guard unit > 0 else { continue }
             all += unit * (now ?? 1)
             now = nil
+            last = unit
             found = true
         }
-        if let now { all += now * alone; found = true }
+        if let now { all += now * (last > 1 ? last / 60 : alone); found = true }
         return found ? Int(min(all, 86_400)) : nil
     }
 }
@@ -238,7 +258,7 @@ struct Ear {
         if t < awakeUntil { awakeUntil = max(awakeUntil, t + 3) }
         words = next
         name = Words.called(next)
-        namedAt = name == nil ? nil : namedAt ?? t
+        namedAt = name == nil && t >= awakeUntil ? nil : judged ? t : namedAt ?? t
         at = t
         judged = false
     }
@@ -248,7 +268,9 @@ struct Ear {
         let quiet = t - at, late = namedAt.map { t - $0 > Self.longest } ?? false
         guard quiet > Self.pause || late else { return nil }
         let awake = at < awakeUntil
-        guard let said = name?.rest ?? (awake ? words : nil) else { judged = true; return nil }
+        // «Найди майора Грома» without her name: that is no name either.
+        let after = name.flatMap { $0.sure || !awake || !Words.wishes($0.rest).isEmpty ? $0.rest : nil }
+        guard let said = after ?? (awake ? words : nil) else { judged = true; return nil }
         let sure = name?.sure == true || awake, done = quiet > Self.patience || late
         if said.isEmpty {
             judged = true

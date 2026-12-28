@@ -121,6 +121,7 @@ enum Shader {
             seen = depth.sample(blocks, spot, level(0.0)).r * inside(spot) * u.show.y;
             if (seen <= 0.0) break;
             metres = seen;
+            if (dot(u.apart.xyz, u.apart.xyz) < 1e-8) break; // the same eye: the first look was right
         }
         return seen;
     }
@@ -136,13 +137,15 @@ enum Shader {
     // 1 where something is nearer than place.w metres: your hands, and what you could bump into.
     static float nearAt(float3 ray, constant Uniforms &u, texture2d<float> depth) {
         float2 spot = placeIn(u.depth, u.toDepth * ray * 0.5 + u.apart.xyz);
+        float within = smoothstep(0.0, 0.04, edgeOf(spot)) * u.show.y;
+        if (within <= 0.0) return 0.0;
         float sum = 0.0;
         for (int i = 0; i < 9; i++) {
             float2 beside = float2(float(i % 3 - 1), float(i / 3 - 1)) * float2(0.0045, 0.006);
             float metres = depth.sample(blocks, spot + beside, level(0.0)).r;
             sum += metres > 0.05 ? 1.0 - smoothstep(u.place.w - 0.15, u.place.w, metres) : 0.0;
         }
-        return sum / 9.0 * smoothstep(0.0, 0.04, edgeOf(spot)) * u.show.y;
+        return sum / 9.0 * within;
     }
 
     // The depth between its points. By hand: not every phone smooths such numbers by itself.
@@ -246,19 +249,22 @@ enum Shader {
         float3 ray = rayAt(in.pos, u);
 
         // Turned to where the head is now.
-        float2 at = placeIn(u.video, u.warp * ray);
-        float3 colour = around(video, tint, at, u);
-        colour *= u.show.x;
-        if (u.dark.z > 0.001) {
-            float unseen = 1.0 - smoothstep(0.1, 0.4, dot(colour, lightOf)); // only where the camera sees nothing
-            colour = max(colour, shapesAt(ray, u, depth) * unseen * u.dark.z);
+        // Another place around you: your hands stay in front of it, and everything you could bump into.
+        // Where it hides the room completely, the room is not worked out at all: that keeps the phone cooler.
+        bool elsewhere = u.place.x > 0.001 || u.place.y > 0.001;
+        float close = elsewhere ? nearAt(ray, u, depth) : 1.0;
+        float3 colour = float3(0.0);
+        if (close > 0.0 || u.place.x < 0.999) {
+            colour = around(video, tint, placeIn(u.video, u.warp * ray), u) * u.show.x;
+            if (u.dark.z > 0.001) {
+                float unseen = 1.0 - smoothstep(0.1, 0.4, dot(colour, lightOf)); // only where the camera sees nothing
+                if (unseen > 0.0) colour = max(colour, shapesAt(ray, u, depth) * unseen * u.dark.z);
+            }
         }
-
-        // Another place around you. Your hands stay in front of it, and everything you could bump into.
-        if (u.place.x > 0.001 || u.place.y > 0.001) {
+        if (elsewhere) {
             float3 other = colour * (1.0 - u.place.y);
             if (u.place.x > 0.001) other = mix(other, skyAt(normalize(u.sky * ray), u.place.z), u.place.x);
-            colour = mix(other, colour, nearAt(ray, u, depth));
+            colour = mix(other, colour, close);
         }
 
         if (u.show.z > 0.5) {
@@ -321,33 +327,38 @@ enum Shader {
         if (metres > 0.1 && metres < min(0.8, w.look.y - 0.1)) visible *= 0.5;
         // A window in the next room does not shine through the wall.
         if (metres > 0.8 && q.z > 0.0) visible *= 1.0 - smoothstep(0.4, 0.8, 1.0 / q.z - metres) * smoothstep(1.6, 2.2, 1.0 / q.z) * (1.0 - u.place.x); // over the lake there are no walls
-        // Frosted glass: the room behind the window, blurred.
-        float2 middle = placeIn(u.video, u.warp * ray);
-        float3 room = float3(0.0);
-        for (int i = 0; i < 20; i++) {
-            float r = 0.045 * sqrt((float(i) + 0.5) / 20.0), a = float(i) * 2.39996;
-            room += seenAt(video, tint, clamp(middle + r * float2(cos(a) * 0.75, sin(a)), 0.0, 1.0), u);
-        }
-        room *= u.show.x / 20.0 * (1.0 - u.place.y);
-        if (u.place.x > 0.001) room = mix(room, skyAt(normalize(u.sky * ray), u.place.z), u.place.x);
+        if (visible <= 0.0) return float4(0.0);
+        // Frosted glass: the room behind the window, blurred. Nothing of it is seen through a full colour.
         float glass = smoothstep(0.0, 0.45, colour.a);
+        float3 room = float3(0.0);
+        if (glass > colour.a) {
+            float2 middle = placeIn(u.video, u.warp * ray);
+            for (int i = 0; i < 20; i++) {
+                float r = 0.045 * sqrt((float(i) + 0.5) / 20.0), a = float(i) * 2.39996;
+                room += seenAt(video, tint, clamp(middle + r * float2(cos(a) * 0.75, sin(a)), 0.0, 1.0), u);
+            }
+            room *= u.show.x / 20.0 * (1.0 - u.place.y);
+            if (u.place.x > 0.001) room = mix(room, skyAt(normalize(u.sky * ray), u.place.z), u.place.x);
+        }
         float3 shown = colour.rgb + room * (glass - colour.a) * 1.15;
         return float4(max(shown, colour.rgb), max(glass, colour.a)) * visible;
     }
 
     // The finger: a dot with a ring that fills up. Grey: the hand is seen, but no finger points.
+    // On a button (dark.w) only a small dot is left: the button fills by itself, and its name must stay readable.
     fragment float4 cursor(Corner in [[stage_in]], constant Uniforms &u [[buffer(0)]]) {
         float3 ray = rayAt(in.pos, u);
         float2 delta = ray.xy - float2(toNose(in.pos, u) * u.optics.y, 0.0) - u.cursor.xy;
         float away = length(delta);
-        float points = u.show.w;
-        float spot = 1.0 - smoothstep(0.014, 0.018, away);
+        if (away > 0.08) return float4(0.0);
+        float points = u.show.w, free = 1.0 - u.dark.w, small = 0.6 + 0.4 * free;
+        float spot = 1.0 - smoothstep(0.014 * small, 0.018 * small, away);
         float rim = 1.0 - smoothstep(0.005, 0.009, abs(away - 0.046));
         float turn = fract(atan2(delta.x, delta.y) / 6.2831853 + 1.0);
         float filled = step(turn, u.cursor.z) * step(0.001, u.cursor.z);
-        float shade = (1.0 - smoothstep(0.05, 0.07, away)) * 0.4;
+        float shade = (1.0 - smoothstep(0.05, 0.07, away)) * 0.4 * free;
         float3 blue = float3(0.25, 0.7, 1.0);
-        float line = max(spot * (0.4 + 0.6 * points), rim * points * (0.35 + 0.65 * filled));
+        float line = max(spot * (0.4 + 0.6 * points), rim * points * free * (0.35 + 0.65 * filled));
         float3 ink = mix(float3(1.0), blue, rim * filled);
         if (u.optics.w > 0.5) { // in the shooting gallery: a thin sight with a dark edge, green, because the targets are red and gold
             float bars = max(min(abs(delta.x), abs(delta.y)), max(0.034 - away, away - 0.07));

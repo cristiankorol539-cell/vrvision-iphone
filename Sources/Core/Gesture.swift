@@ -19,7 +19,7 @@ struct Swipe {
     static let restFor = 0.14        // seconds
     static let still: Float = 0.03   // radians: that is still resting
     static let far: Float = 0.12     // about 7 degrees: far enough to be meant
-    static let within = 0.14         // seconds to get there: aiming at another place is slower
+    static let within = 0.11         // seconds to get there: aiming at another place is slower
     static let backAgain = 0.8      // the hand goes back after a swipe: to swipe that way, rest longer
     static let backFor = 2.0
 

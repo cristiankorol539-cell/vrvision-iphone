@@ -142,12 +142,16 @@ struct HandShape: Equatable {
 struct SteadyDirection {
     private(set) var value: Vec3?
     private var time = 0.0
+    private var doubted = false
 
     mutating func add(_ target: Vec3, _ t: Double) -> Vec3 {
         defer { time = t }
-        guard let from = value, t - time < 0.35 else { value = target; return target }
+        guard let from = value, t - time < 0.35 else { value = target; doubted = false; return target }
+        // One wild picture: stay, the next one tells whether the hand really went there.
+        let step = length(target - from)
+        if step <= 0.06 { doubted = false } else if !doubted { doubted = true; return from }
         let dt = Float(min(0.2, max(0.005, t - time)))
-        let speed = length(target - from) / dt
+        let speed = step / dt
         let k = 1 - exp(-2 * .pi * (1.6 + 5 * speed) * dt)
         let next = normalize(from + (target - from) * k)
         value = next

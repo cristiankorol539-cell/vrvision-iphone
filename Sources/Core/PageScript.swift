@@ -83,4 +83,247 @@ enum PageScript {
       return best||document.querySelector('video');
     })()
     """
+
+    /// Writes into the page's own fields: touch, opened, field, type, erase, enter. Each tells the field in use as JSON.
+    static let keys = """
+    (window.__vrKeys||(window.__vrKeys=(function(){
+      var NONE='{"field":false}', last=null, quiet=false, sent=-1e9, before={active:null,boxes:[]}, modes=new Map(), secrets=new WeakSet();
+      var cut=window.Intl&&Intl.Segmenter?new Intl.Segmenter():null, empty=new RegExp('['+String.fromCharCode(8203,8288,65279)+']','g'), hard=new RegExp(String.fromCharCode(160),'g');
+      var SEARCH=/^q$|search|query|keyword|suche|поиск|искать|пошук|шукати/i;
+      var SEND=/^(send|post|senden|absenden|posten|отправить|опубликовать|надіслати|відправити|опублікувати)$/i;
+      var GO=/^(search|go|suche|suchen|поиск|найти|искать|пошук|знайти)$/i;
+      var KNOWN='.btn-send.send,.btn-send.edit,[data-e2e="comment-post"]'; // Telegram, TikTok
+
+      function letters(t){ return cut?Array.from(cut.segment(t),function(s){ return s.segment; }):Array.from(t); } // a whole emoji is one
+      function plain(n){ return n.tagName==='INPUT'||n.tagName==='TEXTAREA'; }
+      function get(n,name){ return n.getAttribute(name)||''; }
+      function inner(n){ try{ return n.shadowRoot||(/^I?FRAME$/.test(n.tagName)?n.contentDocument:null); }catch(e){ return null; } }
+      function alive(n){ return !!n&&n.isConnected&&!!n.ownerDocument.defaultView&&n.getClientRects().length>0&&getComputedStyle(n).visibility!=='hidden'; }
+
+      // The text field this node is or lies in.
+      function box(n){
+        if(!n||n.nodeType!==1) return null;
+        if(plain(n)) return n.disabled||n.readOnly||n.tagName==='INPUT'&&!/^(text|search|email|tel|url|number|password)$/.test(n.type)?null:n;
+        if(!n.isContentEditable) return null;
+        while(n.parentElement&&n.parentElement.isContentEditable) n=n.parentElement;
+        return n;
+      }
+      function boxes(root){
+        var out=[];
+        (function walk(r){
+          r.querySelectorAll('input,textarea,[contenteditable]').forEach(function(n){ n=box(n); if(n&&out.indexOf(n)<0&&alive(n)) out.push(n); });
+          r.querySelectorAll('*').forEach(function(n){ if(n.shadowRoot) walk(n.shadowRoot); });
+        })(root);
+        return out;
+      }
+      function active(){
+        var n=document.activeElement;
+        for(var r;n&&(r=inner(n))&&r.activeElement;) n=r.activeElement;
+        return box(n);
+      }
+      function now(){ var n=active(); if(alive(n)) return last=n; return alive(last)?last:null; }
+
+      function words(n){
+        if(plain(n)) return n.value;
+        var t='', w=n.ownerDocument.createTreeWalker(n,5), m;
+        while(m=w.nextNode()){
+          if(m.nodeType===3) t+=m.data;
+          else if(m.tagName==='IMG') t+=m.alt; // emoji as pictures
+          else if(t&&(m.tagName==='BR'?m.nextSibling:/^(P|DIV)$/.test(m.tagName))) t+=' ';
+        }
+        return t.replace(empty,'').replace(hard,' ');
+      }
+      function secret(n){ // also when the page's eye button shows the password
+        if(plain(n)&&(n.type==='password'||/passw/i.test([n.autocomplete,n.name,n.id].join(' '))||/disc|circle|square/.test(getComputedStyle(n).webkitTextSecurity||''))) secrets.add(n);
+        return secrets.has(n);
+      }
+      function search(n){
+        var hint=get(n,'enterkeyhint'), role=get(n,'role'), f=n.closest('form,[role=search]');
+        if(hint&&hint!=='search'&&hint!=='go') return false;
+        if(hint==='search'||n.type==='search'||role==='searchbox'||plain(n)&&role==='combobox'||f&&get(f,'role')==='search') return true;
+        return [n.id,n.className,n.name,n.placeholder,get(n,'aria-label'),get(n,'data-e2e'),get(n,'data-placeholder'),n.tagName==='INPUT'&&f?get(f,'action'):''].some(function(s){ return SEARCH.test(s||''); });
+      }
+      function hint(n){
+        var by=get(n,'aria-labelledby'), named=by&&n.getRootNode().getElementById(by.split(' ')[0]), p=n.parentElement, m;
+        var t=n.placeholder||get(n,'aria-placeholder')||get(n,'data-placeholder')||named&&named.textContent||get(n,'aria-label')||n.labels&&n.labels[0]&&n.labels[0].textContent;
+        if(!t&&!plain(n)) for(var i=0;i<2&&p&&!t;i++,p=p.parentElement){ m=p.querySelector('[class*=laceholder]'); if(m&&!n.contains(m)) t=m.textContent; }
+        return (t||'').trim().slice(0,60);
+      }
+      function state(){
+        var a=active(); modes.forEach(function(v,m){ if(m!==a) loud(m); });
+        var n=now(); if(!n) return NONE;
+        var l=letters(words(n)), hid=secret(n), o={field:true,hint:hint(n),secret:hid,search:!hid&&search(n),count:l.length};
+        if(!hid) o.text=l.slice(-60).join('');
+        return JSON.stringify(o);
+      }
+
+      // Keeps the system's keyboard away while a field is ours, and gives it back when the field loses the focus or a real finger comes.
+      function hush(n){
+        if(!n||modes.has(n)) return;
+        modes.set(n,n.getAttribute('inputmode')); n.setAttribute('inputmode','none');
+        n.addEventListener('blur',function(){ loud(n); },{once:true});
+      }
+      function loud(n){
+        if(!modes.has(n)) return;
+        var v=modes.get(n); modes.delete(n);
+        if(v===null) n.removeAttribute('inputmode'); else n.setAttribute('inputmode',v);
+      }
+      addEventListener('focus',function(e){ if(quiet) hush(box(e.composedPath()[0])); },true);
+      ['touchstart','pointerdown'].forEach(function(w){
+        addEventListener(w,function(e){ if(e.isTrusted){ quiet=false; modes.forEach(function(v,n){ loud(n); }); } },{capture:true,passive:true});
+      });
+
+      function toEnd(n){
+        var d=n.ownerDocument, s=d.getSelection(), at=n, c;
+        if(plain(n)){ try{ n.setSelectionRange(n.value.length,n.value.length); }catch(e){ s.modify('move','forward','lineboundary'); } return; } // email, number
+        while((c=at.lastChild)&&(c.nodeType===3||c.nodeType===1&&c.isContentEditable&&!/^(IMG|BR|VIDEO|CANVAS)$/.test(c.tagName))) at=c;
+        s.collapse(at,at.nodeType===3?at.data.length:at.childNodes.length-(c&&c.tagName==='BR'?1:0));
+        d.dispatchEvent(new Event('selectionchange')); // editors learn it at once
+      }
+      function take(n){
+        quiet=true; hush(n); last=n;
+        if(active()===n) return;
+        var heard=false, hear=function(){ heard=true; };
+        n.addEventListener('focus',hear); n.focus({preventScroll:true}); n.removeEventListener('focus',hear);
+        // A page that is not in front may get no event, and editors wait for it.
+        if(!heard&&active()===n) ['focus','focusin'].forEach(function(w){ n.dispatchEvent(new FocusEvent(w,{bubbles:w==='focusin',composed:true})); });
+        toEnd(n);
+      }
+      function ready(){ var n=now(); if(n) take(n); return n; }
+
+      function tap(e,x,y,f){
+        var o={bubbles:true,cancelable:true,composed:true,clientX:x,clientY:y,view:e.ownerDocument.defaultView};
+        ['pointerdown','mousedown','pointerup','mouseup','click'].forEach(function(n){
+          var go=e.dispatchEvent(n[0]=='p' ? new PointerEvent(n,o) : new MouseEvent(n,o));
+          if(f&&go&&n==='mousedown') take(f); // where a browser does it
+        });
+      }
+      function touch(x,y){
+        var e=document.elementFromPoint(x,y); if(!e) return NONE;
+        var n=e, X=x, Y=y, r, m, f, l;
+        while(r=inner(n)){
+          if(r.nodeType===9){ var b=n.getBoundingClientRect(); X-=b.left+n.clientLeft; Y-=b.top+n.clientTop; }
+          m=r.elementFromPoint(X,Y); if(!m||!r.contains(m)) break; n=m;
+        }
+        f=box(n); var own=!!f;
+        if(!f&&(l=n.closest('label'))) f=box(l.control);
+        if(!f&&!n.closest('a,button,[role=button]')){ // the frame around one field
+          l=boxes(n); if(l.length===1&&n.getBoundingClientRect().height<l[0].getBoundingClientRect().height+50) f=l[0];
+        }
+        before={active:active(),boxes:boxes(document)}; quiet=true; last=null;
+        if(own) tap(n,X,Y,f); else tap(e,x,y,f);
+        if(!f) return NONE;
+        m=active();
+        if(alive(f)&&(!m||m===before.active)) take(f);
+        return state();
+      }
+      // Has the last tap opened a field? The page may focus it itself; a new empty search field is focused here.
+      function opened(){
+        var a=active(), s;
+        if(!alive(a)||a===before.active) a=boxes(document).filter(function(n){ return before.boxes.indexOf(n)<0&&search(n)&&!words(n); })[0];
+        if(!a||a===before.active) return NONE;
+        if(active()===a&&last!==a&&(plain(a)?a.selectionStart===a.selectionEnd:a.ownerDocument.getSelection().isCollapsed)) toEnd(a);
+        take(a); return state();
+      }
+
+      function press(n,w,key,code){ // false: the page has done it itself
+        return n.dispatchEvent(new KeyboardEvent(w,{key:key,code:key,keyCode:code,which:code,charCode:w==='keypress'?code:0,bubbles:true,cancelable:true,composed:true,view:n.ownerDocument.defaultView}));
+      }
+      // The browser's own editing. True: something came of it, by the browser or by the page.
+      function edit(n,what,text){
+        if(active()!==n) return false;
+        var win=n.ownerDocument.defaultView, was=words(n), heard=false, hear=function(){ heard=true; };
+        win.addEventListener('beforeinput',hear,true); win.addEventListener('input',hear,true);
+        try{
+          if(text&&/DraftEditor/.test(n.className)){ // TikTok's editor breaks when letters come past this event
+            var e=n.ownerDocument.createEvent('TextEvent'); e.initTextEvent('textInput',true,true,win,text); heard=!n.dispatchEvent(e);
+          }
+          if(!heard&&words(n)===was) n.ownerDocument.execCommand(what,false,text);
+        }catch(e){}
+        win.removeEventListener('beforeinput',hear,true); win.removeEventListener('input',hear,true);
+        return heard||words(n)!==was;
+      }
+      // When that is not to be had.
+      function byHand(n,text,back){
+        var d=n.ownerDocument, win=d.defaultView, s=d.getSelection();
+        function tell(w){ return n.dispatchEvent(new win.InputEvent(w,{inputType:text?'insertText':'deleteContentBackward',data:text||null,bubbles:true,cancelable:w==='beforeinput',composed:true})); }
+        if(!tell('beforeinput')) return;
+        if(plain(n)){
+          var v=n.value, a=n.selectionStart, b=n.selectionEnd; if(a===null) a=b=v.length;
+          if(back&&a===b) a-=(letters(v.slice(0,a)).pop()||'').length;
+          var next=v.slice(0,a)+text+v.slice(b);
+          if(next===v||text&&n.maxLength>=0&&next.length>n.maxLength) return;
+          Object.getOwnPropertyDescriptor(win[n.tagName==='INPUT'?'HTMLInputElement':'HTMLTextAreaElement'].prototype,'value').set.call(n,next); // past React's own setter
+          try{ n.setSelectionRange(a+text.length,a+text.length); }catch(e){}
+        }else{
+          if(!s.rangeCount||!n.contains(s.anchorNode)) toEnd(n);
+          if(back&&s.isCollapsed) s.modify('extend','backward','character');
+          if(!s.rangeCount) return;
+          var r=s.getRangeAt(0); r.deleteContents();
+          if(text){ r.insertNode(d.createTextNode(text)); r.collapse(false); s.removeAllRanges(); s.addRange(r); }
+        }
+        tell('input');
+      }
+
+      function type(text){
+        var n=ready();
+        if(n&&text&&!edit(n,'insertText',text)) byHand(n,text,false);
+        return state();
+      }
+      function erase(all){
+        var n=ready(); if(!n||!words(n)) return state();
+        if(all){
+          if(plain(n)) n.select();
+          else{ n.ownerDocument.getSelection().selectAllChildren(n); n.ownerDocument.dispatchEvent(new Event('selectionchange')); }
+        }
+        if(press(n,'keydown','Backspace',8)){
+          if(plain(n)&&n.selectionStart!==null&&n.selectionStart===n.selectionEnd){
+            var a=n.selectionStart; n.setSelectionRange(a-(letters(n.value.slice(0,a)).pop()||'').length,a);
+          }
+          if(!edit(n,'delete')) byHand(n,'',true);
+        }
+        press(n,'keyup','Backspace',8);
+        return state();
+      }
+
+      // The nearest button that sends; for a search field the word beside it (TikTok has no other way).
+      function button(n,known){
+        var find=search(n), row=n.getBoundingClientRect();
+        for(var p=n.parentElement,i=0;p&&i<10;p=p.parentElement,i++){
+          var b=Array.from(p.querySelectorAll(known?KNOWN:find?'button,[role=button],a,span':'button,[role=button]')).filter(function(m){
+            if(!alive(m)||m.disabled||get(m,'aria-disabled')==='true') return false;
+            if(known) return true;
+            var s=m.querySelector('[aria-label]'), c=m.getBoundingClientRect(), t=(get(m,'aria-label')||m.title||m.innerText||s&&get(s,'aria-label')||'').trim();
+            return find?GO.test(t)&&c.left>=row.right-8&&c.top<row.bottom&&c.bottom>row.top:SEND.test(t);
+          })[0];
+          if(b) return b;
+        }
+        return null;
+      }
+      function push(b){ var r=b.getBoundingClientRect(); tap(b,r.left+r.width/2,r.top+r.height/2); }
+      function enter(){
+        var n=ready(), t=performance.now(); if(!n) return NONE;
+        var was=words(n), url=location.href, win=n.ownerDocument.defaultView, done=false, b;
+        if(!was.trim()||t-sent<700) return state(); // nothing to send, or just sent
+        sent=t; last=null;
+        if(!search(n)&&(b=button(n,true))){ push(b); return state(); } // Enter only breaks the line in Telegram on a phone
+        function heard(){ done=true; }
+        win.addEventListener('submit',heard,true);
+        if(!press(n,'keydown','Enter',13)||!press(n,'keypress','Enter',13)) done=true;
+        if(!press(n,'keyup','Enter',13)) done=true;
+        // The page gets a moment to show that it has sent it.
+        setTimeout(function(){
+          win.removeEventListener('submit',heard,true);
+          if(done||!n.isConnected||location.href!==url||words(n)!==was) return;
+          var f=n.form||n.closest('form'), d;
+          if(f){ // as a browser does: the form's first button, or the form
+            d=Array.from(f.elements).filter(function(m){ return m.type==='submit'; })[0];
+            if(!d) f.requestSubmit(); else if(!d.disabled) d.click();
+          }else if(b=button(n)) push(b);
+        },120);
+        return state();
+      }
+      return {touch:touch,opened:opened,field:state,type:type,erase:erase,enter:enter};
+    })()))
+    """
 }
