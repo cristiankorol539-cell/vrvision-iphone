@@ -9,8 +9,8 @@ struct LowLight {
         case auto, more, lidar, paint, memory // the numbers are kept on the phone: a new mode goes to the end
         var title: String { ["Авто", "Ярче", "Зелёный", "Лидар", "Память"][rawValue] }
         /// The next one behind the button.
-        func next(lidar: Bool) -> Mode {
-            let all: [Mode] = lidar ? [.auto, .more, .paint, .memory, .lidar] : [.auto, .more]
+        func next(lidar: Bool, room: Bool = true) -> Mode {
+            let all: [Mode] = !lidar ? [.auto, .more] : room ? [.auto, .more, .paint, .memory, .lidar] : [.auto, .more, .paint, .lidar]
             return all[((all.firstIndex(of: self) ?? -1) + 1) % all.count]
         }
         /// The LiDAR draws what the camera cannot see.
