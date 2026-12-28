@@ -20,7 +20,7 @@ stamp boot; xcrun simctl boot "$phone"
 xcrun simctl bootstatus "$phone" -b
 stamp install; xcrun simctl install "$phone" "$app" || exit 1
 xcrun simctl privacy "$phone" grant microphone app.vrvision.goggles
-for name in warm call chat hold keyboard menu sites settings dark voice cinema game camera; do
+for name in warm call paint chat hold keyboard menu sites settings dark voice cinema game camera; do
   if [ $name = call ]; then # a real call: Chrome plays the friend
     stamp call
     inbox=$(openssl rand -hex 16); secret=$(openssl rand -hex 16)
@@ -28,7 +28,7 @@ for name in warm call chat hold keyboard menu sites settings dark voice cinema g
     SIMCTL_CHILD_LOOK=call SIMCTL_CHILD_INBOX=$inbox SIMCTL_CHILD_FRIEND=$secret xcrun simctl launch --terminate-running-process "$phone" app.vrvision.goggles
     node Tests/call.mjs "https://cristiankorol539-cell.github.io/vrvision-iphone/call.html#$id$secret" look/app-friend.png > look/friend.log 2>&1 &
     friend=$!
-    for _ in $(seq 150); do sleep 1; grep -q 'CALL OK\|CALL FAILED\|too long' look/friend.log && break; done
+    for _ in $(seq 175); do sleep 1; grep -q 'CALL OK\|CALL FAILED\|too long' look/friend.log && break; done
     xcrun simctl io "$phone" screenshot look/app-call.png
     cat look/friend.log
     wait $friend
