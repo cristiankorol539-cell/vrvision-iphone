@@ -13,7 +13,7 @@ jobs:
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v7
-      - run: bash -n build.sh && bash -n look.sh && python3 -c "import plistlib; print(plistlib.load(open('Resources/Info.plist', 'rb'))['CFBundleIdentifier'])"
+      - run: bash -n build.sh && bash -n look.sh && node --check Tests/call.mjs && python3 -c "import plistlib; print(plistlib.load(open('Resources/Info.plist', 'rb'))['CFBundleIdentifier'])"
   # Free Macs are sometimes scarce, those with Apple chips most of all: take whichever comes first.
   build:
     strategy:
@@ -48,7 +48,7 @@ jobs:
       - name: Look
         if: success()
         continue-on-error: true
-        timeout-minutes: 18
+        timeout-minutes: 22
         run: bash look.sh 2>&1 | tee look.log
       - name: Publish pictures
         if: always()
