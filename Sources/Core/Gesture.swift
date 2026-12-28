@@ -20,7 +20,7 @@ struct Swipe {
     static let still: Float = 0.03   // radians: that is still resting
     static let far: Float = 0.12     // about 7 degrees: far enough to be meant
     static let within = 0.14         // seconds to get there: aiming at another place is slower
-    static let backAgain = 0.45      // the hand goes back after a swipe: to swipe that way, rest longer
+    static let backAgain = 0.8      // the hand goes back after a swipe: to swipe that way, rest longer
     static let backFor = 2.0
 
     private var rest = Vec2(repeating: 0), restView = Vec2(repeating: 0)
@@ -104,7 +104,7 @@ enum Owner {
     /// palm, wrist: measured metres, if known.
     static func mine(_ hand: HandShape, guess: Float, palm: Float?, wrist: Float?) -> Bool {
         guard let palm else { return guess < Self.reachBySize }
-        if palm > Self.reach, guess > 0.55 { return false } // the LiDAR may have missed a near hand: its size tells
+        if palm > Self.reach, guess > 0.8 { return false } // the LiDAR may have missed a near hand: its size tells
         // Somebody opposite reaches towards you: the arm goes away from you, and up in the picture.
         if let wrist, wrist - palm > 0.07, wrist - palm < 0.35, hand.wrist.y < hand.middleBase.y { return false }
         return true
