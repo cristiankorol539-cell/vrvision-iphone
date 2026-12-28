@@ -164,6 +164,60 @@ var again = Press()
 let repeated = (0..<90).filter { again.update(t: Double($0) / 30, target: 1, tip: tipAt, distance: nil, repeats: true).pressed }.count
 check("plus and minus go on: \(repeated)", repeated == 4)
 
+/// The finger at 30 pictures a second. what: the button and the place at this moment, nil when nothing is seen.
+func finger(_ seconds: Double, page: Bool = false, distance: Float? = nil, _ what: (Double) -> (target: Int?, tip: Vec3)?) -> [Double] {
+    var press = Press(), found: [Double] = []
+    for i in 0..<Int(seconds * 30) {
+        let t = Double(i) / 30
+        guard let now = what(t) else { continue }
+        if press.update(t: t, target: now.target, tip: now.tip, distance: distance, roams: page).pressed { found.append(t) }
+    }
+    return found
+}
+func beside(_ x: Float) -> Vec3 { normalize(Vec3(x, 0, -1)) }
+let calm = finger(1.5) { _ in (1, tipAt) }
+let trembling = finger(1.5) { t in (t > 0.4 && t < 0.52 ? nil : 1, tipAt) }
+check("a moment beside the button: the ring waits \(calm) \(trembling)", calm.count == 1 && trembling.count == 1 && trembling[0] > calm[0] + 0.05 && trembling[0] < calm[0] + 0.25)
+let next = finger(1.5) { t in (t > 0.4 && t < 0.5 ? 2 : 1, tipAt) }
+check("a moment on the next button: neither is pressed too early \(next)", next.count == 1 && next[0] > calm[0] + 0.05 && next[0] < calm[0] + 0.25)
+check("really to the next button: a new ring", (finger(2) { t in (t < 0.5 ? 1 : 2, tipAt) }.first ?? 0) > 1.2)
+check("away for good: no press", finger(2) { t in (t < 0.5 ? 1 : nil, tipAt) }.isEmpty)
+let blind = finger(1.6) { t in t > 0.3 && t < 0.6 ? nil : (1, tipAt) }
+check("not seen for a moment: that time does not count \(blind)", blind.count == 1 && blind[0] > calm[0] + 0.15)
+check("a tired arm sinks slowly: pressed all the same", finger(1.4) { t in (1, beside(Float(t) * 0.1)) }.count == 1)
+check("wandering over a page: no press", finger(3, page: true) { t in (1, beside(Float(t) * 0.25)) }.isEmpty)
+check("resting on a page, then at another place: two presses", finger(3, page: true) { t in (1, beside(t < 1.4 ? 0 : 0.2)) }.count == 2)
+var pushing = Press()
+let wandered = (0..<60).filter { i in pushing.update(t: Double(i) / 30, target: 1, tip: beside(Float(i) * 0.008), distance: 0.4 + Float(i) * 0.004, roams: true).pressed }
+check("wandering over a page and away from you: no push \(wandered)", wandered.isEmpty)
+
+// MARK: Pulling a page
+
+var pull = Pull(tipAt, at: Vec2(0.5, 0.6))
+check("a trembling hand does not pull", pull.update(beside(0.01), place: Vec2(0.51, 0.6), 0) == nil && !pull.moves)
+check("the page does not jump when it begins", pull.update(beside(0.03), place: Vec2(0.5, 0.56), 0.03).map { length($0) < 1e-5 } ?? false)
+var followed = Vec2(0, 0)
+for i in 1...10 { followed = pull.update(beside(0.03), place: Vec2(0.5, 0.56 - 0.02 * Float(i)), 0.03 + Double(i) / 30) ?? followed }
+check("the page follows the hand: \(followed)", near(followed.y, -0.2 * Pull.gain, 1e-3) && near(followed.x, 0))
+check("and glides on as quick as it was: \(pull.speed)", near(pull.speed.y, -0.6 * Pull.gain, 0.05))
+for i in 1...12 { _ = pull.update(beside(0.03), place: Vec2(0.5, 0.36), 0.37 + Double(i) / 30) }
+check("held still before it opens: no throw", length(pull.speed) < 1e-4)
+
+// MARK: New numbers for the same room
+
+let oldPose = Pose(turn: simd_quatf(angle: 0.7, axis: Vec3(0, 1, 0)) * simd_quatf(angle: -0.3, axis: Vec3(1, 0, 0)), place: Vec3(2, 0.1, -3))
+let newPose = Pose(turn: simd_quatf(angle: -1.9, axis: Vec3(0, 1, 0)) * simd_quatf(angle: -0.3, axis: Vec3(1, 0, 0)), place: Vec3(-0.5, -0.2, 0.4))
+let change = recount(from: oldPose, to: newPose), hung = Quad.facing(Vec3(0.3, 0.1, -1), distance: 1.4, width: 0.8, aspect: 1.5).moved(by: oldPose.place)
+func seen(_ quad: Quad, _ pose: Pose) -> [Vec3] { quad.corners.map { pose.turn.inverse.act($0 - pose.place) } }
+check("a window stays where you see it", zip(seen(hung, oldPose), seen(hung.act(change), newPose)).allSatisfy { near($0, $1, 1e-3) })
+check("and hangs upright", near(hung.act(change).right.y, 0, 1e-4))
+var moved = Sketch()
+moved.add([Vec3(0, 0, -1), Vec3(0.2, 0.1, -1), Vec3(0.3, 0, -1.2)], colour: 1, half: 0.005)
+let before = moved.lines[0].points.map { oldPose.turn.inverse.act(moved.lines[0].world($0) - oldPose.place) }
+moved.recount(change)
+let after = moved.lines[0].points.map { newPose.turn.inverse.act(moved.lines[0].world($0) - newPose.place) }
+check("a drawing, too", zip(before, after).allSatisfy { near($0, $1, 1e-3) })
+
 // MARK: Ordinary views in their window
 
 let map = EyeMap(layout: layout, size: Vec2(874, 402), parallax: 0.03)
