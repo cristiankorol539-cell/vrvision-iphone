@@ -402,6 +402,59 @@ enum Shader {
         return sum;
     }
 
+    // A line in the air: a ribbon that always turns its flat side to you and is lit like a tube.
+    struct Stroke {
+        float4x4 place;  // line -> view
+        float4 paint;    // its colour
+        float4 how;      // half its width, how many points, which eye (1 left, -1 right, 0 the only one), 0
+    };
+
+    struct Thread {
+        float4 position [[position]];
+        float3 at;       // in view space
+        float2 across;   // -1...1 across the line, and beyond its ends
+    };
+
+    vertex Thread threadCorner(uint id [[vertex_id]],
+                               constant Uniforms &u [[buffer(0)]],
+                               constant Stroke &s [[buffer(1)]],
+                               device const float3 *points [[buffer(2)]]) {
+        int count = int(s.how.y), spot = int(id / 2) - 1, i = clamp(spot, 0, count - 1); // one more at each end, for the round ends
+        float3 p = (s.place * float4(points[i], 1.0)).xyz;
+        float3 way = (s.place * float4(points[min(i + 1, count - 1)] - points[max(i - 1, 0)], 0.0)).xyz;
+        float3 toEye = -p / max(0.001, length(p));
+        float3 side = cross(way, toEye);
+        float wide = length(side);
+        side = wide > 1e-6 ? side / wide : normalize(cross(float3(1.0, 0.0, 0.0), toEye));
+        float3 along = cross(toEye, side);
+        Thread out;
+        out.across = float2((id & 1) == 0 ? -1.0 : 1.0, spot < 0 ? -1.0 : spot >= count ? 1.0 : 0.0);
+        p += (side * out.across.x + along * out.across.y) * s.how.x;
+        out.at = p;
+        // The way of the lens, the other way round: see EyeMap.
+        float w = -p.z, safe = max(w, 0.03);
+        float2 flat = float2(p.x + s.how.z * u.optics.z * safe / max(0.25, safe), p.y) / u.layout.z;
+        float away = min(30.0, length(flat) / safe), q = away;
+        for (int n = 0; n < 10; n++) q -= (q * (1.0 + u.optics.x * q * q) - away) / (1.0 + 3.0 * u.optics.x * q * q);
+        flat *= away > 1e-5 ? q / away : 1.0;
+        out.position = float4(flat.x / u.layout.y + s.how.z * u.layout.w * w, flat.y, w * 0.5, w);
+        return out;
+    }
+
+    fragment float4 thread(Thread in [[stage_in]],
+                           constant Uniforms &u [[buffer(0)]],
+                           constant Stroke &s [[buffer(1)]],
+                           texture2d<float> depth [[texture(1)]]) {
+        float d = length(in.across), fine = max(0.02, fwidth(d));
+        float a = 1.0 - smoothstep(1.0 - fine, 1.0 + 0.2 * fine, d);
+        if (a <= 0.0) discard_fragment();
+        float up = sqrt(max(0.0, 1.0 - d * d));
+        float3 paint = s.paint.rgb * (0.62 + 0.42 * up) + 0.35 * pow(up, 14.0);
+        float away = -in.at.z, metres = metresAt(float3(in.at.xy / max(0.05, away), -1.0), u, depth);
+        if (metres > 0.1 && (u.place.x < 0.5 || metres < u.place.w)) a *= 1.0 - 0.9 * smoothstep(0.05, 0.16, away - metres); // your hand or the sofa is in front
+        return float4(min(paint, 1.0) * a, a);
+    }
+
     // The shooting gallery. marks[0]: the flash (x, y at z = -1, strength), how many follow.
     // Then two for each: middle and radius in view space; gold, how broken (0 = whole), hole, how clear.
     fragment float4 shots(Corner in [[stage_in]],
