@@ -975,7 +975,7 @@ do {
     func look(_ yaw: Float, _ pitch: Float) -> simd_quatf { simd_quatf(angle: yaw, axis: Vec3(0, 1, 0)) * simd_quatf(angle: pitch, axis: Vec3(1, 0, 0)) }
 
     let scan = Scan(most: 300_000)
-    var album = Album(), time = 0.0, took = 0.0, looks = 0
+    var album = RoomAlbum(), time = 0.0, took = 0.0, looks = 0
     for (x, z) in [(0, 0), (-1.2, -1.5), (1, -2.2), (2.55, -1.95), (4, -1.5), (5, 0.6), (3.6, 1)] as [(Float, Float)] {
         for turn in 0..<12 {
             let pose = Pose(turn: look(Float(turn) * .pi / 6, turn % 2 == 0 ? -0.45 : 0), place: Vec3(x, 1.6, z)), map = lidar(pose), from = Date()
@@ -984,7 +984,7 @@ do {
             took -= from.timeIntervalSinceNow
             looks += 1
             if album.known(map, eye, pose) < 0.85, let index = album.room(for: pose, time) {
-                album.put(Album.Shot(pose: pose, lens: eye, far: Album.coarse(map), usedAt: time, takenAt: time), at: index)
+                album.put(RoomAlbum.Shot(pose: pose, lens: eye, far: RoomAlbum.coarse(map), usedAt: time, takenAt: time), at: index)
             }
         }
     }
@@ -992,7 +992,7 @@ do {
     check("the flat is learnt", scan.count > 60_000 && scan.squareMetres > 60 && scan.squareMetres < 260)
     check("pictures of all of it", album.shots.count > 15 && album.shots.count < 84)
     let corner = Pose(turn: look(0.4, -0.2), place: Vec3(-0.5, 1.6, -0.4)), seen = lidar(corner), chosen = album.choose(seen, eye, corner, time)
-    check("nearly everything is in a picture", album.known(seen, eye, corner) > 0.75 && !chosen.isEmpty && chosen.count <= Album.views)
+    check("nearly everything is in a picture", album.known(seen, eye, corner) > 0.75 && !chosen.isEmpty && chosen.count <= RoomAlbum.views)
     let since = Date(), around = scan.view(from: corner)
     print("the remembered view: \(-since.timeIntervalSinceNow * 1000) ms, \(around.metres.filter { $0 > 0 }.count * 100 / around.metres.count)% filled")
     var same = 0, total = 0
@@ -1012,7 +1012,7 @@ do {
             let sum: SIMD4<Float> = way[0] * p.x + way[1] * p.y + way[2] * p.z + way[3]
             return Vec3(sum.x, sum.y, sum.z)
         }
-        let way = album.shots[first].way(first), p = eye.ray(Vec2(0.45, 0.6)) * 2, place = go(Album.columns(corner), p)
+        let way = album.shots[first].way(first), p = eye.ray(Vec2(0.45, 0.6)) * 2, place = go(RoomAlbum.columns(corner), p)
         check("the way into a picture", near(place, corner.act(p)) && near(album.shots[first].pose.act(go(way, place)), place, 1e-3) && Int(way[5].x) == first && way.count == 6)
     }
 
