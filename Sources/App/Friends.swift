@@ -10,6 +10,7 @@ struct FriendsView: View {
     @State private var key = ""
     @State private var connecting = false
     @State private var change: Friend?
+    @State private var relay = Caller.relay
 
     var body: some View {
         NavigationStack {
@@ -61,13 +62,25 @@ struct FriendsView: View {
                 } header: { Text("Telegram через своего бота") } footer: {
                     Text("Зачем: друг пишет тебе прямо из Telegram, а ты читаешь и отвечаешь в очках. Как: в Telegram открой @BotFather, отправь /newbot, придумай имя и вставь сюда ключ, который он пришлёт. Ключ остаётся в этом iPhone. Бот бесплатный. Друзья увидят, что пишет бот, а не твой аккаунт. Писать от своего имени можно в окне Telegram.")
                 }
+
+                Section {
+                    TextField("turn:адрес:порт", text: $relay[0])
+                    TextField("Имя", text: $relay[1])
+                    SecureField("Пароль", text: $relay[2])
+                } header: { Text("Запасной сервер для звонков (TURN)") } footer: {
+                    Text("Нужен, только если звонок не соединяется через мобильный интернет. Дома по Wi-Fi обычно хватает и без него. Достаточно указать его у себя, другу ничего вводить не надо.")
+                }
+                .textInputAutocapitalization(.never).autocorrectionDisabled()
             }
             .navigationTitle("Друзья")
             .toolbar { Button("Готово") { dismiss() }.bold() }
             .sheet(item: $change) { ChangeFriend(friend: $0) }
         }
         .background { CallHolder().frame(width: 1, height: 1).opacity(0.02) }
-        .onDisappear { Caller.shared.introduce() }
+        .onDisappear {
+            Caller.shared.introduce()
+            if relay != Caller.relay { Caller.relay = relay }
+        }
     }
 
     private func add() {

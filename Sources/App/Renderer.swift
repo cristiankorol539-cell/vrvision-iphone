@@ -136,7 +136,7 @@ final class Renderer: NSObject, MTKViewDelegate {
         window = try pipeline("pane", over: true)
         cursor = try pipeline("cursor", over: true)
         shots = try pipeline("shots", over: true)
-        thread = try pipeline("thread", over: true, corners: "threadCorner")
+        thread = try pipeline("threadLight", over: true, corners: "threadCorner")
         dots = try pipeline("dots", over: true)
         haze = try pipeline("haze", over: false, format: .rgba16Float) // fine steps: at night it is made much lighter
         let tiny = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba16Float, width: 64, height: 48, mipmapped: true)
@@ -265,7 +265,7 @@ final class Renderer: NSObject, MTKViewDelegate {
         let front = windows.filter { $0.kind != .voice }.map { length($0.quad.centre) }.min() ?? 0
         let threads = world.threads(pose).map { line in (line: line, points: spool(line)) }
         for gone in spools.keys where !threads.contains(where: { $0.line.id == gone }) { spools[gone] = nil }
-        func draw(near: Bool, _ encoder: MTLRenderCommandEncoder, _ u: inout Uniforms, _ width: Double, _ height: Double) {
+        func strokes(near: Bool, _ encoder: MTLRenderCommandEncoder, _ u: inout Uniforms, _ width: Double, _ height: Double) {
             let some = threads.filter { ($0.line.away < front) == near && $0.points != nil }
             guard !some.isEmpty else { return }
             encoder.setRenderPipelineState(thread)
@@ -298,7 +298,7 @@ final class Renderer: NSObject, MTKViewDelegate {
                 encoder.setFragmentBytes(marks, length: marks.count * MemoryLayout<SIMD4<Float>>.stride, index: 1)
                 encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
             }
-            draw(near: false, encoder, &u, width, height)
+            strokes(near: false, encoder, &u, width, height)
             encoder.setRenderPipelineState(window)
             encoder.setFragmentTexture(video, index: 2)
         }
@@ -398,7 +398,7 @@ final class Renderer: NSObject, MTKViewDelegate {
             sheet.setFragmentTexture(part.texture, index: 0)
             sheet.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
         }
-        draw(near: true, sheet, &v, Double(Caster.width), Double(Caster.height))
+        strokes(near: true, sheet, &v, Double(Caster.width), Double(Caster.height))
         if casts == .all, u.cursor.w > 0 {
             sheet.setRenderPipelineState(cursor)
             sheet.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)

@@ -69,6 +69,16 @@ final class Caller: NSObject, WKScriptMessageHandler, WKNavigationDelegate, WKUI
         return name.isEmpty ? "VR Vision" : name
     }
 
+    /// A relay server of your own, for networks that let no call through.
+    static var relay: [String] {
+        get { UserDefaults.standard.stringArray(forKey: "relay") ?? ["", "", ""] }
+        set { UserDefaults.standard.set(newValue, forKey: "relay"); shared.lendRelay() }
+    }
+    private func lendRelay() {
+        guard Self.relay.count == 3 else { return }
+        run("vr.relay(...\(Self.json(Self.relay.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) })))")
+    }
+
     private func load() {
         asked = true
         view.load(URLRequest(url: URL(string: Self.page.absoluteString + "#app")!, cachePolicy: .reloadRevalidatingCacheData))
@@ -139,11 +149,16 @@ final class Caller: NSObject, WKScriptMessageHandler, WKNavigationDelegate, WKUI
         case "loaded":
             loaded = true
             tries = 0
+            lendRelay()
             run("vr.start('\(Inbox.id(Self.me))','\(Inbox.token(Self.me))',\(Self.json(friends)),\(Self.json([myName]))[0])")
             curtain()
         case "online":
             guard let friend else { return }
-            if news["on"] as? Bool == true { online.insert(friend); broken = false; onOnline?(friend) } else { online.remove(friend) }
+            if news["on"] as? Bool == true {
+                online.insert(friend)
+                if friend == partner { broken = false }
+                onOnline?(friend)
+            } else { online.remove(friend) }
             curtain()
         case "text":
             guard let friend, let id = news["id"] as? String, let text = news["text"] as? String else { return }
@@ -192,8 +207,8 @@ final class Caller: NSObject, WKScriptMessageHandler, WKNavigationDelegate, WKUI
         tries += 1
         onChange?()
         DispatchQueue.main.asyncAfter(deadline: .now() + min(60, 2 * Double(tries * tries))) { [weak self] in
-            guard let self, !self.loaded, !self.friends.isEmpty else { return }
-            self.load()
+            guard let self, !self.loaded else { return }
+            if self.friends.isEmpty { self.asked = false } else { self.load() } // nobody left: the next friend opens it
         }
     }
 }
