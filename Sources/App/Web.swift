@@ -22,6 +22,20 @@ enum Site: Int, CaseIterable, Identifiable {
                      "https://x.com/home", "https://m.facebook.com/", "https://m.twitch.tv/", "https://m.soundcloud.com/", "https://www.google.com/"][rawValue])!
     }
 
+    /// Straight to where you sign in.
+    fileprivate var door: URL? {
+        switch self {
+        case .youtube, .gmail, .google: return URL(string: "https://accounts.google.com/ServiceLogin?continue=" + (home.absoluteString.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? ""))
+        case .tiktok: return URL(string: "https://www.tiktok.com/login")
+        case .instagram: return URL(string: "https://www.instagram.com/accounts/login/")
+        case .telegram: return nil // it asks by itself
+        case .x: return URL(string: "https://x.com/i/flow/login")
+        case .facebook: return URL(string: "https://m.facebook.com/login/")
+        case .twitch: return URL(string: "https://www.twitch.tv/login")
+        case .soundcloud: return URL(string: "https://m.soundcloud.com/signin")
+        }
+    }
+
     /// The cookie that is only there when you are signed in: its name and whose it is.
     fileprivate var badge: (name: String, host: String)? {
         switch self {
@@ -76,7 +90,11 @@ final class Web: NSObject, WKNavigationDelegate, WKUIDelegate {
     private var left: [Site: URL] = [:] // where you were
     private var diedAt = -Double.infinity
     private var trips = 0
-    private var popup: WKWebView? // a login with another provider, only on the phone's own screen
+    private var popup: PageView? // a login with another provider: it lies over the page and closes by itself
+    /// What you touch and pull now.
+    private var front: WKWebView { popup ?? view }
+    private var deaths = 0, refused = 0, windows = 0, lastError = ""
+    private var sent = false, waiting: Vec2? // the page moves on when it has done the last step
     /// touched: the finger has just chosen it.
     var onField: ((_ field: Field?, _ touched: Bool) -> Void)?
 
@@ -98,9 +116,8 @@ final class Web: NSObject, WKNavigationDelegate, WKUIDelegate {
     }
 
     @objc private func systemKeyboard(_ note: Notification) {
-        guard view.inGoggles, !view.refuses, let frame = (note.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? NSValue)?.cgRectValue, frame.height > 20 else { return }
-        view.refuses = true
-        view.endEditing(true)
+        guard view.inGoggles, !view.refuses || popup?.refuses == false, let frame = (note.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? NSValue)?.cgRectValue, frame.height > 20 else { return }
+        for one in [view, popup] { one?.refuses = true; one?.endEditing(true) }
     }
 
     /// What every page gets from us, before it begins.
@@ -110,6 +127,24 @@ final class Web: NSObject, WKNavigationDelegate, WKUIDelegate {
         // A film that takes the whole phone screen would be useless in the goggles.
         let stay = "HTMLVideoElement.prototype.webkitEnterFullscreen = function() {}; HTMLVideoElement.prototype.webkitEnterFullScreen = function() {};"
         scripts.addUserScript(WKUserScript(source: stay, injectionTime: .atDocumentStart, forMainFrameOnly: false))
+        // iOS lets only real browsers use passkeys. A site that believes in them would offer a way in that always fails: it shall ask for the password.
+        let noKeys = """
+        (function(){
+          try{ delete window.PublicKeyCredential; }catch(e){}
+          var all=navigator.credentials; if(!all||!all.get) return;
+          var get=all.get.bind(all);
+          try{ all.get=function(o){ return o&&o.publicKey?Promise.reject(new DOMException('No passkeys here','NotAllowedError')):get(o); }; }catch(e){}
+        })()
+        """
+        scripts.addUserScript(WKUserScript(source: noKeys, injectionTime: .atDocumentStart, forMainFrameOnly: false))
+        // See dress().
+        let mac = """
+        if(/Macintosh/.test(navigator.userAgent)) [['maxTouchPoints',0],['platform','MacIntel']].forEach(function(one){
+          try{ Object.defineProperty(Navigator.prototype,one[0],{get:function(){ return one[1]; },configurable:true}); }catch(e){}
+        })
+        """
+        scripts.addUserScript(WKUserScript(source: mac, injectionTime: .atDocumentStart, forMainFrameOnly: false))
+        scripts.addUserScript(WKUserScript(source: PageScript.tidy, injectionTime: .atDocumentEnd, forMainFrameOnly: true))
         if let answer = consent.script { scripts.addUserScript(WKUserScript(source: answer, injectionTime: .atDocumentEnd, forMainFrameOnly: false)) }
     }
 
@@ -149,10 +184,52 @@ final class Web: NSObject, WKNavigationDelegate, WKUIDelegate {
         }
     }
 
+    // MARK: The page for phones or for computers
+
+    /// TikTok's page for phones shows two films and then wants its app. The one for computers goes on without end.
+    private var wide: Bool { site == .tiktok && view.inGoggles }
+
+    /// How big the page in this window is, as the page sees it.
+    func size(in kind: Kind) -> CGSize { kind == .phone && wide ? CGSize(width: 540, height: 960) : kind.page }
+
+    /// True: from now on the site gets another name of the browser, so the page has to be loaded again.
+    private func dress() -> Bool {
+        let version = UIDevice.current.systemVersion.split(separator: ".").first.map(String.init) ?? "26"
+        let name = wide ? "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/\(version).0 Safari/605.1.15" : ""
+        guard (view.customUserAgent ?? "") != name else { return false }
+        view.customUserAgent = name.isEmpty ? nil : name
+        return true
+    }
+
+    /// The page has come into the goggles, or back onto the phone's own screen.
+    func arrived() {
+        guard dress(), let now = view.url else { return }
+        let door = now.path.contains("login") || now.path.contains("signup")
+        view.load(URLRequest(url: view.inGoggles && door ? site.home : now))
+    }
+
+    /// For the start screen, after a test: what went wrong with the pages.
+    var troubles: String {
+        var all: [String] = []
+        if deaths > 0 { all.append("упала: \(deaths)") }
+        if refused > 0 { all.append("звала в своё приложение: \(refused)") }
+        if windows > 0 { all.append("окон входа: \(windows)") }
+        if !lastError.isEmpty { all.append(lastError) }
+        return all.joined(separator: ", ")
+    }
+
+    func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) { note(error) }
+
+    private func note(_ error: Error) {
+        let one = error as NSError
+        if one.code != NSURLErrorCancelled, one.code != 102 { lastError = "\(site.title): \(one.localizedDescription) (\(one.code))" } // 102: we have refused it ourselves
+    }
+
     func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) { trips += 1 }
 
     /// No network for a moment: the window would stay empty.
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+        note(error)
         let offline: Set<URLError.Code> = [.notConnectedToInternet, .networkConnectionLost, .timedOut, .cannotFindHost, .cannotConnectToHost, .dnsLookupFailed]
         guard webView === view, let lost = error as? URLError, offline.contains(lost.code), let url = lost.failingURL else { return }
         let mine = trips
@@ -175,7 +252,7 @@ final class Web: NSObject, WKNavigationDelegate, WKUIDelegate {
 
     func wake() {
         resume()
-        if view.url == nil { view.load(URLRequest(url: left[site] ?? site.home)) }
+        if view.url == nil { _ = dress(); view.load(URLRequest(url: left[site] ?? site.home)) }
     }
 
     private func resume() { view.setAllMediaPlaybackSuspended(false, completionHandler: nil) }
@@ -188,7 +265,18 @@ final class Web: NSObject, WKNavigationDelegate, WKUIDelegate {
         site = wanted
         UserDefaults.standard.set(wanted.rawValue, forKey: "site")
         resume()
+        _ = dress()
         view.load(URLRequest(url: left[wanted] ?? wanted.home))
+    }
+
+    /// Opens the page where you type your name and password.
+    func signIn(_ wanted: Site) {
+        guard let door = wanted.door else { go(wanted); return }
+        let same = wanted == site
+        left[wanted] = door
+        go(wanted)
+        if same { view.load(URLRequest(url: door)) }
+        left[wanted] = nil
     }
 
     /// Also a film that would only begin after this moment.
@@ -242,8 +330,11 @@ final class Web: NSObject, WKNavigationDelegate, WKUIDelegate {
     func run(_ action: WebAction) {
         let middle = Vec2(0.5, 0.5)
         if popup != nil {
-            closePopup()
-            if case .back = action { return }
+            switch action {
+            case .back: closePopup(); return
+            case .home: closePopup()
+            default: break
+            }
         }
         switch action {
         case .play: script("(function(){var v=\(PageScript.film); if(v){ if(v.paused){v.muted=false; v.play()} else v.pause() }})()")
@@ -268,6 +359,41 @@ final class Web: NSObject, WKNavigationDelegate, WKUIDelegate {
         let at = spot(place)
         script("\(PageScript.swipe)(\(at.x),\(at.y),\(dx),\(dy))")
     }
+
+    // MARK: Pulling
+
+    /// The fingers have closed on the page here, and the hand begins to move. 0...1 in the page.
+    func grab(_ place: Vec2) {
+        let at = spot(place)
+        waiting = nil
+        script("\(PageScript.pull).grab(\(at.x),\(at.y))")
+    }
+
+    /// The hand is this far from there now, in parts of the page.
+    func pull(_ by: Vec2) {
+        waiting = by
+        if !sent { send() }
+    }
+
+    private func send() {
+        guard let by = waiting else { return }
+        waiting = nil
+        sent = true
+        front.evaluateJavaScript("window.__vrPull&&__vrPull.pull(\(across(by.x)),\(along(by.y)))") { [weak self] _, _ in
+            self?.sent = false
+            self?.send()
+        }
+    }
+
+    /// The fingers have opened. speed: in parts of the page a second.
+    func drop(_ speed: Vec2) {
+        let last = waiting.map { "__vrPull.pull(\(across($0.x)),\(along($0.y)));" } ?? ""
+        waiting = nil
+        script("if(window.__vrPull){\(last)__vrPull.drop(\(across(speed.x)),\(along(speed.y)))}")
+    }
+
+    private func across(_ part: Float) -> Double { Double(part) * Double(front.bounds.width) }
+    private func along(_ part: Float) -> Double { Double(part) * Double(front.bounds.height) }
 
     /// place: 0...1 in the page.
     func touch(_ place: Vec2) {
@@ -299,23 +425,35 @@ final class Web: NSObject, WKNavigationDelegate, WKUIDelegate {
     }
 
     private func keys(_ what: String, _ done: @escaping (Field?) -> Void) {
-        view.evaluateJavaScript("\(PageScript.keys).\(what)") { answer, _ in done(Field(answer)) }
+        front.evaluateJavaScript("\(PageScript.keys).\(what)") { answer, _ in done(Field(answer)) }
     }
     private func spot(_ place: Vec2) -> (x: Double, y: Double) {
         let x = Double(min(0.98, max(0.02, place.x))), y = Double(min(0.98, max(0.02, place.y)))
-        return (x * Double(view.bounds.width), y * Double(view.bounds.height))
+        return (x * Double(front.bounds.width), y * Double(front.bounds.height))
     }
 
-    private func script(_ text: String) { view.evaluateJavaScript(text, completionHandler: nil) }
+    private func script(_ text: String) { front.evaluateJavaScript(text, completionHandler: nil) }
+
+    /// Such links lead out of here, into the App Store or the site's own app.
+    private static func leadsAway(_ url: URL?) -> Bool {
+        guard let url, let host = url.host?.lowercased() else { return false }
+        if ["apps.apple.com", "itunes.apple.com", "appstore.com", "play.google.com"].contains(host) { return true }
+        return ["onelink.me", "app.link", "smart.link", "page.link", "adj.st", "adjust.com", "branch.io"].contains { host == $0 || host.hasSuffix("." + $0) }
+    }
 
     /// Links that want a new window open in the same one.
     func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration,
                  for navigationAction: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? {
+        if Self.leadsAway(navigationAction.request.url) { refused += 1; return nil }
         let page = ["http", "https"].contains(navigationAction.request.url?.scheme ?? "")
         // "Sign in with Google" and the like: that window must be able to tell the page behind it who you are.
-        if !view.inGoggles, webView === view, let holder = view.superview, windowFeatures.width != nil || !page {
+        if webView === view, let holder = view.superview, windowFeatures.width != nil || !page {
             closePopup()
-            let window = WKWebView(frame: view.frame, configuration: configuration)
+            windows += 1
+            let window = PageView(frame: view.frame, configuration: configuration)
+            window.inGoggles = view.inGoggles
+            window.refuses = view.refuses
+            window.scrollView.contentInsetAdjustmentBehavior = .never
             window.autoresizingMask = [.flexibleWidth, .flexibleHeight]
             window.navigationDelegate = self
             window.uiDelegate = self
@@ -332,6 +470,7 @@ final class Web: NSObject, WKNavigationDelegate, WKUIDelegate {
     /// Pages like to call their own app: stay here.
     func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction) async -> WKNavigationActionPolicy {
         let scheme = navigationAction.request.url?.scheme ?? ""
+        if Self.leadsAway(navigationAction.request.url), navigationAction.targetFrame?.isMainFrame != false { refused += 1; return .cancel }
         // This value is not in Apple's papers: allowed, but only here and not in the site's own app.
         let stay = WKNavigationActionPolicy(rawValue: WKNavigationActionPolicy.allow.rawValue + 2) ?? .allow
         return ["http", "https", "about", "blob", "data"].contains(scheme) ? stay : .cancel
@@ -347,6 +486,7 @@ final class Web: NSObject, WKNavigationDelegate, WKUIDelegate {
     /// The page's own process has died: a black window would stay.
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
         guard webView === view else { closePopup(); return }
+        deaths += 1
         let now = CACurrentMediaTime(), again = now - diedAt < 20
         diedAt = now
         if again || webView.url == nil { webView.load(URLRequest(url: site.home)) } else { webView.reload() }
@@ -368,6 +508,7 @@ struct WebPage: UIViewRepresentable {
         page.frame = holder.bounds
         page.autoresizingMask = [.flexibleWidth, .flexibleHeight]
         holder.addSubview(page)
+        Web.shared.arrived()
         Web.shared.wake()
         return holder
     }
@@ -419,6 +560,7 @@ final class WebStage: UIView {
         web.layer.transform = CATransform3DIdentity
         web.frame = CGRect(origin: .zero, size: page)
         holder.addSubview(web)
+        if web === Web.shared.view { Web.shared.arrived() }
     }
 
     /// Lying for films, standing for everything else.

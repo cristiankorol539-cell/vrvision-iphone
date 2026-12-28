@@ -44,9 +44,15 @@ enum Kind: Int, CaseIterable {
     /// From a place on the window to one on its page, 0...1.
     func onPage(_ place: Vec2) -> Vec2? {
         guard isPage else { return nil }
+        let p = partOfPage(place)
+        return p.x > -0.02 && p.x < 1.02 && p.y > -0.02 && p.y < 1.02 ? p : nil
+    }
+
+    /// The same, also beside the page.
+    func partOfPage(_ place: Vec2) -> Vec2 {
         let box = pageBox.insetBy(dx: Self.frame, dy: Self.frame)
         let x = (CGFloat(place.x) * size.width - box.minX) / box.width, y = (CGFloat(place.y) * size.height - box.minY) / box.height
-        return x > -0.02 && x < 1.02 && y > -0.02 && y < 1.02 ? Vec2(Float(x), Float(y)) : nil
+        return Vec2(Float(x), Float(y))
     }
 
     /// Where it appears: metres wide, metres away, degrees to the left, degrees up.

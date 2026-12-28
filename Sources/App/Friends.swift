@@ -176,7 +176,8 @@ private struct ChatView: View {
 
 /// Where you are signed in, and what every site may do without asking again.
 struct AccountsView: View {
-    let open: (Site) -> Void
+    /// The site, and whether you are signed in there already.
+    let open: (Site, Bool) -> Void
     @Environment(\.dismiss) private var dismiss
     @State private var inside: Set<Site> = []
     @State private var consent = Web.shared.consent
@@ -187,7 +188,7 @@ struct AccountsView: View {
             List {
                 Section {
                     ForEach(Site.allCases) { site in
-                        Button { open(site) } label: {
+                        Button { open(site, inside.contains(site)) } label: {
                             HStack {
                                 Label(site.title, systemImage: site.symbol)
                                 Spacer()

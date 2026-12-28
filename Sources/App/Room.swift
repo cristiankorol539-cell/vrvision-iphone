@@ -17,6 +17,7 @@ struct Kept: Codable, Equatable {
 
 #if canImport(ARKit) && !targetEnvironment(macCatalyst)
 import ARKit
+import AVFoundation
 
 /// Apple's ARKit: knows where you are in the room, also after a walk to the kitchen and back.
 /// It shows the room only through the 1x camera; that is its rule, not ours.
@@ -29,8 +30,9 @@ final class Room: NSObject, ARSessionDelegate {
 
     var onFrame: ((CameraFrame, Pose) -> Void)?
     var onDepth: ((DepthFrame) -> Void)?
-    var onBack: (([Kept]) -> Void)? // the saved room is found again
-    var onNew: (() -> Void)?         // it is not found: everything starts afresh
+    var onBack: (([Kept], simd_float4x4) -> Void)? // the saved room is found again; its places have other numbers now
+    var onNew: ((simd_float4x4) -> Void)?          // it is not found: everything starts afresh, with other numbers, too
+    var head: ((Double) -> simd_quatf)?            // from the motion sensor: it goes on while ARKit is lost
 
     private let session = ARSession()
     private let queue = DispatchQueue(label: "room", qos: .userInteractive, autoreleaseFrequency: .workItem)
@@ -47,6 +49,10 @@ final class Room: NSObject, ARSessionDelegate {
     private var depthAt = 0.0
     private var looked = 0.0, notedAt = 0.0 // how long we looked for the old room, only while something could be seen
     private var fresh = false, normal = false
+    private var last: (t: Double, pose: Pose)? // in the picture before
+    private var left: (t: Double, pose: Pose, head: simd_quatf)? // where you were when ARKit began anew
+    private var change = matrix_identity_float4x4
+    private var brisk = false, briskAt = 0.0
     private var way: ARWorldTrackingConfiguration?
     private var inDark = false, helped = false
     private var failures = 0
@@ -107,7 +113,27 @@ final class Room: NSObject, ARSessionDelegate {
             way.videoFormat = inDark ? slow ?? usual : usual
         }
         session.run(way, options: options)
+        briskAt = ProcessInfo.processInfo.systemUptime + 3
         expose()
+    }
+
+    /// In good light every picture is taken quicker: less is smeared when the head turns, and lamps do not flicker.
+    /// Where it gets darker the camera needs its time again.
+    private func quicken(_ time: Double) {
+        guard time > briskAt, let device = ARWorldTrackingConfiguration.configurableCaptureDeviceForPrimaryCamera else { return }
+        briskAt = time + 1
+        let wanted = !inDark && device.iso < (brisk ? 1250 : 640), limit = CMTime(value: 1, timescale: 100)
+        guard wanted != brisk, limit > device.activeFormat.minExposureDuration, limit < device.activeFormat.maxExposureDuration,
+              (try? device.lockForConfiguration()) != nil else { return }
+        device.activeMaxExposureDuration = wanted ? limit : .invalid
+        device.unlockForConfiguration()
+        brisk = wanted
+    }
+
+    /// Where you are now by the old count: the sensor knows how the head has turned meanwhile.
+    private func still(_ old: Pose, _ then: simd_quatf, _ time: Double) -> Pose {
+        guard let now = head?(time) else { return old }
+        return Pose(turn: (old.turn * (then.inverse * now)).normalized, place: old.place)
     }
 
     private func expose(after wait: Double = 0.7) {
@@ -177,9 +203,14 @@ final class Room: NSObject, ARSessionDelegate {
         let size = Vec2(Float(camera.imageResolution.width), Float(camera.imageResolution.height))
         let lens = Lens(matrix: camera.intrinsics, size: size)
         let m = camera.transform
-        let pose = Pose(turn: simd_quatf(m), place: Vec3(m.columns.3.x, m.columns.3.y, m.columns.3.z))
+        let found = Pose(turn: simd_quatf(m), place: Vec3(m.columns.3.x, m.columns.3.y, m.columns.3.z))
+        var pose = found
+        // ARKit has begun anew and is not sure yet: until then the windows stay where they are.
+        if let left { if case .normal = camera.trackingState {} else { pose = still(left.pose, left.head, frame.timestamp) } }
         onFrame?(CameraFrame(pixels: frame.capturedImage, time: frame.timestamp, lens: lens), pose)
-        note(frame) // after it: who hears of a new room asks for the place of the head
+        note(frame, pose) // after it: who hears of a new room asks for the place of the head
+        last = (frame.timestamp, pose)
+        quicken(frame.timestamp)
 
         guard let pixels = frame.sceneDepth?.depthMap, frame.timestamp - depthAt > 0.03 else { return }
         depthAt = frame.timestamp
@@ -196,7 +227,7 @@ final class Room: NSObject, ARSessionDelegate {
         onDepth?(DepthFrame(map: DepthMap(width: width, height: height, metres: metres), time: frame.timestamp, lens: lens, toDepth: Rigid(), exact: true))
     }
 
-    private func note(_ frame: ARFrame) {
+    private func note(_ frame: ARFrame, _ pose: Pose) {
         let time = frame.timestamp, step = min(0.1, max(0, time - notedAt))
         notedAt = time
         normal = false
@@ -207,16 +238,22 @@ final class Room: NSObject, ARSessionDelegate {
             normal = true
             failures = 0
             looked = 0
-            if fresh { fresh = false; onNew?() }
+            if fresh {
+                fresh = false
+                let way = left.map { recount(from: still($0.pose, $0.head, time), to: pose) } ?? matrix_identity_float4x4
+                left = nil
+                onNew?(way)
+            }
             if searching != nil {
                 // The windows' places come with the room or a moment after it.
                 keep(frame.anchors)
+                if foundAt == nil { change = last.map { recount(from: still($0.pose, head?($0.t) ?? $0.pose.turn, time), to: pose) } ?? matrix_identity_float4x4 }
                 let list = Self.list(), since = foundAt ?? time
                 foundAt = since
                 if list.allSatisfy({ transform($0.anchor) != nil }) || time - since > 3 {
                     searching = nil
                     saved = list
-                    onBack?(list)
+                    onBack?(list, change)
                 } else { now = "вешаю окна на место" }
             }
         case .notAvailable: now = "комнату не вижу"
@@ -233,6 +270,7 @@ final class Room: NSObject, ARSessionDelegate {
             now = "новая комната"
             elsewhere = true
             fresh = true
+            left = (time, pose, head?(time) ?? pose.turn)
             run(nil)
         }
         lock.lock()
@@ -275,8 +313,9 @@ final class Room {
     static let works = false, hasDepth = false
     var onFrame: ((CameraFrame, Pose) -> Void)?
     var onDepth: ((DepthFrame) -> Void)?
-    var onBack: (([Kept]) -> Void)?
-    var onNew: (() -> Void)?
+    var onBack: (([Kept], simd_float4x4) -> Void)?
+    var onNew: ((simd_float4x4) -> Void)?
+    var head: ((Double) -> simd_quatf)?
     let state = ""
     func transform(_ id: UUID) -> simd_float4x4? { nil }
     func start(depth: Bool) {}

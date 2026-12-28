@@ -2,8 +2,33 @@ import AVFoundation
 import MetalKit
 import SwiftUI
 
+/// In the goggles the phone lies. To sign in it stands: then the keyboard leaves half of the page free.
+final class Turning: NSObject, UIApplicationDelegate {
+    private static var ways: UIInterfaceOrientationMask = .landscapeRight
+
+    func application(_ application: UIApplication, supportedInterfaceOrientationsFor window: UIWindow?) -> UIInterfaceOrientationMask { Self.ways }
+
+    static func stand(_ on: Bool) {
+        let wanted: UIInterfaceOrientationMask = on ? .portrait : .landscapeRight
+        guard wanted != ways else { return }
+        ways = wanted
+        for case let scene as UIWindowScene in UIApplication.shared.connectedScenes {
+            for window in scene.windows {
+                var next = window.rootViewController
+                while let one = next {
+                    one.setNeedsUpdateOfSupportedInterfaceOrientations()
+                    next = one.presentedViewController
+                }
+            }
+            scene.requestGeometryUpdate(.iOS(interfaceOrientations: wanted)) { _ in }
+        }
+    }
+}
+
 @main
 struct VRVisionApp: App {
+    @UIApplicationDelegateAdaptor(Turning.self) private var turning
+
     var body: some Scene {
         WindowGroup {
             StartView()
@@ -49,31 +74,42 @@ struct StartView: View {
                 .fullScreenCover(item: $cover) { what in
                     switch what {
                     case .browser: browser
-                    case .accounts: AccountsView { wanted in Web.shared.go(wanted); cover = .browser }
+                    case .accounts: AccountsView { wanted, inside in if inside { Web.shared.go(wanted) } else { Web.shared.signIn(wanted) }; cover = .browser }
                     case .friends: FriendsView()
                     case .lumix: LumixView()
                     }
                 }
+                .onChange(of: cover) { Turning.stand(cover == .accounts || cover == .browser) }
                 #if targetEnvironment(simulator)
-                .onAppear { if ProcessInfo.processInfo.environment["LOOK"] != nil { running = true } }
+                .onAppear {
+                    guard let look = ProcessInfo.processInfo.environment["LOOK"] else { return }
+                    guard ["accounts", "login", "back"].contains(look) else { running = true; return }
+                    // The phone stands to sign in, and lies again for the goggles.
+                    if look != "accounts" { Web.shared.signIn(.tiktok) }
+                    cover = look == "accounts" ? .accounts : .browser
+                    guard look == "back" else { return }
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 3) { cover = nil }
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 4.5) { running = true }
+                }
                 #endif
         }
     }
 
     private var browser: some View {
         VStack(spacing: 0) {
-            HStack(spacing: 24) {
-                Button("Назад", systemImage: "chevron.backward") { Web.shared.run(.back) }
-                Button("Главная", systemImage: "house") { Web.shared.run(.home) }
+            HStack(spacing: 18) {
+                Button("Назад", systemImage: "chevron.backward") { Web.shared.run(.back) }.labelStyle(.iconOnly)
+                Button("Главная", systemImage: "house") { Web.shared.run(.home) }.labelStyle(.iconOnly)
                 Picker("Страница", selection: $site) {
                     ForEach(Site.allCases) { Text($0.title).tag($0) }
                 }
-                .onChange(of: site) { Web.shared.go(site) }
-                Spacer()
-                Button("Аккаунты") { cover = .accounts }
+                .onChange(of: site) { if site != Web.shared.site { Web.shared.go(site) } }
+                Spacer(minLength: 0)
+                Button("Аккаунты", systemImage: "person.crop.circle") { cover = .accounts }.labelStyle(.iconOnly)
                 Button("Готово") { cover = nil }.bold()
             }
-            .padding(.horizontal, 24).padding(.vertical, 10)
+            .font(.title3)
+            .padding(.horizontal, 18).padding(.vertical, 10)
             WebPage()
         }
         .onAppear { site = Web.shared.site }
@@ -134,9 +170,11 @@ struct StartView: View {
 
                 Text("Как нажимать: наведи указательный палец на кнопку и держи, пока она не заполнится синим. С лидаром быстрее: ткни в неё, как в настоящую.")
                     .font(.callout)
-                Text("Как взять окно: сожми на нём большой и указательный пальцы и веди. Рука дальше: окно дальше, двумя руками: больше или меньше. У стены оно само прилипнет, разожми пальцы.")
+                Text("Как взять окно: сожми большой и указательный пальцы у точек сбоку и веди. Рука дальше: окно дальше, двумя руками: больше или меньше. Разожми пальцы, и окно останется там, даже если уйдёшь. У стены оно само прилипнет.")
                     .font(.callout)
-                Text("Как листать: задержи палец на странице, пока точка не станет яркой, и быстро смахни. Медленное движение руки ничего не листает.")
+                Text("Как листать: сожми пальцы на самой странице и тяни вверх или вниз, как лист бумаги. TikTok и Shorts сами встанут на следующее видео.")
+                    .font(.callout)
+                Text("Как войти в аккаунт: кнопка «Аккаунты» выше. Телефон держи вертикально, вводи на обычной клавиатуре.")
                     .font(.callout)
                 Text("Тир: целься указательным пальцем, а чтобы выстрелить, резко дёрни руку вверх, как от отдачи.")
                     .font(.callout)
@@ -229,6 +267,7 @@ final class GogglesController: UIViewController {
 
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
+        Turning.stand(false)
         guard renderer == nil, let picture else { return }
         do {
             let made = try Renderer(view: picture, world: world, stage: stage, friend: friend)

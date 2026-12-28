@@ -61,6 +61,8 @@ final class World {
     private var openHands: [Vec3] = [] // where the hands are that are not closed
     private var openAt = -Double.infinity
     private var closedTimes = 0, looseTimes = 0
+    private var sheet: (pull: Pull, at: Vec3, seen: Double)? // closed fingers on the page pull it along
+    private var pulls = 0, late = 0
     private var tips: (goal: [Vec3], shown: [Vec3], t: Double) = ([], [], 0) // thumb and index finger, in the room
     private var lit: [Kind: SIMD4<Float>] = [:] // the dots beside a window: 0 quiet, 1 a finger is near, 2 held
     private var empty = (at: Vec3(0, 0, -1), since: 0.0)
@@ -261,8 +263,9 @@ final class World {
                 self.take(frame)
             }
             room.onDepth = { [weak self] in self?.take($0) }
-            room.onBack = { [weak self] kept in DispatchQueue.main.async { self?.bringBack(kept) } }
-            room.onNew = { [weak self] in DispatchQueue.main.async { self?.easel = nil; self?.gather() } } // the old place of the drawing is gone, too
+            room.head = { [motion] in motion.head(at: $0) }
+            room.onBack = { [weak self] kept, change in DispatchQueue.main.async { self?.bringBack(kept, change) } }
+            room.onNew = { [weak self] change in DispatchQueue.main.async { self?.recounted(change) } }
             room.start(depth: settings.choice != .off)
             return
         }
@@ -448,6 +451,7 @@ final class World {
         if plays {
             if let tip, points || t - fingerAt < 0.3, let aim = kick.update(t, direction: tip, head: head.turn, distance: distance) { fire(aim, t) }
         } else if paint(grips, open, t) { over = nil; fingerAt = t; quietUntil = t + 0.4; return
+        } else if leaf(grips, open, t) { over = nil; fingerAt = t; quietUntil = t + 0.4; return
         } else if hold(grips, open, t) { over = nil; fingerAt = t; quietUntil = t + 0.6; return }
         guard let tip, points else {
             if let tip {
@@ -457,10 +461,12 @@ final class World {
                 if swipe.moving { flick(steady.add(tip, t), head, t, onPage: false) }
             }
             if t - fingerAt > 0.3 {
-                if tip == nil { aim = nil; spent = nil }
-                over = nil
-                fingerDistance = nil
                 _ = press.update(t: t, target: nil, tip: Vec3(0, 0, -1), distance: nil)
+                if !press.waits { // it may come back in a moment
+                    if tip == nil { aim = nil; spent = nil }
+                    over = nil
+                    fingerDistance = nil
+                }
             }
             if t - fingerAt > 0.8, let m = moving { // let go where it is
                 moving = nil
@@ -496,17 +502,18 @@ final class World {
         if let at = spent, length(direction - at) > 0.045 { spent = nil }
         if swipe.moving || t < quietUntil || spent != nil { target = nil } // the finger is only passing, or a window has just changed under it
         let action = target.flatMap { target in panes.first { $0.kind == target.kind }?.look.elements[target.element].action }
-        let number = target.map { $0.kind.rawValue * 1000 + $0.element }
+        let number = target.map { $0.kind.rawValue * 1000 + (page ? 999 : $0.element) } // a page is one thing, wherever the finger is
         // On a page the finger also rests before a flick, and after one: a tap there takes a little longer.
         let after = t - swipedAt
         let types = target?.kind == .keyboard
         if number != nil, number != lastKey { lastKey = nil }
         // Shorter than half a second, and the letter beside it gets written.
-        press.holdTime = types ? (lastKey == nil ? 0.25 + Self.speeds[speed].seconds / 2 : 1) : Self.speeds[speed].seconds + (after < 3 ? 0.8 : page ? 0.25 : 0)
+        press.holdTime = types ? (lastKey == nil ? 0.25 + Self.speeds[speed].seconds / 2 : 1) : Self.speeds[speed].seconds + (after < 1.5 ? 0.6 : page ? 0.15 : 0)
         if target == nil || over == nil || over! != target! { again = 0 }
         else if again > 0, action == .key(.erase) { press.holdTime = again > 1 ? 0.25 : 0.6 }
-        let result = press.update(t: t, target: number, tip: direction, distance: after < 1 || types ? nil : distance, repeats: action?.repeats ?? false)
-        if let target, over == nil || over! != target {
+        let result = press.update(t: t, target: number, tip: direction, distance: after < 1 || types ? nil : distance, repeats: action?.repeats ?? false, roams: page)
+        if press.waits, over != nil { // the finger only trembles at the edge
+        } else if let target, over == nil || over! != target {
             if !page, target.kind != .keyboard { Sounds.touch() }
             over = target
         } else if target == nil { over = nil }
@@ -522,6 +529,58 @@ final class World {
             if types { lastKey = number } else if page || quietUntil > t { spent = direction }
         }
     }
+
+    /// Closed fingers pull the page along, like in the big headsets. The window itself is taken by its dots or with both hands.
+    /// True while they are busy with it.
+    private func leaf(_ all: [Grip], _ open: Bool, _ t: Double) -> Bool {
+        guard held == nil, let pane = panes.first(where: { $0.kind.isPage }) else { letSheet(thrown: false); return false }
+        let quad = pane.quad.moved(by: -here), firm = all.filter(\.firm)
+        if var now = sheet {
+            if firm.count > 1 { letSheet(thrown: false); return false } // the other hand has come: now they hold the window
+            guard let grip = all.min(by: { length($0.direction - now.at) < length($1.direction - now.at) }), length(grip.direction - now.at) < 0.4 else {
+                let gone: Bool = open && opened(near: now.at)
+                if t - now.seen > (gone ? 0.06 : 0.3) { letSheet(thrown: true); openAt = t }
+                return now.pull.moves
+            }
+            now.at = grip.direction
+            now.seen = t
+            let before = now.pull.moves
+            if let place = quad.reach(grip.direction), let by = now.pull.update(grip.direction, place: pane.kind.partOfPage(place), t) {
+                if !before {
+                    pulls += 1
+                    swipe = Swipe()
+                    falling = nil
+                    lock.lock()
+                    holding = true
+                    lock.unlock()
+                    Sounds.touch()
+                    Web.shared.grab(now.pull.start)
+                }
+                Web.shared.pull(by)
+            }
+            sheet = now
+            if now.pull.moves { aim = Pointer(direction: grip.direction, progress: 0, points: true, ready: true) }
+            return now.pull.moves // until the hand moves, a finger that only looks closed may go on pressing
+        }
+        guard all.count == 1, let grip = firm.first, t - openAt < 1.5, handleAt(grip.direction) == nil,
+              let front = nearFirst.first(where: { panes[$0].quad.moved(by: -here).hit(grip.direction) != nil }), panes[front].kind == pane.kind,
+              let place = quad.hit(grip.direction).flatMap({ pane.kind.onPage($0) }) else { return false }
+        sheet = (Pull(grip.direction, at: place), grip.direction, t)
+        return false
+    }
+
+    /// thrown: the page glides on.
+    private func letSheet(thrown: Bool) {
+        guard let now = sheet else { return }
+        sheet = nil
+        guard now.pull.moves else { return }
+        lock.lock()
+        holding = held != nil
+        lock.unlock()
+        Web.shared.drop(thrown ? now.pull.speed : Vec2(repeating: 0))
+    }
+
+    private var pullsPage: Bool { sheet?.pull.moves == true }
 
     /// A flick over a page scrolls it.
     private func flick(_ direction: Vec3, _ head: Pose, _ t: Double, onPage: Bool) {
@@ -779,9 +838,11 @@ final class World {
         }
         if held != nil { letGoOfAll() } // its window is closed
         // At a dot nearly closed fingers are enough, wherever they come from. Elsewhere the hand must have been open just before.
-        let atDot = looseTimes >= 3 ? all.first { handleAt($0.direction) != nil } : nil
+        // While the finger is on a button the thumb is often near it: that is no grip, unless it is right at the dot.
+        let atDot = looseTimes >= 3 ? all.first { grip in handleAt(grip.direction, within: grip.firm || over == nil ? 0.13 : 0.06) != nil } : nil
         let first = atDot.map { [$0] } ?? grips
-        guard atDot != nil || (closedTimes >= 2 && t - openAt < 1.5), let grip = first.first,
+        let presses = aim?.points == true && (aim?.progress ?? 0) > 0.2
+        guard atDot != nil || (sheet == nil && closedTimes >= (presses ? 5 : 2) && t - openAt < 1.5), let grip = first.first,
               let index = (atDot == nil ? nil : handleAt(grip.direction)) ?? nearFirst.first(where: { panes[$0].quad.moved(by: -here).scaled(1.15).hit(grip.direction) != nil }) else { return false }
         loosen(index)
         panes[index].goal = panes[index].quad // from where you see it
@@ -797,19 +858,19 @@ final class World {
     }
 
     /// The window whose dot is in this direction.
-    private func handleAt(_ direction: Vec3) -> Int? {
+    private func handleAt(_ direction: Vec3, within: Float = 0.13) -> Int? {
         var best: (index: Int, off: Float)?
         for index in nearFirst where panes[index].kind != .keyboard {
             for dot in panes[index].quad.moved(by: -here).handles {
                 let off = length(normalize(dot) - direction)
-                if off < (best?.off ?? 0.13) { best = (index, off) }
+                if off < (best?.off ?? within) { best = (index, off) }
             }
         }
         return best?.index
     }
 
     /// The dots on the fingers say it all: no ring is needed.
-    var onlyTips: Bool { !tips.shown.isEmpty && (held != nil || aim?.points != true) }
+    var onlyTips: Bool { !tips.shown.isEmpty && (held != nil || pullsPage || aim?.points != true) }
 
     private func lightDots(_ dt: Double) {
         if CACurrentMediaTime() - tips.t > 0.3 { tips.goal = [] }
@@ -848,13 +909,14 @@ final class World {
                 add(dot, 0.009 + 0.009 * near + 0.003 * taken, parallax(length(dot)), white + (blue - white) * taken, 0.5 + 0.5 * near)
             }
         }
-        let aside = aim?.points == true && held == nil && !tips.shown.contains { handleAt($0) != nil } // pointing: the ring is enough
+        let aside = aim?.points == true && held == nil && !pullsPage && !tips.shown.contains { handleAt($0) != nil } // pointing: the ring is enough
         if !aside { for way in tips.shown { add(way, held == nil ? 0.011 : 0.014, 0, held == nil ? white : blue, 0.95) } }
         return list.isEmpty ? [] : [SIMD4(Float(list.count / 2), 0, 0, 0)] + list
     }
 
     /// The windows are about to go elsewhere: no hand holds one any more.
     private func letGoOfAll() {
+        letSheet(thrown: false)
         moving = nil
         held = nil
         lock.lock()
@@ -872,9 +934,34 @@ final class World {
         lookAt = 0
         settle(index)
         Sounds.press()
+        if inRoom, !docked { teach("hintStays", 3, "Окно останется здесь, даже если уйдёшь") }
     }
 
     // MARK: Places in the room
+
+    /// The numbers of all places have changed, you and the room have not: everything stays where you see it.
+    private func recounted(_ m: simd_float4x4) {
+        letGoOfAll()
+        func act(_ p: Vec3) -> Vec3 { let q: SIMD4<Float> = m * SIMD4<Float>(p, 1); return Vec3(q.x, q.y, q.z) }
+        for index in panes.indices {
+            loosen(index)
+            panes[index].quad = panes[index].quad.act(m)
+            panes[index].goal = panes[index].goal.act(m)
+            settle(index)
+        }
+        if let easel { room.unpin(easel) }
+        easel = nil
+        sketch.recount(m)
+        if let line = sketch.lines.last {
+            var place = matrix_identity_float4x4
+            place.columns.3 = SIMD4(line.place, 1)
+            easel = room.pin(place)
+        }
+        if let film = cinema { cinema = (film.goal.act(m), film.locked, film.around) }
+        aroundFrom = act(aroundFrom)
+        here = act(here)
+        wall = nil
+    }
 
     private func put(_ index: Int, _ quad: Quad, locked: Bool = false) {
         if moving?.kind == panes[index].kind { moving = nil }
@@ -908,12 +995,9 @@ final class World {
         }
     }
 
-    /// The room is found again: the windows are where they were, and the menu comes to you.
-    private func bringBack(_ list: [Kept]) {
-        endCinema()
-        letGoOfAll()
-        // What was opened meanwhile was placed before the room was known.
-        for index in panes.indices where panes[index].kind != .voice { put(index, home(panes[index].kind)) }
+    /// The room is found again: the windows from the last time are where they were, and those you have opened meanwhile stay where you see them.
+    private func bringBack(_ list: [Kept], _ change: simd_float4x4) {
+        recounted(change)
         for one in list {
             guard let kind = Kind(rawValue: one.kind), let quad = one.quad else { continue }
             if kind == .paint { // not a window: the drawing itself
@@ -923,13 +1007,13 @@ final class World {
                 easel = one.anchor
                 continue
             }
-            if kind.isPage { // there is only one page: the one you opened just now wins
-                if panes.contains(where: { $0.kind.isPage && $0.kind != kind }) { room.unpin(one.anchor); continue }
+            // The one you have opened just now wins, and there is only one page.
+            if panes.contains(where: { $0.kind == kind || kind.isPage && $0.kind.isPage }) { room.unpin(one.anchor); continue }
+            if kind.isPage {
                 let site = one.site.flatMap { Site(rawValue: $0) } ?? (kind == .web ? Site.youtube : Web.shared.site)
-                if site.kind == kind, Web.shared.site.kind != kind || !panes.contains(where: { $0.kind == kind }) { Web.shared.go(site) }
+                if site.kind == kind { Web.shared.go(site) }
                 guard Web.shared.site.kind == kind else { room.unpin(one.anchor); continue }
             }
-            if let index = panes.firstIndex(where: { $0.kind == kind }) { loosen(index); panes.remove(at: index) }
             guard let m = room.transform(one.anchor) else { open(kind); continue } // its place is lost: next to you
             var pane = Pane(kind, quad.act(m), look(kind))
             pane.anchor = one.anchor
@@ -937,8 +1021,7 @@ final class World {
             panes.append(pane)
             if kind.isPage { Web.shared.wake() }
         }
-        if let index = panes.firstIndex(where: { $0.kind == .menu }) { put(index, home(.menu, up: list.isEmpty ? nil : -30)) }
-        Sounds.press()
+        if !list.isEmpty { Sounds.press() }
     }
 
     /// A wall between you and the window: then it cannot be seen.
@@ -1146,6 +1229,14 @@ final class World {
     }
 
     private func tell(_ text: String, _ seconds: Double = 2.5) { words = (text, CACurrentMediaTime() + seconds) }
+
+    /// Says it the first few times only.
+    private func teach(_ key: String, _ times: Int, _ text: String, _ seconds: Double = 4) {
+        let so = UserDefaults.standard.integer(forKey: key)
+        guard so < times else { return }
+        UserDefaults.standard.set(so + 1, forKey: key)
+        tell(text, seconds)
+    }
 
     /// waiting: she listens on, without her name.
     private func reply(_ text: String, waiting: Bool = false) {
@@ -1515,7 +1606,7 @@ final class World {
         panes.append(Pane(kind, place(for: kind), look(kind)))
         settle(panes.count - 1)
         if kind == .binoculars { cameras.closer(true) }
-        if kind.isPage { Web.shared.wake() }
+        if kind.isPage { Web.shared.wake(); teach("hintPull", 4, "Листать: сожми пальцы на странице и тяни", 6) }
         if kind == .lumix { monitor.begin() }
         // The big ones take the menu's place: it moves below them.
         if Self.big.contains(kind), let menu = panes.firstIndex(where: { $0.kind == .menu }) {
@@ -1585,6 +1676,7 @@ final class World {
         }
         glide(min(0.1, max(0, now - tickAt)))
         if !sketch.isEmpty { letFall(now - tickAt, now) }
+        if tickAt > 0, now - tickAt > 0.026 { late += 1 }
         tickAt = now
         if inRoom, held == nil, moving == nil, cinema == nil { // a moment after a window has found its place
             let list = kept
@@ -1712,7 +1804,7 @@ final class World {
             look.lines = [
                 Line(text: "VR Vision", box: CGRect(x: 56, y: 34, width: 600, height: 80), size: 58, bold: true),
                 Line(text: Self.clock.string(from: Date()), box: CGRect(x: 1040, y: 34, width: 200, height: 80), size: 58, bold: true),
-                Line(text: voice.runs ? "Скажи «Байра, открой ютуб» или наведи палец на кнопку и держи" : "Кнопка: наведи палец и держи. Окно: возьми щипком, как планшет", box: CGRect(x: 36, y: 706, width: 1208, height: 46), size: 34, alpha: 0.9, centred: true),
+                Line(text: voice.runs ? "Скажи «Байра, открой ютуб» или наведи палец на кнопку и держи" : "Кнопка: наведи палец и держи. Окно: возьми щипком за точки сбоку", box: CGRect(x: 36, y: 706, width: 1208, height: 46), size: 34, alpha: 0.9, centred: true),
             ]
             row(122, 150, Site.first.map { tile($0) } + [button(.open(.sites), "Ещё", "square.grid.2x2.fill", note: Site.first.contains(Web.shared.site) || isOpen(Web.shared.site.kind).isEmpty ? isOpen(.sites) : Web.shared.site.title, colour: 0x3E4C63)])
             let unread = messenger.book.allUnread
@@ -1976,7 +2068,7 @@ final class World {
         lines.append(inRoom ? "Комната: \(room.state)" : "\(plan?.rawValue ?? "нет камеры") · \(planNotes)")
         if gain > 1.2 { lines[1] += String(format: " · темно, светлее в %.1f раза", gain) }
         if listens { lines.append("Байра: \(voice.state) · " + (heard.isEmpty ? voice.levels : "слышала «\(heard.suffix(36))»")) }
-        lines.append("Листать: задержи палец на странице и смахни. Потерял меню: укажи в пустое место и подержи")
+        lines.append("Листать: сожми пальцы на странице и тяни. Потерял меню: укажи в пустое место и подержи")
         return lines.joined(separator: "\n")
     }
 
@@ -1989,6 +2081,10 @@ final class World {
                 if kind.isPage { run(.site(kind == .phone ? .tiktok : .youtube), on: .menu, Vec3(0, 0, -1), 0) } else { open(kind) }
             }
             if wanted == "sites" { open(.sites) }
+            if wanted == "pull" { // a long page: the hand pulls it up, throws it, and the number at its top has changed
+                run(.site(.instagram), on: .menu, Vec3(0, 0, -1), 0)
+                Web.shared.view.loadHTMLString("<meta name=viewport content='width=device-width'><body style='margin:0;font:34px sans-serif'><script>for(let i=1;i<200;i++)document.write('<p style=\"margin:0;padding:18px;background:hsl('+i*24+' 60% 80%)\">Строка '+i+'</p>')</script>", baseURL: nil)
+            }
             if wanted == "paint" { // a spiral, a wave and a box, then all of it falls
                 open(.paint)
                 let at = Vec3(0, 0, -0.9)
@@ -2075,7 +2171,7 @@ final class World {
                 if wanted == "keyboard", pane.kind != .keyboard { return }
                 if ["menu", "keyboard"].contains(wanted), let target = pane.look.elements[safe: wanted == "menu" ? 1 : 22]?.box { // rests on a button
                     let x = Float(target.midX / pane.kind.size.width), y = Float(target.midY / pane.kind.size.height)
-                    handle(CACurrentMediaTime(), tip: normalize(pane.quad.corner + pane.quad.right * x + pane.quad.down * y), points: t.truncatingRemainder(dividingBy: 1) < (wanted == "menu" ? 0.55 : 0.35), distance: nil, took: 0)
+                    handle(CACurrentMediaTime(), tip: normalize(pane.quad.corner + pane.quad.right * x + pane.quad.down * y), points: t.truncatingRemainder(dividingBy: 1.3) < (wanted == "menu" ? 0.55 : 0.35), distance: nil, took: 0)
                     return
                 }
                 if wanted == "hold" {
@@ -2085,10 +2181,18 @@ final class World {
                     handle(CACurrentMediaTime(), tip: nil, points: false, distance: nil, grips: t > 0.3 ? [Grip(direction: t > 0.6 ? to : Vec3(0, -0.1, -1), distance: 0.45)] : [], open: t < 0.3, took: 0)
                     return
                 }
+                if wanted == "pull" {
+                    let down: Float = 0.55 - Float(min(0.22, max(0, t - 3) * 0.25)), closed = t > 2.6 && t < 4
+                    let middle: Vec3 = pane.quad.corner + pane.quad.right / 2
+                    let to: Vec3 = normalize(middle + pane.quad.down * down)
+                    if closed { tips.goal = [normalize(to + Vec3(-0.012, -0.01, 0)), normalize(to + Vec3(0.012, 0.012, 0))]; tips.t = CACurrentMediaTime() }
+                    handle(CACurrentMediaTime(), tip: nil, points: false, distance: nil, grips: closed ? [Grip(direction: to, distance: 0.45)] : [], open: !closed, took: 0)
+                    return
+                }
                 let box = pane.look.elements.first?.box ?? .zero
                 let x = Float(box.midX / pane.kind.size.width), y = Float(box.midY / pane.kind.size.height)
                 // Never long enough to press: the picture shows a button that is filling up.
-                let on = t.truncatingRemainder(dividingBy: 0.9) < 0.6
+                let on = t.truncatingRemainder(dividingBy: 1.4) < 0.6
                 handle(CACurrentMediaTime(), tip: on ? normalize(pane.quad.corner + pane.quad.right * x + pane.quad.down * y) : nil, points: on, distance: nil, took: 0)
             }
         }
@@ -2100,22 +2204,23 @@ final class World {
         let seconds = max(1, CACurrentMediaTime() - started)
         func percent(_ part: Int, _ all: Int) -> String { all == 0 ? "–" : "\(100 * part / all)%" }
         var lines = [
-            "\(Phone.name), iOS \(UIDevice.current.systemVersion), версия \(Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "?")",
+            "\(Phone.name), iOS \(UIDevice.current.systemVersion), версия \(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "?") (\(Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "?"))",
             inRoom ? "Комната: \(room.state), лидар \(hasLidar ? "есть" : "нет"), окон закреплено: \(kept.count)" : "Камеры: \(plan?.rawValue ?? "не работают") (\(planNotes))",
             "Палец виден: \(percent(fingers, looks)), глубина есть: \(percent(measured, fingers))",
         ]
         if closest.isFinite { lines.append(String(format: "Расстояние: от %.0f до %.0f см", closest * 100, furthest * 100)) }
-        lines.append("Нажатий тычком: \(pushes), удержанием: \(holds), свайпов: \(swipes), выстрелов: \(kicks), чужих рук отсеяно: \(strangers)")
+        lines.append("Нажатий тычком: \(pushes), удержанием: \(holds), свайпов: \(swipes), протяжек: \(pulls), выстрелов: \(kicks), чужих рук отсеяно: \(strangers)")
         if listens {
             lines.append("Байра: \(voice.state), \(voice.levels), звали \(calls), выполнила \(orders)")
             lines.append(heard.isEmpty ? "Слов не услышала ни разу" : "Последние слова: «\(heard)»")
             if !riddles.isEmpty { lines.append("Не поняла: " + riddles.map { "«\($0)»" }.joined(separator: ", ")) }
         }
         if !caller.stats.isEmpty { lines.append("Звонок: \(caller.stats)") }
+        if !Web.shared.troubles.isEmpty { lines.append("Страница: \(Web.shared.troubles)") }
         if nightMode != .auto { lines.append("Ночь: \(nightMode.title), камера меняла свет: \(switches)") }
         lines.append("Нагрев: \(["нет", "слабый", "сильный", "опасный"][min(3, ProcessInfo.processInfo.thermalState.rawValue)]), экран \(UIScreen.main.maximumFramesPerSecond) Гц")
         lines.append("Датчик движения: \(motion.works ? "работает" : "молчит")")
-        lines.append("Экран: \(Int(Double(drawn) / seconds)) к/с, рука: \(Int(handTime * 1000)) мс, проба: \(Int(seconds)) с")
+        lines.append("Экран: \(Int(Double(drawn) / seconds)) к/с, опоздало: \(percent(late, drawn)), рука: \(Int(handTime * 1000)) мс, проба: \(Int(seconds)) с")
         return lines.joined(separator: "\n")
     }
 }

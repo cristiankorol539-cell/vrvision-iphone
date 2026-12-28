@@ -96,6 +96,7 @@ final class Renderer: NSObject, MTKViewDelegate {
     private let thread: MTLRenderPipelineState
     private var spools: [Int: MTLBuffer] = [:] // the points of the finished lines
     private var checkedAt = 0.0
+    private var counted = 0, slow = 0, calmUntil = 0.0 // pictures since then; how often in a row there were too few
     private let cache: CVMetalTextureCache
     private var art: [Kind: PaneArt] = [:]
     private let painter = DispatchQueue(label: "art", qos: .userInitiated, autoreleaseFrequency: .workItem)
@@ -181,12 +182,18 @@ final class Renderer: NSObject, MTKViewDelegate {
         // The picture will be seen one refresh later: turn it to where the head will be by then.
         let now = CACurrentMediaTime() + 1.0 / 60
         world.tick(now)
+        counted += 1
         if now - checkedAt > 2 { // 120 pictures a second, but not in a phone that is already hot
+            let real = Double(counted) / max(0.1, now - checkedAt), most = UIScreen.main.maximumFramesPerSecond
+            counted = 0
             checkedAt = now
             let hot = ProcessInfo.processInfo.thermalState.rawValue >= ProcessInfo.ThermalState.serious.rawValue
             world.cool(hot)
-            let wanted = hot ? 60 : UIScreen.main.maximumFramesPerSecond
-            if view.preferredFramesPerSecond != wanted { view.preferredFramesPerSecond = wanted }
+            // Now 80, now 110 a second looks jerky: an even 60 is smoother. After a while it may try again.
+            if view.preferredFramesPerSecond > 60, real < Double(view.preferredFramesPerSecond) * 0.85 { slow += 1 } else { slow = 0 }
+            if slow >= 2 { slow = 0; calmUntil = now + 90 }
+            let wanted = hot || now < calmUntil ? min(60, most) : most
+            if view.preferredFramesPerSecond != wanted { view.preferredFramesPerSecond = wanted; slow = 0 }
         }
         guard let commands = queue.makeCommandBuffer() else { return }
         let panes = world.panes
@@ -337,7 +344,7 @@ final class Renderer: NSObject, MTKViewDelegate {
                 let part = Quad(corner: c, right: r, down: d) // the keyboard may lie over the buttons
                 let covered = world.hidden(pane.world, pose) || windows.contains { !$0.kind.hasPage && $0.kind != .voice && length($0.quad.centre) < away && ($0.kind == .keyboard ? part : quad).hit($0.quad.centre) != nil }
                 if !covered {
-                    let found: Page = ([c, c + r, c + r + d, c + d].map { back.act($0) }, away, soft, pane.kind.page)
+                    let found: Page = ([c, c + r, c + r + d, c + d].map { back.act($0) }, away, soft, Web.shared.size(in: pane.kind))
                     if pane.kind == .call { call = found } else { page = found }
                 }
                 if casts == .all, ahead, pane.kind.isPage, let still = snapshot(now) {
