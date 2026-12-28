@@ -1,0 +1,37 @@
+name: Keep trying
+on: push
+permissions:
+  actions: write
+  contents: read
+# Only the newest version is worth waiting for.
+concurrency:
+  group: retry
+  cancel-in-progress: true
+jobs:
+  # GitHub gives up on a build when it finds no free Mac within 15 minutes: then ask again.
+  wait:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          id=""
+          for _ in $(seq 20); do
+            id=$(gh run list --workflow build.yml --commit "$GITHUB_SHA" --limit 1 --json databaseId --jq '.[].databaseId')
+            [ -n "$id" ] && break
+            sleep 10
+          done
+          [ -n "$id" ] || exit 1
+          number=$(gh run view "$id" --json number --jq .number)
+          for round in $(seq 18); do
+            until [ "$(gh run view "$id" --json status --jq .status)" = completed ]; do sleep 60; done
+            # A machine was there: the release holds the app, or the log that says what is wrong.
+            if gh api "repos/$GH_REPO/releases?per_page=100" --jq '.[].tag_name' | grep -q "^build-$number-"; then echo "build $number was made"; exit 0; fi
+            newest=$(gh run list --workflow build.yml --limit 1 --json databaseId --jq '.[].databaseId')
+            [ "$newest" = "$id" ] || exit 0
+            echo "no machine in round $round"
+            gh run rerun "$id" --failed || true
+            sleep 90
+          done
