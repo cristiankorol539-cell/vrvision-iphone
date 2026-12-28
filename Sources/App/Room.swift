@@ -6,6 +6,7 @@ struct Kept: Codable, Equatable {
     var kind: Int
     var anchor: UUID
     var numbers: [Float] // corner, right, down, seen from the anchor
+    var site: Int? = nil // the page in it
 
     var quad: Quad? {
         guard numbers.count == 9 else { return nil }
@@ -35,6 +36,7 @@ final class Room: NSObject, ARSessionDelegate {
     private let queue = DispatchQueue(label: "room", qos: .userInteractive)
     private let lock = NSLock()
     private var anchors: [UUID: simd_float4x4] = [:]
+    private var pins: [UUID: ARAnchor] = [:]
     private var text = "осматриваюсь"
     private var searching: Double? // since when we look for the saved room
     private var foundAt: Double?   // since when we are in it again
@@ -74,6 +76,7 @@ final class Room: NSObject, ARSessionDelegate {
         let anchor = ARAnchor(name: "window", transform: transform)
         lock.lock()
         anchors[anchor.identifier] = transform
+        pins[anchor.identifier] = anchor
         lock.unlock()
         session.add(anchor: anchor)
         return anchor.identifier
@@ -82,17 +85,17 @@ final class Room: NSObject, ARSessionDelegate {
     func unpin(_ id: UUID) {
         lock.lock()
         anchors[id] = nil
+        let anchor = pins.removeValue(forKey: id)
         lock.unlock()
-        queue.async { [self] in
-            if let anchor = session.currentFrame?.anchors.first(where: { $0.identifier == id }) { session.remove(anchor: anchor) }
-        }
+        if let anchor { session.remove(anchor: anchor) }
     }
 
     /// Remembers the room and the windows in it, for the next time.
-    func save(_ kept: [Kept], then: @escaping () -> Void = {}) {
+    /// again: the same windows, but by now ARKit knows the room better.
+    func save(_ kept: [Kept], again: Bool = false, then: @escaping () -> Void = {}) {
         queue.async { [self] in
             // The old room is not found yet, or nothing hangs in the new one: keep the old one.
-            guard searching == nil, !(elsewhere && kept.isEmpty), kept != saved else { then(); return }
+            guard searching == nil, !(elsewhere && kept.isEmpty), again || kept != saved else { then(); return }
             guard !kept.isEmpty else {
                 try? Data("[]".utf8).write(to: Self.listFile, options: .atomic)
                 saved = kept
@@ -180,7 +183,10 @@ final class Room: NSObject, ARSessionDelegate {
 
     private func keep(_ some: [ARAnchor]) {
         lock.lock()
-        for one in some where one.name == "window" { anchors[one.identifier] = one.transform }
+        for one in some where one.name == "window" {
+            anchors[one.identifier] = one.transform
+            pins[one.identifier] = one
+        }
         lock.unlock()
     }
 
@@ -205,7 +211,7 @@ final class Room {
     func start(depth: Bool) {}
     func pin(_ transform: simd_float4x4) -> UUID { UUID() }
     func unpin(_ id: UUID) {}
-    func save(_ kept: [Kept], then: @escaping () -> Void = {}) { then() }
+    func save(_ kept: [Kept], again: Bool = false, then: @escaping () -> Void = {}) { then() }
     func stop() {}
 }
 #endif

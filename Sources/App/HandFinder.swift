@@ -1,5 +1,6 @@
 import CoreVideo
 import Vision
+import simd
 
 /// Finds the hand in the picture with Apple's own hand tracking. A hand is small in the 0.5x
 /// picture, so we look at pieces of it, and then follow the piece with the hand.
@@ -28,6 +29,7 @@ final class HandFinder {
     private var pointing = false
     private var last: Vec2? // where your hand was
     private var crowdedUntil = 0
+    private var doubts = 0  // pictures in a row in which your hand was known only by its place
     private(set) var strangers = 0 // hands of other people that were left out
 
     /// eased: the LiDAR is on, see HandShape.points
@@ -39,7 +41,10 @@ final class HandFinder {
         request.maximumHandCount = turn < crowdedUntil ? 4 : 2
         let aspect = Float(CVPixelBufferGetWidth(pixels)) / Float(CVPixelBufferGetHeight(pixels))
         func yours(_ all: [HandShape]) -> [HandShape] {
-            let own = all.filter { mine($0, aspect) }
+            var own = all.filter { mine($0, aspect) }
+            // One bad measurement does not make your hand a stranger's: it is still where it was a moment ago.
+            if !own.isEmpty { doubts = 0 } else if let last, doubts < 6, let same = all.min(by: { length($0.indexBase - last) < length($1.indexBase - last) }),
+                                                   length(same.indexBase - last) < 0.12 { doubts += 1; own = [same] }
             if own.count < all.count { strangers += 1; crowdedUntil = turn + 90 }
             guard let last else { return own }
             return own.sorted { length($0.indexBase - last) < length($1.indexBase - last) } // the one we followed comes first

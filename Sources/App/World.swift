@@ -80,7 +80,7 @@ final class World {
     private var swipes = 0, strangers = 0
     private var swipedAt = -Double.infinity
     private var tickAt = 0.0, lookAt = 0.0
-    private var keptAsked: [Kept] = [], keptAt = 0.0
+    private var keptAsked: [Kept] = [], keptAt = 0.0, keptDone = 0
     private(set) var colours = false
     private var press = Press()
     private var steady = SteadyDirection()
@@ -162,7 +162,7 @@ final class World {
 
     func stop() {
         Sounds.alarm(false)
-        if inRoom { room.save(kept) { [room] in room.stop() } }
+        if inRoom { room.save(kept, again: true) { [room] in room.stop() } }
         cameras.stop()
         motion.stop()
     }
@@ -396,6 +396,15 @@ final class World {
         return true
     }
 
+    /// The windows are about to go elsewhere: no hand holds one any more.
+    private func letGoOfAll() {
+        moving = nil
+        held = nil
+        lock.lock()
+        holding = false
+        lock.unlock()
+    }
+
     private func letGo(_ index: Int, _ docked: Bool) {
         held = nil
         lock.lock()
@@ -435,16 +444,24 @@ final class World {
     private var kept: [Kept] {
         panes.compactMap { pane in
             guard pane.kind != .menu, pane.kind != .binoculars, let id = pane.anchor, let q = pane.local else { return nil }
-            return Kept(kind: pane.kind.rawValue, anchor: id, numbers: [q.corner, q.right, q.down].flatMap { [$0.x, $0.y, $0.z] })
+            return Kept(kind: pane.kind.rawValue, anchor: id, numbers: [q.corner, q.right, q.down].flatMap { [$0.x, $0.y, $0.z] },
+                        site: pane.kind.isPage ? Web.shared.site.rawValue : nil)
         }
     }
 
     /// The room is found again: the windows are where they were, and the menu comes to you.
     private func bringBack(_ list: [Kept]) {
+        letGoOfAll()
         // What was opened meanwhile was placed before the room was known.
         for index in panes.indices { put(index, home(panes[index].kind)) }
         for one in list {
             guard let kind = Kind(rawValue: one.kind), let quad = one.quad else { continue }
+            if kind.isPage { // there is only one page: the one you opened just now wins
+                if panes.contains(where: { $0.kind.isPage && $0.kind != kind }) { room.unpin(one.anchor); continue }
+                let site = one.site.flatMap { Site(rawValue: $0) } ?? (kind == .web ? Site.youtube : Web.shared.site)
+                if site.kind == kind, Web.shared.site.kind != kind || !panes.contains(where: { $0.kind == kind }) { Web.shared.go(site) }
+                guard Web.shared.site.kind == kind else { room.unpin(one.anchor); continue }
+            }
             if let index = panes.firstIndex(where: { $0.kind == kind }) { loosen(index); panes.remove(at: index) }
             guard let m = room.transform(one.anchor) else { open(kind); continue } // its place is lost: next to you
             var pane = Pane(kind, quad.act(m), look(kind))
@@ -574,6 +591,7 @@ final class World {
 
     /// Everything comes back to where you look now.
     private func gather() {
+        letGoOfAll()
         let big = panes.contains { Self.big.contains($0.kind) }
         for index in panes.indices {
             let kind = panes[index].kind
@@ -600,7 +618,9 @@ final class World {
         tickAt = now
         if inRoom, held == nil, moving == nil { // a moment after a window has found its place
             let list = kept
-            if list != keptAsked { keptAsked = list; keptAt = now } else if keptAt > 0, now - keptAt > 3 { keptAt = 0; room.save(list) }
+            if list != keptAsked { keptAsked = list; keptAt = now; keptDone = 0 }
+            // Then once in a while again: by now ARKit has seen more of the room, and finds it better next time.
+            else if now - keptAt > (keptDone == 0 ? 3 : 45), !(list.isEmpty && keptDone > 0) { room.save(list, again: keptDone > 0); keptDone += 1; keptAt = now }
         }
         if !placed, motion.works || now - started > 1.5, now - started > (inRoom ? 1.5 : 0.6) { placed = true; open(.menu) }
         if let end = timer.endAt, now >= end {
@@ -637,8 +657,11 @@ final class World {
             if glow?.kind != kind || glow!.lit < 0.05 { glow = Glow(kind: kind, box: target) }
             let part = CGFloat(ease(dt, over: 0.04))
             let box = glow!.box
-            glow!.box = CGRect(x: box.minX + (target.minX - box.minX) * part, y: box.minY + (target.minY - box.minY) * part,
-                               width: box.width + (target.width - box.width) * part, height: box.height + (target.height - box.height) * part)
+            let x: CGFloat = box.minX + (target.minX - box.minX) * part
+            let y: CGFloat = box.minY + (target.minY - box.minY) * part
+            let width: CGFloat = box.width + (target.width - box.width) * part
+            let height: CGFloat = box.height + (target.height - box.height) * part
+            glow!.box = CGRect(x: x, y: y, width: width, height: height)
             glow!.lit += (1 - glow!.lit) * ease(dt, over: 0.06)
             glow!.fill += ((aim?.progress ?? 0) - glow!.fill) * ease(dt, over: 0.04)
         } else if glow != nil {
@@ -707,7 +730,7 @@ final class World {
             ]
             row(140, 190, [
                 button(.speed, "Нажатие", "hand.point.up.left.fill", note: Self.speeds[speed].name),
-                button(.larger, "Картинка", "plus.magnifyingglass", note: inRoom ? Self.sizes[size].name : "Только в комнате", works: inRoom),
+                button(.larger, "Картинка", "plus.magnifyingglass", note: inRoom ? Self.sizes[self.size].name : "Только в комнате", works: inRoom),
                 button(.colours, "Цвета глубины", "cube.transparent", note: hasLidar ? (colours ? "Включены" : "Выключены") : "Нужен лидар", on: colours, works: hasLidar),
             ])
         case .web, .phone:

@@ -71,12 +71,12 @@ final class Web: NSObject, WKNavigationDelegate, WKUIDelegate {
 
     /// The finger flicked over the page. at: 0...1 in the page.
     func swipe(_ way: Swipe.Way, at place: Vec2) {
-        let (dx, dy): (Int, Int)
+        var dx = 0, dy = 0
         switch way { // the content follows the finger, so you see what was on the other side
-        case .up: (dx, dy) = (0, 1)
-        case .down: (dx, dy) = (0, -1)
-        case .left: (dx, dy) = (1, 0)
-        case .right: (dx, dy) = (-1, 0)
+        case .up: dy = 1
+        case .down: dy = -1
+        case .left: dx = 1
+        case .right: dx = -1
         }
         let at = spot(place)
         script("\(PageScript.swipe)(\(at.x),\(at.y),\(dx),\(dy))")
@@ -96,7 +96,8 @@ final class Web: NSObject, WKNavigationDelegate, WKUIDelegate {
     }
 
     private func spot(_ place: Vec2) -> (x: Double, y: Double) {
-        (Double(min(0.98, max(0.02, place.x))) * Double(view.bounds.width), Double(min(0.98, max(0.02, place.y))) * Double(view.bounds.height))
+        let x = Double(min(0.98, max(0.02, place.x))), y = Double(min(0.98, max(0.02, place.y)))
+        return (x * Double(view.bounds.width), y * Double(view.bounds.height))
     }
 
     private func script(_ text: String) { view.evaluateJavaScript(text, completionHandler: nil) }

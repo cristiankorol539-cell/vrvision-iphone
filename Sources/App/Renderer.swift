@@ -227,8 +227,10 @@ final class Renderer: NSObject, MTKViewDelegate {
             encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
             if pane.kind.isPage {
                 let box = pane.kind.pageBox.insetBy(dx: Kind.frame, dy: Kind.frame)
-                let c = quad.corner + quad.right * Float(box.minX / size.width) + quad.down * Float(box.minY / size.height)
-                let r = quad.right * Float(box.width / size.width), d = quad.down * Float(box.height / size.height)
+                let left = Float(box.minX / size.width), top = Float(box.minY / size.height)
+                let wide = Float(box.width / size.width), high = Float(box.height / size.height)
+                let c: Vec3 = quad.corner + quad.right * left + quad.down * top
+                let r: Vec3 = quad.right * wide, d: Vec3 = quad.down * high
                 // The page lies over everything, so it steps back behind a wall or a closer window.
                 let covered = world.hidden(pane.world, pose) || windows.contains { !$0.kind.isPage && length($0.quad.centre) < away && quad.hit($0.quad.centre) != nil }
                 if !covered { page = ([c, c + r, c + r + d, c + d].map { back.act($0) }, away, soft, pane.kind.page) }
