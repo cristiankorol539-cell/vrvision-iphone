@@ -69,6 +69,8 @@ struct Grab {
     private var ratio: Float = 1
     private var size: Float = 1
     private var steady = SteadyDirection()
+    private var seen: (away: Float, t: Double)? // the last distance that was believed
+    private var wild = 0
 
     /// window: as seen from the head.
     init(_ hands: [Grip], window: Quad) {
@@ -79,6 +81,7 @@ struct Grab {
         reach = Self.reach(hands)
         apart = Self.apart(hands)
         measured = Self.reach(hands) != nil
+        seen = Self.reach(hands).map { (away: $0, t: Double.infinity) } // the next one is compared with it
     }
 
     private static func middle(_ hands: [Grip]) -> Vec3 { normalize(hands.reduce(Vec3(repeating: 0)) { $0 + $1.direction }) }
@@ -95,10 +98,23 @@ struct Grab {
     }
 
     mutating func update(_ hands: [Grip], _ t: Double) -> (direction: Vec3, distance: Float, width: Float) {
+        // No hand is so quick: for a moment the LiDAR saw the wall behind it. Wait, and if it stays so, go on from here.
+        var trusted = true
         if let now = Self.reach(hands) {
+            if let seen, t - seen.t < 0.3, abs(now - seen.away) > 0.25 {
+                wild += 1
+                trusted = false
+                if wild > 3 {
+                    reach = now / pow(ratio, 1 / 1.6)
+                    apart = Self.apart(hands).map { $0 / size }
+                }
+            }
+            if trusted || wild > 3 { self.seen = (now, t); wild = 0 } else if let seen { self.seen = (seen.away, t) }
+        }
+        if trusted, let now = Self.reach(hands) {
             if let reach { ratio += (min(6, max(0.2, pow(now / reach, 1.6))) - ratio) * 0.35 } else { reach = now }
         }
-        if let now = Self.apart(hands) {
+        if trusted, let now = Self.apart(hands) {
             let known = Self.reach(hands) != nil
             // Suddenly without the depth, or with it again, the hands seem to jump: go on from here.
             if known != measured { measured = known; apart = now / size }

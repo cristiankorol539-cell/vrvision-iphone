@@ -68,7 +68,7 @@ final class LumixLink: @unchecked Sendable {
     private let orders = DispatchQueue(label: "lumix.orders", qos: .userInitiated)
 
     // Behind the guardian.
-    private var now = State(), shown: Picture?, round = 0, frameAt = 0.0, arrivals: [Double] = []
+    private var now = State(), shown: Picture?, round = 0, frameAt = 0.0, startedAt = 0.0, arrivals: [Double] = []
     private var host: String, receiver: Int32 = -1
 
     init(host: String = Lumix.home, port: UInt16 = 80, stream: UInt16 = Lumix.stream, identity: String) {
@@ -89,7 +89,8 @@ final class LumixLink: @unchecked Sendable {
             return state
         }
     }
-    var picture: Picture? { guarded { shown } }
+    /// Not an old one: it would stand still under the advice.
+    var picture: Picture? { guarded { now.phase == .live && Self.clock - frameAt <= 2 ? shown : nil } }
     /// Pictures a second, over the last two.
     var rate: Int { guarded { arrivals.filter { Self.clock - $0 < 2 }.count / 2 } }
 
@@ -153,7 +154,7 @@ final class LumixLink: @unchecked Sendable {
                 guarded { if round == mine { now.phase = .search; now.trouble = trouble } }
                 // The camera may have joined the Wi-Fi at home.
                 if trouble == .wifi, own.hasPrefix("192.168."), let found = neighbour(own, mine) { guarded { host = found }; continue }
-                if trouble == .wifi { guarded { host = firstHost } }
+                guarded { host = firstHost } // it may have another address by now, or be its own hotspot again
             }
             pause(1, mine)
         }
@@ -189,7 +190,7 @@ final class LumixLink: @unchecked Sendable {
     }
 
     private func startStream() throws {
-        guarded { frameAt = Self.clock } // gives it time before the next attempt
+        guarded { startedAt = Self.clock } // gives it time before the next attempt
         _ = try ask("mode=startstream&value=\(stream)")
     }
 
@@ -198,17 +199,20 @@ final class LumixLink: @unchecked Sendable {
         var fails = 0
         while stays(mine), fails < 3 {
             do {
-                let reply = try ask("mode=getstate")
+                let reply = try ask("mode=getstate"), result = Lumix.result(reply)
+                // Switched off and on, it does not know us any more: after three such answers we introduce ourselves again.
+                if result.hasPrefix("err"), !result.contains("busy") { throw Lost(code: EPROTO) }
                 let filming = Lumix.tag("rec", reply), battery = Lumix.tag("batt", reply) ?? "", seconds = Int(Lumix.tag("video_remaincapacity", reply) ?? "")
                 let quiet: Bool = guarded {
                     guard round == mine else { return false }
                     if let filming { now.filming = filming == "on" }
                     now.battery = battery
                     now.minutes = seconds.map { "\($0 / 60)" } ?? ""
-                    return Self.clock - frameAt > 3
+                    return Self.clock - max(frameAt, startedAt) > 3
                 }
                 if quiet {
                     if guarded({ receiver < 0 }) { try listen(mine) } // it was closed while the app slept
+                    if let mode = Lumix.tag("cammode", reply), mode != "rec" { _ = try ask("mode=camcmd&value=recmode") } // no live picture while it plays
                     try startStream()
                 }
                 fails = 0

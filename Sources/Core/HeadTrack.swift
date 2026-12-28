@@ -4,7 +4,7 @@ import simd
 /// Head rotation (view -> world, y up) with a short history, so we can ask
 /// "where was the head when this camera frame was taken?".
 struct HeadTrack {
-    static let kept = 120          // a bit more than a second
+    static let kept = 600          // six seconds: the camera may pause that long, and the windows must stay in their places
     static let maxAhead = 0.045    // seconds
     static let predictFrom = 0.04
 

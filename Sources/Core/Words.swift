@@ -125,7 +125,7 @@ enum Words {
         if has("запиш", "запис", "сними", "снима", "съемк") { return .film(!stop) }
         if has("таймер", "засек", "засеч", "будильник", "разбуд", "напомн") {
             if has("закро", "закры", "спряч"), has("таймер") { return .shut(.timer) }
-            if stop { return shut && !has("таймер") ? nil : .stopTimer }
+            if stop { return shut && !has("таймер", "будильник") ? nil : .stopTimer }
             if let seconds = seconds(words, alone: has("будильник", "разбуд") ? 0 : 60), seconds > 0 { return .timer(seconds) }
             return .open(.timer)
         }
@@ -259,6 +259,7 @@ struct Ear {
     static let pause = 0.7     // so long a silence ends an order that is understood...
     static let patience = 1.6  // ...and one that is not: perhaps more is coming
     static let longest = 6.0   // somebody else goes on talking: do not wait for silence
+    static let message = 30.0  // but what she writes down may be long
     static let stays = 8.0     // after an answer you need not say the name again
 
     private var words: [String] = []
@@ -287,9 +288,10 @@ struct Ear {
         judged = false
     }
 
-    mutating func wait(_ t: Double) -> Event? {
+    /// writing: whatever is said now is a message.
+    mutating func wait(_ t: Double, writing: Bool = false) -> Event? {
         guard !words.isEmpty, !judged else { return nil }
-        let quiet = t - at, late = namedAt.map { t - $0 > Self.longest } ?? false
+        let quiet = t - at, over = namedAt.map { t - $0 } ?? 0, late = over > Self.longest
         guard quiet > Self.pause || late else { return nil }
         let awake = at < awakeUntil
         // «Найди майора Грома» without her name: that is no name either.
@@ -303,6 +305,8 @@ struct Ear {
             return .called
         }
         let wishes = Words.wishes(said)
+        let writes = writing || wishes.contains { if case .write = $0 { return true }; return false }
+        if writes, quiet <= Self.patience, over <= Self.message { return nil } // or the end of it would be lost
         if !wishes.isEmpty, done || !Words.unfinished(said, wishes) {
             sleep()
             return .wishes(wishes)

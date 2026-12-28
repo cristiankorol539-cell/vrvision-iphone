@@ -46,12 +46,16 @@ final class Film {
         soundAt = time
     }
 
+    /// A call has taken the microphone: the film goes on without waiting for it.
+    func quiet(_ time: Double) {
+        guard let sound, time - soundAt > 1.5 else { return }
+        sound.markAsFinished()
+        self.sound = nil
+    }
+
     func add(_ pixels: CVPixelBuffer, _ time: Double) {
         pictureAt = time
-        if let sound, time - soundAt > 1.5 { // a call has taken the microphone: the film goes on without waiting for it
-            sound.markAsFinished()
-            self.sound = nil
-        }
+        quiet(time)
         if picture.isReadyForMoreMediaData { adaptor.append(pixels, withPresentationTime: Self.time(time)) }
     }
 

@@ -190,8 +190,26 @@ enum TelegramNews {
 
     /// What went wrong, in Telegram's own words.
     static func trouble(_ data: Data) -> String? {
-        guard let all = try? JSONSerialization.jsonObject(with: data) as? [String: Any], all["ok"] as? Bool != true else { return nil }
-        return all["description"] as? String ?? "Telegram не отвечает"
+        guard let all = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return "Telegram не отвечает" } // an error page of some server
+        return all["ok"] as? Bool == true ? nil : all["description"] as? String ?? "Telegram не отвечает"
+    }
+
+    /// Too much at once: so many seconds Telegram wants to be left alone. Nothing has been sent then.
+    static func pause(_ data: Data) -> Double? {
+        let all = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+        return ((all?["parameters"] as? [String: Any])?["retry_after"] as? NSNumber)?.doubleValue
+    }
+
+    /// A long text in parts: neither Telegram nor the friend's page takes more at once.
+    static func parts(_ text: String, most: Int = 4000) -> [String] {
+        var all = [""], used = 0
+        for letter in text {
+            let size = letter.utf16.count
+            if used + size > most, used > 0 { all.append(""); used = 0 }
+            all[all.count - 1].append(letter)
+            used += size
+        }
+        return all
     }
 }
 
