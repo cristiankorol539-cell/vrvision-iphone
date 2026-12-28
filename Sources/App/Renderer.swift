@@ -94,6 +94,7 @@ final class Renderer: NSObject, MTKViewDelegate {
     private var depthTime = 0.0
     private let empty: MTLTexture
     private let haze: MTLRenderPipelineState
+    private let dots: MTLRenderPipelineState
     private let light: MTLTexture // the camera's picture, tiny: for what lies beyond its edge
 
     struct Failure: LocalizedError { let errorDescription: String? }
@@ -125,6 +126,7 @@ final class Renderer: NSObject, MTKViewDelegate {
         window = try pipeline("pane", over: true)
         cursor = try pipeline("cursor", over: true)
         shots = try pipeline("shots", over: true)
+        dots = try pipeline("dots", over: true)
         haze = try pipeline("haze", over: false, format: .rgba16Float) // fine steps: at night it is made much lighter
         let tiny = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba16Float, width: 64, height: 48, mipmapped: true)
         tiny.usage = [.shaderRead, .renderTarget]
@@ -294,7 +296,14 @@ final class Renderer: NSObject, MTKViewDelegate {
                 if !covered { page = ([c, c + r, c + r + d, c + d].map { back.act($0) }, away, soft, pane.kind.page) }
             }
         }
-        if u.cursor.w > 0 {
+        let points = world.dots(pose, parallax)
+        if !points.isEmpty {
+            encoder.setRenderPipelineState(dots)
+            encoder.setFragmentBytes(points, length: points.count * MemoryLayout<SIMD4<Float>>.stride, index: 1)
+            encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+        }
+        let onKey = world.glow.map { $0.kind == .keyboard && $0.lit > 0.4 } ?? false // the dot would cover the letter
+        if u.cursor.w > 0, !world.onlyTips, !onKey {
             encoder.setRenderPipelineState(cursor)
             encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
         }

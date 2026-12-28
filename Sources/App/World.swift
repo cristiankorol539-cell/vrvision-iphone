@@ -56,7 +56,9 @@ final class World {
     private var here = Vec3(repeating: 0) // the head, when the finger was seen
     private var held: (kind: Kind, grab: Grab, hands: Int, seen: Double, docked: Bool, all: Double, past: [(t: Double, goal: Quad, docked: Bool)])?
     private var openAt = -Double.infinity
-    private var closedTimes = 0
+    private var closedTimes = 0, looseTimes = 0
+    private var tips: (goal: [Vec3], shown: [Vec3], t: Double) = ([], [], 0) // thumb and index finger, in the room
+    private var lit: [Kind: SIMD4<Float>] = [:] // the dots beside a window: 0 quiet, 1 a finger is near, 2 held
     private var empty = (at: Vec3(0, 0, -1), since: 0.0)
     private let cameras = Cameras()
     private let finder = HandFinder()
@@ -140,6 +142,7 @@ final class World {
     private var shown = ""
     private var calls = 0, orders = 0, misses = 0
     private var riddles: [String] = [] // what she did not understand
+    private var heard = "", greeted = false // the last words from the microphone; said once whether she listens
 
     // The keyboard
     private var keyboard = Keyboard(latin: UserDefaults.standard.bool(forKey: "latin"))
@@ -170,13 +173,14 @@ final class World {
 
     func start() {
         started = CACurrentMediaTime()
+        greeted = false
         Web.shared.onField = { [weak self] found, touched in
             guard let self else { return }
             self.field = found
             if touched, found != nil, !self.isOpen(.keyboard) { self.open(.keyboard); self.quietUntil = CACurrentMediaTime() + 0.6 }
             self.lookAt = 0
         }
-        voice.onWords = { [weak self] text in self?.ear.hear(text, CACurrentMediaTime()) }
+        voice.onWords = { [weak self] text in self?.heard = String(text.suffix(60)); self?.ear.hear(text, CACurrentMediaTime()) }
         voice.onSpoken = { [weak self] in
             guard let self, self.waits else { return }
             self.waits = false
@@ -357,10 +361,13 @@ final class World {
         let points = found?.pointing ?? false
         let distance = points ? [found!.tip, found!.inner].compactMap { measure(frame.lens.ray($0)) }.min() : nil
         let tip = found.map { head.turn.act(normalize(frame.lens.ray($0.tip))) }
-        let grips = (found?.hands ?? []).filter(\.closed).map { hand -> Grip in
+        let grips = (found?.hands ?? []).filter(\.loose).map { hand -> Grip in
             let ray = frame.lens.ray(hand.place)
-            return Grip(direction: head.turn.act(normalize(ray)), distance: measure(ray))
+            // Between the fingers the LiDAR may see the room behind them.
+            let near = ([hand.place] + hand.tips).compactMap { measure(frame.lens.ray($0)) }.min()
+            return Grip(direction: head.turn.act(normalize(ray)), distance: near, firm: hand.closed)
         }
+        let fingers = (found?.hands ?? []).flatMap(\.tips).map { head.turn.act(normalize(frame.lens.ray($0))) }
         let open = (found?.hands ?? []).contains { !$0.closed }
         let took = CACurrentMediaTime() - from
         lock.lock()
@@ -369,6 +376,7 @@ final class World {
         lock.unlock()
         DispatchQueue.main.async {
             self.strangers = others
+            if !fingers.isEmpty { self.tips.goal = fingers; self.tips.t = CACurrentMediaTime() }
             self.handle(frame.time, tip: tip, points: points, distance: distance, grips: grips, open: open, head: head, took: took)
         }
     }
@@ -555,8 +563,10 @@ final class World {
     }
 
     /// A closed hand takes the window, like a tablet; at a wall it sticks to it. True while a hand holds one.
-    private func hold(_ grips: [Grip], _ open: Bool, _ t: Double) -> Bool {
+    private func hold(_ all: [Grip], _ open: Bool, _ t: Double) -> Bool {
+        let grips = held == nil ? all.filter(\.firm) : all
         if open { openAt = t }
+        looseTimes = all.isEmpty ? 0 : looseTimes + 1
         closedTimes = grips.isEmpty ? 0 : closedTimes + 1
         if var h = held, let index = panes.firstIndex(where: { $0.kind == h.kind }) {
             if grips.isEmpty {
@@ -595,18 +605,78 @@ final class World {
             return true
         }
         held = nil
-        guard closedTimes >= 2, t - openAt < 1.5, let grip = grips.first,
-              let index = nearFirst.first(where: { panes[$0].quad.moved(by: -here).scaled(1.15).hit(grip.direction) != nil }) else { return false }
+        // At a dot nearly closed fingers are enough, wherever they come from. Elsewhere the hand must have been open just before.
+        let atDot = looseTimes >= 3 ? all.first { handleAt($0.direction) != nil } : nil
+        let first = atDot.map { [$0] } ?? grips
+        guard atDot != nil || (closedTimes >= 2 && t - openAt < 1.5), let grip = first.first,
+              let index = (atDot == nil ? nil : handleAt(grip.direction)) ?? nearFirst.first(where: { panes[$0].quad.moved(by: -here).scaled(1.15).hit(grip.direction) != nil }) else { return false }
         loosen(index)
         panes[index].goal = panes[index].quad // from where you see it
         moving = nil
         lookAt = 0
-        held = (panes[index].kind, Grab(grips, window: panes[index].quad.moved(by: -here)), grips.count, t, false, t, [])
+        held = (panes[index].kind, Grab(first, window: panes[index].quad.moved(by: -here)), first.count, t, false, t, [])
         lock.lock()
         holding = true
         lock.unlock()
         Sounds.touch()
         return true
+    }
+
+    /// The window whose dot is in this direction.
+    private func handleAt(_ direction: Vec3) -> Int? {
+        var best: (index: Int, off: Float)?
+        for index in nearFirst where panes[index].kind != .keyboard {
+            for dot in panes[index].quad.moved(by: -here).handles {
+                let off = length(normalize(dot) - direction)
+                if off < (best?.off ?? 0.13) { best = (index, off) }
+            }
+        }
+        return best?.index
+    }
+
+    /// The dots on the fingers say it all: no ring is needed.
+    var onlyTips: Bool { !tips.shown.isEmpty && (held != nil || aim?.points != true) }
+
+    private func lightDots(_ dt: Double) {
+        if CACurrentMediaTime() - tips.t > 0.3 { tips.goal = [] }
+        if tips.shown.count != tips.goal.count { tips.shown = tips.goal }
+        let quick = Float(1 - exp(-dt / 0.022)), slow = Float(1 - exp(-dt / 0.07))
+        for i in tips.shown.indices { tips.shown[i] = normalize(tips.shown[i] + (tips.goal[i] - tips.shown[i]) * quick) }
+        for pane in panes {
+            let dots = pane.quad.moved(by: -here).handles
+            var now = lit[pane.kind] ?? SIMD4<Float>(repeating: 0)
+            for i in 0..<4 {
+                let way = normalize(dots[i])
+                let near = tips.shown.contains { length(way - $0) < 0.16 }
+                let goal: Float = held?.kind == pane.kind ? 2 : near ? 1 : 0
+                now[i] += (goal - now[i]) * slow
+            }
+            lit[pane.kind] = now
+        }
+    }
+
+    /// The dots beside the windows and on your fingers for the shader, seen from the head: see Shader.dots.
+    func dots(_ head: Pose, _ parallax: (Float) -> Float) -> [SIMD4<Float>] {
+        guard !plays else { return [] }
+        let back = head.turn.inverse, blue = Vec3(0.25, 0.7, 1), white = Vec3(1, 1, 1)
+        var list: [SIMD4<Float>] = []
+        func add(_ way: Vec3, _ radius: Float, _ shift: Float, _ colour: Vec3, _ clear: Float) {
+            let p = back.act(way)
+            guard p.z < -0.1 else { return }
+            list.append(SIMD4(p.x / -p.z, p.y / -p.z, radius, shift))
+            list.append(SIMD4(colour, clear))
+        }
+        for pane in panes where pane.kind != .voice && pane.kind != .keyboard && !hidden(pane.quad, head) {
+            let quad = pane.quad.moved(by: -head.place), away = length(quad.centre), lights = lit[pane.kind] ?? SIMD4<Float>(repeating: 0)
+            let closer = panes.filter { $0.kind != pane.kind && $0.kind != .voice }.map { $0.quad.moved(by: -head.place) }.filter { length($0.centre) < away - 0.02 }
+            for (i, dot) in quad.handles.enumerated() where !closer.contains(where: { $0.hit(dot) != nil }) {
+                let near = min(1, lights[i]), taken = max(0, lights[i] - 1)
+                add(dot, 0.009 + 0.009 * near + 0.003 * taken, parallax(length(dot)), white + (blue - white) * taken, 0.5 + 0.5 * near)
+            }
+        }
+        let aside = aim?.points == true && held == nil && !tips.shown.contains { handleAt($0) != nil } // pointing: the ring is enough
+        if !aside { for way in tips.shown { add(way, held == nil ? 0.011 : 0.014, 0, held == nil ? white : blue, 0.95) } }
+        return list.isEmpty ? [] : [SIMD4(Float(list.count / 2), 0, 0, 0)] + list
     }
 
     /// The windows are about to go elsewhere: no hand holds one any more.
@@ -846,6 +916,10 @@ final class World {
 
     /// The line under your view: what she has heard so far, or what she answers. It follows the head, without haste.
     private func caption(_ now: Double) {
+        if listens, !greeted, now - started > 4 {
+            greeted = true
+            tell(voice.state == "слушает" ? "Байра слушает. Скажи: «Байра, открой ютуб»" : "Байра: \(voice.state)", 6)
+        }
         let at = panes.firstIndex { $0.kind == .voice }
         let line = attentive && !ear.said.isEmpty ? ear.said : now < words.until ? words.text : attentive ? "Слушаю…" : nil
         guard let text = line else {
@@ -1178,6 +1252,7 @@ final class World {
             else { panes[index].quad = panes[index].goal; panes[index].bornAt = CACurrentMediaTime() }
         }
 
+        lightDots(dt)
         if let aim {
             var next = pointer ?? aim
             next.direction = normalize(next.direction + (aim.direction - next.direction) * ease(dt, over: 0.022))
@@ -1367,7 +1442,7 @@ final class World {
         if let wall, CACurrentMediaTime() - wall.t < 1.5 { lines[0] += String(format: " · стена: %.1f м", length(wall.point - here)) }
         lines.append(inRoom ? "Комната: \(room.state)" : "\(plan?.rawValue ?? "нет камеры") · \(planNotes)")
         if gain > 1.2 { lines[1] += String(format: " · темно, светлее в %.1f раза", gain) }
-        if listens { lines.append("Байра: \(voice.state) · \(voice.levels)") }
+        if listens { lines.append("Байра: \(voice.state) · " + (heard.isEmpty ? voice.levels : "слышала «\(heard.suffix(36))»")) }
         lines.append("Листать: задержи палец на странице и смахни. Потерял меню: укажи в пустое место и подержи")
         return lines.joined(separator: "\n")
     }
@@ -1432,6 +1507,8 @@ final class World {
                 }
                 if wanted == "hold" {
                     let to = normalize(Vec3(Float(min(0.35, t * 0.1)), 0.1, -1))
+                    tips.goal = [normalize(to + Vec3(-0.03, -0.025, 0)), normalize(to + Vec3(0.02, 0.03, 0))]
+                    tips.t = CACurrentMediaTime()
                     handle(CACurrentMediaTime(), tip: nil, points: false, distance: nil, grips: t > 0.3 ? [Grip(direction: t > 0.6 ? to : Vec3(0, -0.1, -1), distance: 0.45)] : [], open: t < 0.3, took: 0)
                     return
                 }
@@ -1458,6 +1535,7 @@ final class World {
         lines.append("Нажатий тычком: \(pushes), удержанием: \(holds), свайпов: \(swipes), выстрелов: \(kicks), чужих рук отсеяно: \(strangers)")
         if listens {
             lines.append("Байра: \(voice.state), \(voice.levels), звали \(calls), выполнила \(orders)")
+            lines.append(heard.isEmpty ? "Слов не услышала ни разу" : "Последние слова: «\(heard)»")
             if !riddles.isEmpty { lines.append("Не поняла: " + riddles.map { "«\($0)»" }.joined(separator: ", ")) }
         }
         lines.append("Нагрев: \(["нет", "слабый", "сильный", "опасный"][min(3, ProcessInfo.processInfo.thermalState.rawValue)]), экран \(UIScreen.main.maximumFramesPerSecond) Гц")

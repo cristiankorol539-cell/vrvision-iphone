@@ -272,7 +272,8 @@ final class Voice: NSObject, AVSpeechSynthesizerDelegate {
         if installed { // it is there, the recogniser has not noticed yet
             tries += 1
             if tries % 4 == 0 { self.recogniser = nil }
-            note("готовлю русский язык")
+            // Apple's language for apps is there, but not the one of the dictation: only the owner can switch that on.
+            if tries % 20 == 4 { news("нужна русская диктовка: Настройки → Основные → Клавиатура → Диктовка") } else if tries < 4 { note("готовлю русский язык") }
         } else { fetch() }
         return false
     }
@@ -294,7 +295,7 @@ final class Voice: NSObject, AVSpeechSynthesizerDelegate {
                         try await wanted.downloadAndInstall()
                         self.news("русский язык готов, зови")
                     }
-                    self.queue.async { self.installed = true; self.recogniser = nil }
+                    self.queue.async { self.installed = true; self.recogniser = nil; if !self.prepare() { self.note("готовлю русский язык") } }
                 } catch { self.news("русский язык не скачался: \(error.localizedDescription)") }
                 self.queue.asyncAfter(deadline: .now() + 15) { self.fetching = false }
             }
