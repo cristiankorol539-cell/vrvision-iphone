@@ -455,6 +455,15 @@ let sayings: [(String, [Wish]?)] = [
     ("ну и что он сказал байра закрой инстаграм", [.shut(.instagram)]),
     ("Байра открой телеграм", [.open(.telegram)]),
     ("Байра открой звонок", [.open(.call)]),
+    ("Байра позвони Виталию", [.phone(["виталию"])]),
+    ("Байра ответь на звонок", [.pickUp]),
+    ("Байра положи трубку", [.hangUp]),
+    ("Байра покажи другу экран", [.reveal(true)]),
+    ("Байра не показывай экран", [.reveal(false)]),
+    ("Байра прочитай сообщения", [.read]),
+    ("Байра открой чат", [.open(.chat)]),
+    ("Байра открой почту", [.open(.gmail)]),
+    ("Байра найди почти идеальный фильм", [.find("почти идеальный фильм", .youtube)]),
     ("Байра сделай мне окошко", [.open(.menu)]),
     ("Байра поставь передо мной", [.gather]),
     ("Байра поставь окно передо мной", [.gather]),
@@ -577,6 +586,41 @@ check("not understood", listen([(0.2, "Байра какая погода")], un
 check("just talking about a story", listen([(0.2, "вкусная байка"), (0.6, "вкусная байка про кота")], until: 5).isEmpty)
 let film = (0..<40).map { (0.2 + Double($0) * 0.3, "Байра открой ютуб" + String(repeating: " бла", count: $0)) }
 check("somebody goes on talking: she does not wait for ever", listen(film, until: 12).first.map { $0.t < 7 } ?? false)
+
+// MARK: Messages
+
+var book = ChatBook()
+let vitali = Friend(id: "a", name: "Виталий"), maxim = Friend(id: "tg7", name: "Максим Ш", telegram: 7)
+book.add(vitali); book.add(maxim); book.add(Friend(id: "a", name: "Другой"))
+check("a friend is there once, under your name", book.friends.count == 2 && book.friends[0].name == "Виталий")
+check("a message", book.add(Message(id: "1", friend: "a", mine: false, text: "привет", t: 5)))
+check("the same message again", !book.add(Message(id: "1", friend: "a", mine: false, text: "привет", t: 5)))
+check("strangers cannot write", !book.add(Message(id: "2", friend: "zzz", mine: false, text: "spam", t: 6)))
+check("one is unread", book.allUnread == 1 && book.unread("a") == 1 && book.unread("tg7") == 0)
+book.add(Message(id: "3", friend: "a", mine: true, text: "как дела", t: 7, seen: true))
+check("not there yet", book.waiting("a").map(\.id) == ["3"])
+book.arrived("3"); book.seen("a")
+check("arrived and read", book.waiting("a").isEmpty && book.allUnread == 0)
+check("the last one first", book.latestFirst.first?.id == "a")
+check("his name in another case", book.addressed(Words.split("Виталику привет как дела"))?.rest == ["привет", "как", "дела"] && book.addressed(Words.split("другу Максиму ты где"))?.friend.id == "tg7")
+check("nobody's name", book.addressed(Words.split("привет как дела")) == nil && book.addressed(Words.split("вижу тебя")) == nil)
+check("the file", (try? JSONDecoder().decode(ChatBook.self, from: JSONEncoder().encode(book))) == book)
+check("the link's number is not the secret", Inbox.id("x").count == 32 && Inbox.id("x") != Inbox.token("x") && Inbox.id("x") == Inbox.id("x"))
+check("the page counts it the same way", Inbox.id("test") == "708648f72f1da50d04ac6e2e0f1a135d")
+let news = TelegramNews.read(Data(#"{"ok":true,"result":[{"update_id":5,"message":{"date":10,"text":"/start abc","chat":{"id":7,"first_name":"Max"}}},{"update_id":6,"message":{"date":11,"photo":[],"chat":{"id":7,"first_name":"Max"}}}]}"#.utf8))
+check("Telegram's news", news?.count == 2 && news?[0].code == "abc" && news?[0].chat == 7 && news?[1].text.isEmpty == false)
+check("Telegram refuses", TelegramNews.read(Data(#"{"ok":false,"description":"Unauthorized"}"#.utf8)) == nil && TelegramNews.trouble(Data(#"{"ok":false,"description":"Unauthorized"}"#.utf8)) == "Unauthorized")
+
+// The camera must not switch to and fro: helped, the same dark room gives a lighter picture.
+var sense = DarkSense(), changes = 0, moment = 0.0
+for _ in 0..<600 { // two minutes
+    moment += 0.2
+    let help: Float = sense.dark ? 4 : 1
+    if sense.update(moment, picture: min(0.9, 0.16 * help), seconds: 1.0 / 60, sensitivity: 1600) { changes += 1 }
+}
+check("in a dark room it is switched once", sense.dark && changes == 1)
+for _ in 0..<50 { moment += 0.2; _ = sense.update(moment, picture: 0.5, seconds: 1.0 / 60, sensitivity: 200) }
+check("the light goes on", !sense.dark)
 
 // MARK: Keyboard
 
