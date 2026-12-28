@@ -89,6 +89,9 @@ do {
     print("closing the gaps: \(-start.timeIntervalSinceNow / 20 * 1000) ms")
     let full = DepthMap(width: 4, height: 3, metres: (1...12).map { Float($0) })
     check("nothing to close", full.filled() == full.metres)
+    var mode = LowLight.Mode.auto, seen: [LowLight.Mode] = []
+    for _ in 0..<5 { mode = mode.next(lidar: true); seen.append(mode) }
+    check("night modes in turn", seen == [.more, .paint, .memory, .lidar, .auto] && LowLight.Mode.paint.next(lidar: false) == .auto)
 }
 for (x, y, z) in [(0.0, 0.0, 0.45), (0.1, -0.08, 0.35), (-0.15, 0.05, 0.6), (0.05, -0.1, 0.25)] as [(Float, Float, Float)] {
     let tip = Vec3(x, y, -z)
@@ -561,7 +564,15 @@ let sayings: [(String, [Wish]?)] = [
     ("Байра полумрак", [.around(1)]),
     ("Байра включи ночной режим", [.night(1)]),
     ("Байра темно ничего не вижу", [.night(1)]),
-    ("Байра включи лидар", [.night(2)]),
+    ("Байра включи лидар", [.night(3)]),
+    ("Байра включи зеленый лидар", [.night(2)]),
+    ("Байра отсканируй комнату", [.scan(true)]),
+    ("Байра начни скан", [.scan(true)]),
+    ("Байра запомни комнату", [.scan(true)]),
+    ("Байра закончи скан", [.scan(false)]),
+    ("Байра готово", [.scan(false)]),
+    ("Байра включи память", [.night(4)]),
+    ("Байра забудь комнату", [.forget]),
     ("Байра включи тепловизор", [.night(3)]),
     ("Байра выключи тепловизор", [.night(0)]),
     ("Байра выключи ночь", [.night(0)]),
@@ -923,6 +934,128 @@ if let test = ProcessInfo.processInfo.environment["LUMIX"]?.split(separator: ":"
     check("and on again", waits(8) { (link.picture?.number ?? 0) > 5 })
     link.end()
     usleep(300_000)
+}
+
+// MARK: A pretended flat: learnt in the light, walked through in the dark with only the LiDAR and the turn of the head.
+do {
+    let boxes: [(Vec3, Vec3)] = [
+        (Vec3(-2.4, 0, -3.6), Vec3(-0.6, 0.75, -2.8)), (Vec3(1.6, 0, -1.2), Vec3(2.5, 0.45, 1.2)), (Vec3(-2.5, 0, 0.6), Vec3(-2.0, 1.9, 1.6)),
+        (Vec3(0.4, 0, -4), Vec3(1.4, 2.0, -3.6)), (Vec3(4.2, 0, -3.4), Vec3(5.6, 0.8, -2.6)), (Vec3(5.9, 0, -0.4), Vec3(6.5, 1.1, 0.9))]
+    let rooms: [(Vec3, Vec3)] = [(Vec3(-2.5, 0, -4), Vec3(2.5, 2.5, 2)), (Vec3(2.6, 0, -4), Vec3(6.5, 2.5, 2)), (Vec3(2.4, 0, -2.4), Vec3(2.7, 2.05, -1.5))]
+    var guest: [(Vec3, Vec3)] = []
+    let eye = Lens(fieldOfView: 67, aspect: 4.0 / 3), wide = 256, high = 192
+    var seed: UInt64 = 11
+    func chance() -> Float { seed = seed &* 6364136223846793005 &+ 1442695040888963407; return Float(seed >> 40) / Float(1 << 24) }
+    func cross(_ o: Vec3, _ d: Vec3, _ b: (Vec3, Vec3)) -> (Float, Float) {
+        let p = (b.0 - o) / d, q = (b.1 - o) / d
+        return (simd_min(p, q).max(), simd_max(p, q).min())
+    }
+    func trace(_ o: Vec3, _ d: Vec3) -> Float {
+        var t: Float = 0, moved = true, times = 0
+        while moved, times < 6 {
+            moved = false
+            times += 1
+            let p = o + d * (t + 1e-4)
+            for r in rooms where all(p .> r.0) && all(p .< r.1) { let e = cross(o, d, r).1; if e > t + 1e-3 { t = e; moved = true } }
+        }
+        for b in boxes + guest { let (a, z) = cross(o, d, b); if a > 0, a < z, a < t { t = a } }
+        return t
+    }
+    func lidar(_ pose: Pose) -> DepthMap {
+        var metres = [Float](repeating: 0, count: wide * high)
+        for y in 0..<high {
+            for x in 0..<wide {
+                let ray = eye.ray(Vec2((Float(x) + 0.5) / Float(wide), (Float(y) + 0.5) / Float(high)))
+                let t = trace(pose.place, pose.turn.act(ray))
+                metres[y * wide + x] = t > 0.2 && t < 5 ? t * (1 + 0.008 * (chance() - 0.5)) + 0.006 * (chance() - 0.5) : 0
+            }
+        }
+        return DepthMap(width: wide, height: high, metres: metres)
+    }
+    func look(_ yaw: Float, _ pitch: Float) -> simd_quatf { simd_quatf(angle: yaw, axis: Vec3(0, 1, 0)) * simd_quatf(angle: pitch, axis: Vec3(1, 0, 0)) }
+
+    let scan = Scan(most: 300_000)
+    var album = Album(), time = 0.0, took = 0.0, looks = 0
+    for (x, z) in [(0, 0), (-1.2, -1.5), (1, -2.2), (2.55, -1.95), (4, -1.5), (5, 0.6), (3.6, 1)] as [(Float, Float)] {
+        for turn in 0..<12 {
+            let pose = Pose(turn: look(Float(turn) * .pi / 6, turn % 2 == 0 ? -0.45 : 0), place: Vec3(x, 1.6, z)), map = lidar(pose), from = Date()
+            time += 1
+            scan.learn(map, eye, pose)
+            took -= from.timeIntervalSinceNow
+            looks += 1
+            if album.known(map, eye, pose) < 0.85, let index = album.room(for: pose, time) {
+                album.put(Album.Shot(pose: pose, lens: eye, far: Album.coarse(map), usedAt: time, takenAt: time), at: index)
+            }
+        }
+    }
+    print("the flat: \(scan.count) pieces, \(scan.squareMetres) m², \(album.shots.count) pictures, \(took / Double(looks) * 1000) ms a look")
+    check("the flat is learnt", scan.count > 60_000 && scan.squareMetres > 60 && scan.squareMetres < 260)
+    check("pictures of all of it", album.shots.count > 15 && album.shots.count < 84)
+    let corner = Pose(turn: look(0.4, -0.2), place: Vec3(-0.5, 1.6, -0.4)), seen = lidar(corner), chosen = album.choose(seen, eye, corner, time)
+    check("nearly everything is in a picture", album.known(seen, eye, corner) > 0.75 && !chosen.isEmpty && chosen.count <= Album.views)
+    let since = Date(), around = scan.view(from: corner)
+    print("the remembered view: \(-since.timeIntervalSinceNow * 1000) ms, \(around.metres.filter { $0 > 0 }.count * 100 / around.metres.count)% filled")
+    var same = 0, total = 0
+    for x in stride(from: Float(-0.55), through: 0.55, by: 0.05) {
+        for y in stride(from: Float(-0.4), through: 0.4, by: 0.05) {
+            let ray = Vec3(x, y, -1)
+            guard let a = eye.project(ray).flatMap({ seen.nearest($0, radius: 0) }), let b = Scan.wideLens.project(ray).flatMap({ around.nearest($0, radius: 1) }) else { continue }
+            total += 1
+            if abs(a - b) < 0.15 + 0.05 * a { same += 1 }
+        }
+    }
+    check("it is the same room: \(same) of \(total)", total > 200 && same * 100 > total * 85)
+
+    // The way into a picture, as the shader goes it: the same place of the room by both ways.
+    if let first = chosen.first {
+        func go(_ way: [SIMD4<Float>], _ p: Vec3) -> Vec3 {
+            let sum: SIMD4<Float> = way[0] * p.x + way[1] * p.y + way[2] * p.z + way[3]
+            return Vec3(sum.x, sum.y, sum.z)
+        }
+        let way = album.shots[first].way(first), p = eye.ray(Vec2(0.45, 0.6)) * 2, place = go(Album.columns(corner), p)
+        check("the way into a picture", near(place, corner.act(p)) && near(album.shots[first].pose.act(go(way, place)), place, 1e-3) && Int(way[5].x) == first && way.count == 6)
+    }
+
+    // Kept on the disk and given other numbers.
+    let copy = Scan(most: 300_000)
+    copy.restore(scan.data)
+    check("kept", copy.count > scan.count * 6 / 10 && copy.share(seen, eye, at: corner) > 0.8)
+    let shift = recount(from: Pose(), to: Pose(turn: look(0.7, 0), place: Vec3(1, 0.2, -2)))
+    copy.move(shift)
+    let turned = Pose(turn: (simd_quatf(shift) * corner.turn).normalized, place: { let q: SIMD4<Float> = shift * SIMD4<Float>(corner.place, 1); return Vec3(q.x, q.y, q.z) }())
+    check("moved: \(copy.share(seen, eye, at: turned))", copy.share(seen, eye, at: turned) > 0.7 && copy.share(seen, eye, at: corner) < 0.6)
+
+    // In the dark: somebody stands there now, 15 looks a second, 0.8 m a second, and the sensor drifts.
+    guest = [(Vec3(-0.3, 0, -2.4), Vec3(0.2, 1.75, -2.1))]
+    let path: [Vec2] = [Vec2(0, 0.8), Vec2(0.3, -1.2), Vec2(1.4, -1.95), Vec2(2.55, -1.95), Vec2(3.6, -1.9), Vec2(4.6, -0.6), Vec2(5.0, 0.9), Vec2(3.6, 0.6)]
+    var at = path[0], leg = 1, yaw: Float = 0, t = 1000.0, sum: Float = 0, worst: Float = 0, known = 0, wrong = 0, steps = 0
+    func step() -> (real: Pose, sensor: simd_quatf) {
+        let dt: Float = 1.0 / 15, way = path[leg] - at, far = length(way)
+        if far < 0.06 { leg += 1 } else { at += way / far * min(far, 0.8 * dt) }
+        t += Double(dt)
+        var turn = atan2(-way.x, -way.y) + 0.6 * sin(Float(t - 1000) * 1.3) - yaw
+        turn = atan2(sin(turn), cos(turn))
+        yaw += max(-1.6 * dt, min(1.6 * dt, turn))
+        let real = Pose(turn: look(yaw, -0.25 + 0.15 * sin(Float(t - 1000) * 0.9)), place: Vec3(at.x, 1.6 + 0.02 * sin(Float(t - 1000) * 11), at.y))
+        return (real, look(0.035 * Float(t - 1000) / 60 + 0.5, 0) * real.turn)
+    }
+    for _ in 0..<5 { let now = step(); scan.hold(now.real, sensor: now.sensor, time: t) }
+    var slow = 0.0
+    while leg < path.count {
+        let now = step(), map = lidar(now.real), from = Date()
+        steps += 1
+        if let found = scan.follow(map, eye, sensor: now.sensor, time: t) {
+            known += 1
+            let off = length(found.place - now.real.place)
+            sum += off
+            worst = max(worst, off)
+            if off > 0.12 { wrong += 1 }
+        }
+        slow -= from.timeIntervalSinceNow
+    }
+    print("in the dark: \(steps) looks, \(known) times sure, \(sum / Float(max(1, known)) * 100) cm off, \(worst * 100) cm at worst, \(slow / Double(max(1, steps)) * 1000) ms a look")
+    check("it knows where you are in the dark", known > steps * 7 / 10 && sum / Float(max(1, known)) < 0.05)
+    check("and hardly ever shows it in a wrong place: \(wrong)", wrong * 12 < steps)
 }
 
 // MARK: Shader
