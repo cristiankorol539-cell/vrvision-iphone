@@ -116,7 +116,7 @@ do {
         }
         return map
     }
-    let real = palm(from: Vec3(0, 0, 0), ring: 0), raw = palm(from: beside, ring: 5), start = Date(), whole = raw.whole(from: beside, lens: eye)
+    let real = palm(from: Vec3(0, 0, 0), ring: 0), raw = palm(from: beside, ring: 5), start = Date(), whole = raw.whole(from: -beside, lens: eye) // the camera, as the LiDAR sees it
     print("for the eyes: \(-start.timeIntervalSinceNow * 1000) ms")
     let wrong = zip(real.metres, whole.metres).filter { abs($0 - $1) > 0.12 * $0 }.count
     check("the hand is where the camera sees it: \(wrong) points are not", wrong * 100 < 320 * 240 * 2)
