@@ -1,0 +1,154 @@
+import CryptoKit
+import Foundation
+
+/// Somebody you talk to: over your own link, or over your Telegram bot.
+struct Friend: Codable, Equatable, Identifiable {
+    var id: String        // the secret in the link; for Telegram «tg» and the number of the chat
+    var name: String
+    var telegram: Int64? = nil
+    var at: String? = nil // his @name in Telegram, for writing from your own account
+}
+
+struct Message: Codable, Equatable, Identifiable {
+    var id: String
+    var friend: String
+    var mine: Bool
+    var text: String
+    var t: Double         // seconds since 1970
+    var arrived = false   // the other side has it
+    var seen = false      // you have seen it
+}
+
+/// All friends and what was written.
+struct ChatBook: Codable, Equatable {
+    private static let most = 300 // messages of one friend that are kept
+
+    private(set) var friends: [Friend] = []
+    private(set) var messages: [Message] = []
+
+    func with(_ friend: String) -> [Message] { messages.filter { $0.friend == friend } }
+    func unread(_ friend: String) -> Int { messages.reduce(0) { $0 + ($1.friend == friend && !$1.mine && !$1.seen ? 1 : 0) } }
+    var allUnread: Int { messages.reduce(0) { $0 + (!$1.mine && !$1.seen ? 1 : 0) } }
+    /// Written, but the other side does not have it yet.
+    func waiting(_ friend: String) -> [Message] { messages.filter { $0.friend == friend && $0.mine && !$0.arrived } }
+    func friend(_ id: String) -> Friend? { friends.first { $0.id == id } }
+
+    mutating func add(_ friend: Friend) {
+        if !friends.contains(where: { $0.id == friend.id }) { friends.append(friend) } // the name you gave stays
+    }
+
+    mutating func change(_ friend: Friend) { if let index = friends.firstIndex(where: { $0.id == friend.id }) { friends[index] = friend } }
+
+    /// Who wrote last comes first.
+    var latestFirst: [Friend] {
+        var last: [String: Double] = [:]
+        for message in messages { last[message.friend] = max(last[message.friend] ?? 0, message.t) }
+        return friends.enumerated().sorted { (last[$0.element.id] ?? 0, -$0.offset) > (last[$1.element.id] ?? 0, -$1.offset) }.map(\.element)
+    }
+
+    mutating func remove(_ id: String) {
+        friends.removeAll { $0.id == id }
+        messages.removeAll { $0.friend == id }
+    }
+
+    /// False: it is here already, sent a second time.
+    @discardableResult
+    mutating func add(_ message: Message) -> Bool {
+        guard friend(message.friend) != nil, !messages.contains(where: { $0.id == message.id && $0.friend == message.friend }) else { return false }
+        messages.append(message)
+        let mine = messages.indices.filter { messages[$0].friend == message.friend }
+        if mine.count > Self.most { messages.remove(at: mine[0]) }
+        return true
+    }
+
+    mutating func arrived(_ id: String) { for index in messages.indices where messages[index].id == id && messages[index].mine { messages[index].arrived = true } }
+    mutating func seen(_ friend: String) { for index in messages.indices where messages[index].friend == friend { messages[index].seen = true } }
+
+    /// «Напиши Виталию привет»: whose name is it, in whatever case? The rest is the message.
+    func addressed(_ words: [String]) -> (friend: Friend, rest: [String])? {
+        for start in 0..<min(2, words.count) { // «другу Виталию»
+            if start == 1, !["другу", "сообщение", "для", "к"].contains(words[0]) { break }
+            let found = friends.compactMap { friend -> (friend: Friend, used: Int)? in
+                let name = Words.split(friend.name)
+                guard !name.isEmpty, Self.same(name[0], words[start]) else { return nil }
+                var used = 1
+                while used < name.count, start + used < words.count, Self.same(name[used], words[start + used]) { used += 1 }
+                return (friend, used)
+            }
+            if let best = found.max(by: { $0.used < $1.used }) { return (best.friend, Array(words[(start + best.used)...])) }
+        }
+        return nil
+    }
+
+    /// Виталий, Виталию, Виталику: the beginning is the same, the end may change.
+    static func same(_ name: String, _ word: String) -> Bool {
+        if name == word { return true }
+        let common = zip(name, word).prefix { $0 == $1 }.count
+        return common >= 3 && common >= name.count - 2 && word.count <= name.count + 3
+    }
+}
+
+/// Who you are for the friends' pages. The link holds only what a friend needs.
+enum Inbox {
+    static func hex(_ text: String) -> String { SHA256.hash(data: Data(text.utf8)).prefix(16).map { String(format: "%02x", $0) }.joined() }
+    static func id(_ secret: String) -> String { hex("vrvision-id:" + secret) }
+    static func token(_ secret: String) -> String { hex("vrvision-token:" + secret) }
+    static func random() -> String { UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased() }
+}
+
+/// Reads what Telegram's bot interface answers.
+enum TelegramNews {
+    struct One: Equatable {
+        var update: Int
+        var chat: Int64
+        var name: String
+        var text: String
+        var t: Double
+        var code: String? // from the link t.me/bot?start=code
+    }
+
+    static func read(_ data: Data) -> [One]? {
+        guard let all = try? JSONSerialization.jsonObject(with: data) as? [String: Any], all["ok"] as? Bool == true, let list = all["result"] as? [[String: Any]] else { return nil }
+        return list.compactMap { one in
+            guard let update = (one["update_id"] as? NSNumber)?.intValue else { return nil }
+            let message = one["message"] as? [String: Any], chat = message?["chat"] as? [String: Any]
+            let name = [chat?["first_name"], chat?["last_name"]].compactMap { $0 as? String }.joined(separator: " ")
+            let text = message?["text"] as? String ?? message?["caption"] as? String ?? (message == nil ? "" : "[фото, голос или файл: открой Telegram]")
+            var code: String?
+            if text.hasPrefix("/start ") { code = String(text.dropFirst(7)).trimmingCharacters(in: .whitespaces) }
+            return One(update: update, chat: (chat?["id"] as? NSNumber)?.int64Value ?? 0, name: name.isEmpty ? chat?["title"] as? String ?? "Telegram" : name,
+                       text: text, t: (message?["date"] as? NSNumber)?.doubleValue ?? 0, code: code)
+        }
+    }
+
+    /// What went wrong, in Telegram's own words.
+    static func trouble(_ data: Data) -> String? {
+        guard let all = try? JSONSerialization.jsonObject(with: data) as? [String: Any], all["ok"] as? Bool != true else { return nil }
+        return all["description"] as? String ?? "Telegram не отвечает"
+    }
+}
+
+/// Whether it is dark, told by the camera's own numbers and not by the picture: the picture gets lighter as
+/// soon as the camera is helped, so a decision made from it would turn the help on and off without end.
+struct DarkSense {
+    private(set) var dark = false
+    private var since: Double?
+
+    /// picture: how light it is, 0...1. seconds, sensitivity: how the camera takes it. Returns true when the answer changed.
+    mutating func update(_ t: Double, picture: Float, seconds: Double, sensitivity: Float) -> Bool {
+        guard seconds > 0, sensitivity > 0 else { return false }
+        let light = Self.scene(picture: picture, seconds: seconds, sensitivity: sensitivity)
+        let next = dark ? light < 3.2 : light < 1.2 // a wide gap: a cloud must change nothing
+        guard next != dark else { since = nil; return false }
+        guard let from = since else { since = t; return false }
+        guard t - from > 2.5 else { return false }
+        dark = next
+        since = nil
+        return true
+    }
+
+    /// In steps of double light. Around 0 in a dark room, 5 in a lit one, 12 outside.
+    static func scene(picture: Float, seconds: Double, sensitivity: Float) -> Float {
+        log2(max(0.004, picture) / (Float(seconds) * sensitivity) * 100)
+    }
+}

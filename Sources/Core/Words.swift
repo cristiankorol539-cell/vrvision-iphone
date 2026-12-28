@@ -2,8 +2,9 @@ import Foundation
 
 /// What can be opened by voice.
 enum Thing: Equatable {
-    case menu, youtube, tiktok, instagram, telegram, game, camera, binoculars, timer, settings, keyboard
-    var isSite: Bool { [.youtube, .tiktok, .instagram, .telegram].contains(self) }
+    case menu, youtube, tiktok, instagram, telegram, gmail, x, facebook, twitch, soundcloud, google
+    case game, camera, binoculars, timer, settings, keyboard, call, chat, sites
+    var isSite: Bool { [.youtube, .tiktok, .instagram, .telegram, .gmail, .x, .facebook, .twitch, .soundcloud, .google].contains(self) }
 }
 
 /// What Bayra can do.
@@ -12,6 +13,7 @@ enum Wish: Equatable {
     case cinema(Bool), around(Int), night(Int)
     case play(Bool), skip(Int), scroll(down: Bool), back, find(String, Thing), pick(Int), write(String), volume
     case timer(Int), stopTimer, photo, film(Bool), shoot
+    case phone([String]), pickUp, hangUp, reveal(Bool), read, send // calls and messages; whose name it is, only the list of friends knows
     case time, help, thanks, quiet
 }
 
@@ -28,10 +30,14 @@ enum Words {
     private static let sites: [(stem: String, thing: Thing)] = [
         ("ютуб", .youtube), ("ютюб", .youtube), ("ютьюб", .youtube), ("ютаб", .youtube), ("утуб", .youtube), ("youtube", .youtube),
         ("тикток", .tiktok), ("tiktok", .tiktok), ("инстаграм", .instagram), ("инста", .instagram), ("инсту", .instagram), ("инсте", .instagram), ("instagram", .instagram),
-        ("телег", .telegram), ("telegram", .telegram),
+        ("телег", .telegram), ("telegram", .telegram), ("твитч", .twitch), ("твич", .twitch), ("twitch", .twitch), ("твит", .x), ("twitter", .x),
+        ("фейсбук", .facebook), ("facebook", .facebook), ("джимейл", .gmail), ("gmail", .gmail), ("саундклауд", .soundcloud), ("soundcloud", .soundcloud),
+        ("гугл", .google), ("google", .google),
     ]
     private static let others: [(stem: String, thing: Thing)] = [
         ("камер", .camera), ("бинокл", .binoculars), ("таймер", .timer), ("настройк", .settings), ("меню", .menu), ("клавиатур", .keyboard),
+        ("чат", .chat), ("сообщени", .chat), ("переписк", .chat), ("мессендж", .chat), ("звон", .call), ("сайт", .sites),
+        ("почта", .gmail), ("почту", .gmail), ("почте", .gmail),
     ]
     private static let things = sites + others
     private static let numbers: [String: Double] = [
@@ -101,6 +107,15 @@ enum Words {
         // «Не закрывай» and «всё, кроме…»: better nothing than the opposite.
         if says("кроме") { return nil }
         if let at = words.firstIndex(of: "не"), at + 1 < words.count, ["закр", "убир", "выкл", "откл", "откр", "вкл", "сним", "останав"].contains(where: { words[at + 1].hasPrefix($0) }) { return nil }
+        if let at = words.firstIndex(where: { word in word.hasPrefix("позвон") || word == "звони" }) { return .phone(Array(words[(at + 1)...])) }
+        if has("трубк", "звон", "вызов") {
+            if shut || has("полож", "сброс", "сбрас", "заверш", "законч", "отклон", "прекрат") || (has("трубк") && has("повес")) { return .hangUp }
+            if has("возьм", "подним", "подня", "прими", "ответ") { return .pickUp }
+        }
+        if says("ответь", "ответить"), words.count <= 2 { return .pickUp }
+        if has("поделис", "трансл") || (has("экран", "картинк") && has("покаж", "показ") && !has("вес")) { return .reveal(!stop && !says("не")) }
+        if has("прочит", "прочт") { return .read }
+        if has("отправ"), words.count <= 3 { return .send }
         if has("пауз"), !has("таймер") { return .play(shut || has("сними", "снять", "отмен")) }
         if text.contains("со стены") { return .gather }
         if (has("врем") && (has("скольк", "како") || (words.count <= 2 && !has("засек", "засеч")))) || (has("час") && has("котор")) { return .time }
