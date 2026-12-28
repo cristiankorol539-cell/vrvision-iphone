@@ -13,7 +13,7 @@ struct EyeMap {
         guard d.z < -0.05 else { return nil }
         let r = Vec2(d.x / -d.z + (layout.stereo ? parallax : 0), d.y / -d.z) / layout.scale
         let far = length(r)
-        guard far < 8 else { return nil }
+        guard far < 30 else { return nil } // one far corner must not hide the whole page
         var p = far
         for _ in 0..<12 { p -= (p * (1 + layout.lens * p * p) - far) / (1 + 3 * layout.lens * p * p) }
         let q = far < 1e-6 ? r : r * (p / far)

@@ -32,6 +32,18 @@ struct Plane: Equatable {
     }
 }
 
+/// A window goes along with the hand: as far around you and as far up. The shortest way would tilt it when you turn around.
+func carried(_ aim: Vec3, from: Vec3, to: Vec3) -> Vec3 {
+    func yaw(_ d: Vec3) -> Float { atan2(-d.x, -d.z) }
+    func pitch(_ d: Vec3) -> Float { asin(max(-1, min(1, d.y))) }
+    let a = yaw(aim) + yaw(to) - yaw(from), b = max(-1.5, min(1.5, pitch(aim) + pitch(to) - pitch(from)))
+    let level = Vec3(-sin(a) * cos(b), sin(b), -cos(a) * cos(b))
+    // Straight above or below you there is no "around": there the shortest way is right.
+    let steep = min(1, max(0, (max(abs(to.y), abs(from.y)) - 0.85) / 0.1))
+    guard steep > 0 else { return level }
+    return normalize(level + (simd_quatf(from: from, to: to).act(aim) - level) * steep)
+}
+
 /// A closed hand: its direction from the head, in the room, and how far it is, if known.
 struct Grip: Equatable { var direction: Vec3; var distance: Float? }
 
@@ -44,6 +56,7 @@ struct Grab {
     private let width: Float
     private var reach: Float?
     private var apart: Float?
+    private var measured: Bool
     private var ratio: Float = 1
     private var size: Float = 1
     private var steady = SteadyDirection()
@@ -56,6 +69,7 @@ struct Grab {
         width = length(window.right)
         reach = Self.reach(hands)
         apart = Self.apart(hands)
+        measured = Self.reach(hands) != nil
     }
 
     private static func middle(_ hands: [Grip]) -> Vec3 { normalize(hands.reduce(Vec3(repeating: 0)) { $0 + $1.direction }) }
@@ -75,8 +89,13 @@ struct Grab {
         if let now = Self.reach(hands) {
             if let reach { ratio += (min(6, max(0.2, pow(now / reach, 1.6))) - ratio) * 0.35 } else { reach = now }
         }
-        if let now = Self.apart(hands), let apart { size += (min(5, max(0.2, now / apart)) - size) * 0.35 }
-        let direction = steady.add(normalize(simd_quatf(from: from, to: Self.middle(hands)).act(aim)), t)
+        if let now = Self.apart(hands) {
+            let known = Self.reach(hands) != nil
+            // Suddenly without the depth, or with it again, the hands seem to jump: go on from here.
+            if known != measured { measured = known; apart = now / size }
+            else if let apart { size += (min(5, max(0.2, now / apart)) - size) * 0.35 }
+        }
+        let direction = steady.add(carried(aim, from: from, to: Self.middle(hands)), t)
         let distance = min(6, max(0.3, away * ratio))
         // Pushed away it grows, so it always looks the same size: a far window stays readable.
         return (direction, distance, min(5, max(0.15, width * distance / away * size)))

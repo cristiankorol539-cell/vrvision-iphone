@@ -121,7 +121,10 @@ struct Quad: Equatable {
     /// Hangs in the air, turned towards you.
     static func facing(_ direction: Vec3, distance: Float, width: Float, aspect: Float) -> Quad {
         let look = normalize(direction)
-        return flat(at: look * distance, normal: -look, width: width, aspect: aspect, fallbackUp: Vec3(0, 0, -1))
+        // Above you its upper edge is behind you, below you it is ahead.
+        let level = Vec3(look.x, 0, look.z)
+        let ahead = length(level) > 0.01 ? level * (look.y > 0 ? -1 : 1) : Vec3(0, 0, -1)
+        return flat(at: look * distance, normal: -look, width: width, aspect: aspect, fallbackUp: ahead)
     }
 
     /// Lies on a surface. ahead: which way is "up" on a table or on the floor.
