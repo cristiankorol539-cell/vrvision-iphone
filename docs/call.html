@@ -585,7 +585,15 @@ function host(tell) {
       for (const [secret, f] of friends) if (!list.includes(secret)) { if (partner === secret) end(); f.one?.close(); friends.delete(secret); }
       for (const secret of list) if (!friends.has(secret)) friends.set(secret, { key: await lock(secret), one: null });
     },
-    rename(who) { name = who; for (const secret of friends.keys()) to(secret, { k: 'hi', name, talk: talk === 'on' && partner === secret ? 'on' : 'no' }); },
+    // A relay for networks that let nobody through. It is enough if one side has it.
+  relay(urls, username, credential) {
+    ICE.iceServers.length = 1;
+    const list = urls.split(/[\s,]+/).filter((u) => /^turns?:[^\s]+$/.test(u));
+    if (!list.length) return;
+    const relay = { urls: list, username, credential };
+    try { new RTCPeerConnection({ iceServers: [relay] }).close(); ICE.iceServers.push(relay); } catch {} // mistyped: as if there were none
+  },
+  rename(who) { name = who; for (const secret of friends.keys()) to(secret, { k: 'hi', name, talk: talk === 'on' && partner === secret ? 'on' : 'no' }); },
     text(secret, id, text, t) { return to(secret, { k: 'text', id, text, t }); },
     call(secret) {
       if (talk === 'in' && partner === secret) { to(secret, { k: 'accept' }); begin(secret); return; }
