@@ -76,16 +76,16 @@ enum Shader {
     // A dark picture is full of grain: every point asks its neighbours, but only those that look like it.
     static float3 calmAt(texture2d<float> video, texture2d<float> tint, float2 p, constant Uniforms &u) {
         float3 sum = rawAt(video, tint, p, u);
-        float own = dot(sum, lightOf), strict = 30.0 * u.dark.x * u.dark.x, all = 1.0;
+        float own = dot(sum, lightOf), strict = 1000.0, total = 1.0;
         float2 pixel = 1.0 / float2(video.get_width(), video.get_height());
         for (int i = 0; i < 12; i++) {
-            float r = 3.2 * sqrt((float(i) + 0.5) / 12.0), a = float(i) * 2.39996;
+            float r = 4.5 * sqrt((float(i) + 0.5) / 12.0), a = float(i) * 2.39996;
             float3 c = rawAt(video, tint, p + r * pixel * float2(cos(a), sin(a)), u);
             float other = dot(c, lightOf) - own, weight = exp(-other * other * strict);
             sum += c * weight;
-            all += weight;
+            total += weight;
         }
-        return lift(sum / all, u);
+        return lift(sum / total, u);
     }
 
     // More than 0: that far inside the picture.
@@ -142,7 +142,7 @@ enum Shader {
             float metres = depth.sample(blocks, spot + beside, level(0.0)).r;
             sum += metres > 0.05 ? 1.0 - smoothstep(u.place.w - 0.15, u.place.w, metres) : 0.0;
         }
-        return sum / 9.0 * inside(spot) * u.show.y;
+        return sum / 9.0 * smoothstep(0.0, 0.04, edgeOf(spot)) * u.show.y;
     }
 
     // The depth between its points. By hand: not every phone smooths such numbers by itself.
@@ -158,19 +158,25 @@ enum Shader {
 
     // The LiDAR brings its own light: in full darkness it still feels the shapes of things, up to about five metres.
     static float3 shapesAt(float3 ray, constant Uniforms &u, texture2d<float> depth) {
-        float2 p = placeIn(u.depth, u.toDepth * ray * 2.0 + u.apart.xyz), one = 1.6 / float2(depth.get_width(), depth.get_height());
+        // Where the LiDAR sits beside the camera a close hand must be looked up at its own distance.
+        float far = dot(u.apart.xyz, u.apart.xyz) > 1e-8 ? metresAt(ray, u, depth) : 0.0;
+        float2 p = placeIn(u.depth, u.toDepth * ray * (far > 0.05 ? far : 2.0) + u.apart.xyz);
         if (inside(p) < 0.5 || u.show.y < 0.5) return float3(0.0);
+        float middle = depthAt(depth, p);
+        float2 one = (1.0 + 0.6 * min(middle, 4.0)) / float2(depth.get_width(), depth.get_height());
         float4 d = float4(depthAt(depth, p - float2(one.x, 0.0)), depthAt(depth, p + float2(one.x, 0.0)),
                           depthAt(depth, p - float2(0.0, one.y)), depthAt(depth, p + float2(0.0, one.y)));
-        float low = min(min(d.x, d.y), min(d.z, d.w)), middle = depthAt(depth, p);
+        float low = min(min(d.x, d.y), min(d.z, d.w));
         if (low < 0.05 || middle < 0.05) return float3(0.0);
+        float edge = smoothstep(0.08, 0.25, max(max(d.x, d.y), max(d.z, d.w)) / middle - 1.0);
+        d = mix(d, 2.0 * middle - d.yxwz, smoothstep(float4(0.05 * middle), float4(0.11 * middle), abs(d - middle))); // across an edge the other side tells the slope
+        d = min(max(d, float4(0.9 * middle)), float4(1.1 * middle));
         float2 k = 1.0 / u.depth.xy, at = (p - u.depth.zw) * float2(1.0, -1.0) * k;
         float3 left = float3(at - float2(one.x * k.x, 0.0), -1.0) * d.x, right = float3(at + float2(one.x * k.x, 0.0), -1.0) * d.y;
         float3 above = float3(at + float2(0.0, one.y * k.y), -1.0) * d.z, below = float3(at - float2(0.0, one.y * k.y), -1.0) * d.w;
         float3 n = normalize(cross(right - left, above - below) + float3(0.0, 0.0, 1e-6));
         float shade = 0.22 + 0.78 * max(0.0, dot(n, normalize(float3(-0.45, 0.6, 0.66))));
-        float edge = smoothstep(0.08, 0.25, max(abs(d.x - d.y), abs(d.z - d.w)) / middle);
-        float reach = exp(-middle * 0.22);
+        float reach = exp(-middle * 0.22) * smoothstep(0.0, 0.1, edgeOf(p));
         return (float3(0.3, 0.95, 0.6) * shade * 0.75 + float3(0.6, 1.0, 0.8) * edge * 0.6) * reach;
     }
 
@@ -179,45 +185,56 @@ enum Shader {
         return fract(p.x * p.y * p.z * (p.x + p.y + p.z));
     }
 
-    static float hills(float a, float k) {
-        return sin(a * 3.0 + k) * 0.5 + sin(a * 7.0 + k * 2.1) * 0.28 + sin(a * 17.0 + k * 3.7) * 0.12 + sin(a * 41.0 + k * 1.3) * 0.05;
+    static float hills(float a, float k) { // sharp tops, round valleys; every number ends in .5 and closes behind you
+        return 1.0 - abs(sin(a * 2.5 + k)) * 0.75 - abs(sin(a * 5.5 + k * 2.1)) * 0.45 - abs(sin(a * 12.5 + k * 3.7)) * 0.22 - abs(sin(a * 29.5 + k * 1.3)) * 0.1;
     }
 
     // A lake at night between mountains, painted by the formula: d is a direction in the world.
     static float3 skyAt(float3 d, float seconds) {
-        float yaw = atan2(d.x, -d.z), water = step(d.y, 0.0), up = abs(d.y);
-        up += water * 0.012 * sin(seconds * 1.3 + 9.0 * yaw + 2.5 / max(0.05, up));
-        up = clamp(up, 0.0, 1.0);
-        float3 r = float3(d.x, up, d.z);
-        float3 c = mix(float3(0.13, 0.11, 0.24), float3(0.012, 0.022, 0.07), smoothstep(0.0, 0.55, up));
-        c += float3(0.32, 0.14, 0.10) * exp(-up * 9.0);
+        float yaw = atan2(d.x, -d.z), water = step(d.y, 0.0), rise = abs(d.y);
+        float wave = 0.5 * sin(seconds * 1.3 + 9.0 * yaw + 1.2 / max(0.08, rise)) + 0.3 * sin(95.0 * rise + 13.0 * yaw - seconds * 1.7) + 0.2 * sin(170.0 * rise - 22.0 * yaw + seconds * 2.3);
+        float up = clamp(rise + water * 0.022 * smoothstep(0.0, 0.25, rise) * wave, 0.0, 1.0), blur = 0.0015 + water * 0.007;
+        float3 r = normalize(float3(d.x, up, d.z));
+        float3 c = mix(float3(0.13, 0.11, 0.24), float3(0.012, 0.022, 0.07), smoothstep(0.0, 0.55, up)) + float3(0.32, 0.14, 0.10) * exp(-up * 9.0);
+        float band = dot(r, float3(0.62, 0.35, 0.70)); // the Milky Way
+        band = exp(-band * band * 14.0);
+        c += float3(0.03, 0.03, 0.05) * band * smoothstep(0.1, 0.5, up);
+        float moon = dot(normalize(float3(d.x, mix(up, 0.42, 0.6 * water), d.z)), float3(-0.3492, 0.4191, -0.8381));
+        float disc = smoothstep(0.9986, 0.9989, moon) * (1.0 - water);
         float3 grid = r * 60.0;
-        float chance = luck(floor(grid));
-        float star = step(0.96, chance) * (1.0 - smoothstep(0.05, 0.3, length(fract(grid) - 0.5))) * (0.65 + 0.35 * sin(seconds * 2.0 + chance * 900.0));
-        c += star * smoothstep(0.03, 0.2, up) * (1.0 - 0.7 * water);
-        float moon = dot(normalize(r), normalize(float3(-0.35, 0.42, -0.84)));
-        c += float3(1.0, 0.96, 0.86) * (smoothstep(0.9978, 0.9982, moon) + 0.22 * exp((moon - 1.0) * 60.0));
-        float behind = 0.12 + 0.05 * hills(yaw, 1.0), front = 0.06 + 0.035 * hills(yaw, 4.0);
-        c = mix(c, float3(0.075, 0.075, 0.15), 1.0 - smoothstep(behind - 0.002, behind + 0.002, up));
-        c = mix(c, float3(0.02, 0.025, 0.05), 1.0 - smoothstep(front - 0.002, front + 0.002, up));
-        return mix(c, c * 0.55 + float3(0.0, 0.008, 0.018), water);
+        float chance = luck(floor(grid) + 7.0);
+        float3 more = fract(chance * float3(913.0, 1723.0, 3301.0));
+        float star = step(0.95 - 0.04 * band, chance) * (1.0 - smoothstep(0.05, 0.3, length(fract(grid) - 0.32 - 0.36 * more)));
+        star *= (0.35 + more.x * more.x * more.x) * (0.8 + 0.2 * sin(seconds * 2.0 + more.y * 40.0)) * smoothstep(0.03, 0.2, up) * (1.0 - 0.85 * water) * (1.0 - smoothstep(0.9975, 0.9985, moon));
+        c += star * mix(float3(1.0, 0.86, 0.72), float3(0.78, 0.88, 1.0), more.z);
+        c += float3(0.80, 0.82, 0.92) * (0.20 * exp((moon - 1.0) * 60.0) + 0.16 * exp((moon - 1.0) * 700.0));
+        c = mix(c, float3(0.97, 0.95, 0.88) * (0.90 + 0.07 * sin(r.x * 60.0 + r.y * 38.0) + 0.04 * sin(r.y * 97.0 - r.x * 41.0 + 2.0)), disc);
+        float glint = exp((moon - 1.0) * 420.0) - 0.72 + 0.36 * sin(210.0 * rise + 26.0 * yaw - seconds * 2.0) + 0.36 * sin(157.0 * rise - 43.0 * yaw + sin(19.0 * yaw + seconds) + seconds * 1.5);
+        c += float3(0.62, 0.61, 0.60) * water * smoothstep(0.0, 0.5, glint);
+        float behind = 0.13 + 0.085 * hills(yaw, 1.0), front = 0.05 + 0.04 * hills(yaw * 2.0, 4.0);
+        c = mix(c, float3(0.065, 0.068, 0.14) + float3(0.075, 0.055, 0.085) * (1.0 - min(1.0, up / behind)), 1.0 - smoothstep(behind - blur, behind + blur, up));
+        c = mix(c, float3(0.018, 0.024, 0.05) + float3(0.03, 0.03, 0.05) * exp(-rise * 45.0), 1.0 - smoothstep(front - blur, front + blur, up));
+        return mix(c, c * 0.6 + float3(0.0, 0.008, 0.018), water) + (luck(d * 911.0) - 0.5) / 255.0; // the noise hides the steps of 8 bits
     }
 
     // The live picture. Beyond the camera's edge its own light goes on, softer and darker the further
     // out: always from this very moment, and without a visible border.
     static float3 around(texture2d<float> video, texture2d<float> tint, float2 p, constant Uniforms &u) {
-        float beyond = max(0.0, -edgeOf(p));
+        float2 rim = clamp(p, 0.0, 1.0);
+        float beyond = length((p - rim) * float2(1.0, 0.75)); // round corners
         if (beyond <= 0.0) return u.dark.y > 0.5 ? calmAt(video, tint, p, u) : seenAt(video, tint, p, u);
-        float wide = min(0.16, beyond * 0.9), light = u.apart.w;
+        float2 shake = u.dark.x < 1.01 ? float2(0.0) : float2(luck(float3(p * 911.0, 1.0)), luck(float3(p * 911.0, 2.0))) * 0.006 - 0.003; // or lifted grain grows into stripes
+        p = mix(rim, p, 0.1) + shake; // only the outermost strip is mirrored: no second window appears
+        float wide = clamp(beyond * 0.9, 0.003, 0.07), light = u.apart.w;
         float3 sum = float3(0.0);
-        for (int i = 0; i < 28; i++) {
-            float r = wide * sqrt((float(i) + 0.5) / 28.0), a = float(i) * 2.39996;
-            float2 q = p + r * float2(cos(a) * 0.75, sin(a));
+        for (int i = 0; i < 16; i++) {
+            float part = (float(i) + 0.5) / 16.0, a = float(i) * 2.39996;
+            float2 q = p + wide * sqrt(part) * float2(cos(a) * 0.75, sin(a));
             float4 c = video.sample(mirror, q, level(0.0));
             float2 t = tint.sample(mirror, q, level(0.0)).rg - 0.5;
-            sum += lift(light < 0.5 ? c.rgb : clamp(float3(c.r + 1.402 * t.y, c.r - 0.344 * t.x - 0.714 * t.y, c.r + 1.772 * t.x), 0.0, 1.0), u);
+            sum += (1.1 - part) * (light < 0.5 ? c.rgb : clamp(float3(c.r + 1.402 * t.y, c.r - 0.344 * t.x - 0.714 * t.y, c.r + 1.772 * t.x), 0.0, 1.0));
         }
-        return sum / 28.0 * exp(-3.2 * beyond);
+        return lift(sum / 9.6, u) * exp(-7.0 * beyond * beyond); // 9.6: all the (1.1 - part) together; lifted once, like calmAt
     }
     // The room.
     fragment float4 picture(Corner in [[stage_in]],
@@ -303,7 +320,7 @@ enum Shader {
         float metres = metresAt(ray, u, depth);
         if (metres > 0.1 && metres < min(0.8, w.look.y - 0.1)) visible *= 0.5;
         // A window in the next room does not shine through the wall.
-        if (metres > 0.8 && q.z > 0.0) visible *= 1.0 - smoothstep(0.4, 0.8, 1.0 / q.z - metres) * smoothstep(1.6, 2.2, 1.0 / q.z);
+        if (metres > 0.8 && q.z > 0.0) visible *= 1.0 - smoothstep(0.4, 0.8, 1.0 / q.z - metres) * smoothstep(1.6, 2.2, 1.0 / q.z) * (1.0 - u.place.x); // over the lake there are no walls
         // Frosted glass: the room behind the window, blurred.
         float2 middle = placeIn(u.video, u.warp * ray);
         float3 room = float3(0.0);
@@ -330,12 +347,15 @@ enum Shader {
         float filled = step(turn, u.cursor.z) * step(0.001, u.cursor.z);
         float shade = (1.0 - smoothstep(0.05, 0.07, away)) * 0.4;
         float3 blue = float3(0.25, 0.7, 1.0);
-        float sight = u.optics.w;
-        points = max(points, sight);
-        // In the shooting gallery the ring becomes a sight.
-        float ticks = (1.0 - smoothstep(0.003, 0.006, min(abs(delta.x), abs(delta.y)))) * smoothstep(0.03, 0.034, away) * (1.0 - smoothstep(0.066, 0.07, away));
-        float line = max(max(spot * (0.4 + 0.6 * points), rim * points * (0.35 + 0.65 * max(filled, sight))), ticks * sight);
-        float3 ink = mix(mix(float3(1.0), float3(1.0, 0.27, 0.18), sight), blue, rim * filled);
+        float line = max(spot * (0.4 + 0.6 * points), rim * points * (0.35 + 0.65 * filled));
+        float3 ink = mix(float3(1.0), blue, rim * filled);
+        if (u.optics.w > 0.5) { // in the shooting gallery: a thin sight with a dark edge, green, because the targets are red and gold
+            float bars = max(min(abs(delta.x), abs(delta.y)), max(0.034 - away, away - 0.07));
+            float gap = min(max(0.0, min(away - 0.004, bars)), abs(away - 0.046));
+            line = 1.0 - smoothstep(0.0022, 0.0042, gap);
+            shade = (1.0 - smoothstep(0.004, 0.009, gap)) * 0.55;
+            ink = float3(0.35, 1.0, 0.5);
+        }
         float alpha = line + shade * (1.0 - line);
         return float4(ink * line, alpha) * u.cursor.w;
     }
@@ -360,29 +380,36 @@ enum Shader {
             float3 right = normalize(cross(n, float3(0.0, 1.0, 0.0))), up = cross(right, n);
             float2 p = float2(dot(off, right), dot(off, up)) / ball.w;
             float d = length(p), fine = 0.0016 * away / ball.w;
-            if (d > 2.6) continue;
+            if (d > (how.y > 0.0 ? 2.6 : 1.5)) continue;
             float4 c = float4(0.0);
             if (how.z > 0.5) { // a hole in the wall, with cracks
-                float turn = atan2(p.y, p.x), crack = 0.55 + 0.35 * sin(turn * 5.0 + ball.x * 40.0) * sin(turn * 3.0 + ball.y * 30.0);
-                float hole = 1.0 - smoothstep(0.26, 0.32, d), dust = (1.0 - smoothstep(crack - 0.15, crack + 0.1, d)) * 0.55;
-                c = float4(mix(float3(0.62, 0.6, 0.57), float3(0.03), hole), max(hole, dust) * how.w);
+                float turn = atan2(p.y, p.x) + how.x * 6.2831853, rough = 0.05 * sin(turn * 3.0 + 1.0) + 0.04 * sin(turn * 7.0);
+                float hole = 1.0 - smoothstep(0.34 - fine, 0.34 + fine, d + rough), chip = 1.0 - smoothstep(0.54 - fine, 0.54 + fine, d + rough * 2.5);
+                float thin = abs(fract(turn * 0.7957747 + 0.12 * sin(d * 9.0)) - 0.5) * d * 1.2566;
+                float crack = (1.0 - smoothstep(0.02, 0.02 + fine, thin)) * (1.0 - smoothstep(0.6, 1.2, d + 0.25 * sin(turn * 2.0)));
+                float3 plaster = mix(float3(0.12), float3(0.72, 0.70, 0.66) - 0.45 * p.y, chip); // the lower edge catches the light
+                c = float4(mix(plaster, float3(0.02), hole), max(max(hole, chip), crack * 0.6) * how.w);
             } else {
-                float broken = how.y;
-                if (broken > 0.0) { // eight pieces fly apart
-                    float turn = (floor(atan2(p.y, p.x) / 0.7853982) + 0.5) * 0.7853982;
-                    p -= float2(cos(turn), sin(turn)) * broken * 1.5;
+                float broken = how.y, cut = 1.0;
+                if (broken > 0.0) { // eight pieces fly apart, tumble and fall
                     p.y += broken * broken * 0.8;
-                    float back = (floor(atan2(p.y, p.x) / 0.7853982) + 0.5) * 0.7853982;
-                    d = length(p) + (abs(back - turn) < 0.01 ? 0.0 : 9.0);
+                    float part = floor(atan2(p.y, p.x) / 0.7853982), turn = (part + 0.5) * 0.7853982, chance = luck(float3(part, 3.0, 5.0));
+                    float2 way = float2(cos(turn), sin(turn));
+                    float spin = (chance - 0.5) * 9.0 * broken * broken, s = sin(spin), k = cos(spin);
+                    p -= way * (0.65 + broken * (0.8 + 0.7 * chance));
+                    p = float2(p.x * k - p.y * s, p.x * s + p.y * k) / (1.0 - 0.3 * broken) + way * 0.65;
+                    d = length(p);
+                    cut = smoothstep(-fine, fine, (0.3927 - abs(atan2(p.y, p.x) - turn - 0.13 * sin(d * 8.0))) * d);
                 }
-                float ring = fmod(floor(d * 5.0), 2.0);
+                float ring = smoothstep(-2.5 * fine, 2.5 * fine, abs(fract(max(d, fine) * 2.5 + 0.25) - 0.5) - 0.25);
                 float3 tone = how.x > 0.5 ? float3(0.98, 0.72, 0.12) : float3(0.86, 0.13, 0.11);
                 float3 paint = mix(tone, float3(0.97, 0.96, 0.93), ring);
                 paint *= 1.0 - 0.18 * smoothstep(-0.6, 1.0, -p.y); // lit from above
                 paint = mix(paint, float3(0.12), smoothstep(0.93 - fine, 0.93 + fine, d));
-                float disc = 1.0 - smoothstep(1.0 - fine, 1.0 + fine, d);
+                if (broken > 0.0) paint = mix(paint, float3(1.0), max(0.0, 0.6 - broken * 5.0)); // a white blink at the hit
+                float disc = (1.0 - smoothstep(1.0 - fine, 1.0 + fine, d)) * cut;
                 float shade = (1.0 - smoothstep(0.9, 1.3, length(p - float2(0.0, -0.08)))) * 0.45 * (1.0 - step(0.001, broken));
-                c = float4(paint * disc / max(0.001, max(disc, shade)), max(disc, shade)) * float4(1.0, 1.0, 1.0, (1.0 - broken) * how.w);
+                c = float4(paint * disc / max(0.001, max(disc, shade)), max(disc, shade)) * float4(1.0, 1.0, 1.0, (1.0 - smoothstep(0.5, 1.0, broken)) * how.w);
             }
             if (metres > 0.1 && metres < away - 0.3) c.a *= 0.25; // your hand, or somebody in between
             sum += (1.0 - sum.a) * float4(c.rgb * c.a, c.a);
@@ -390,10 +417,12 @@ enum Shader {
         // The flash at the muzzle.
         if (marks[0].z > 0.0) {
             float2 delta = ray.xy - float2(nose * u.optics.y, 0.0) - marks[0].xy;
-            float away = length(delta), turn = atan2(delta.y, delta.x);
-            float star = exp(-away * away * 160.0) * (0.65 + 0.35 * sin(turn * 7.0)) + exp(-away * away * 1400.0);
-            sum.rgb += float3(1.0, 0.78, 0.38) * star * marks[0].z;
-            sum.a = min(1.0, sum.a + star * marks[0].z * 0.5);
+            float away = dot(delta, delta), turn = atan2(delta.y, delta.x) + marks[0].z * 2.0;
+            float spikes = 0.5 + 0.5 * sin(turn * 7.0), wild = 0.6 + 0.4 * sin(turn * 3.0 + 1.0);
+            float star = exp(-away * 90.0 / (0.08 + spikes * spikes * wild)) * 0.75 + exp(-away * 900.0) + 0.1 * exp(-away * 12.0);
+            float lit = min(1.0, star * marks[0].z);
+            sum.rgb = mix(sum.rgb, float3(1.0, 0.55, 0.16), lit) + float3(0.0, 0.4, 0.7) * lit * lit * lit; // white inside, orange outside
+            sum.a = min(1.0, sum.a + lit * 0.7);
         }
         return sum;
     }

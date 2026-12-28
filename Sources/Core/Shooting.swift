@@ -125,7 +125,7 @@ struct Gallery {
     mutating func update(_ t: Double, eye: Vec3, room: (Vec3) -> Float?) -> Bool {
         guard let endAt else { return false }
         if t >= endAt { stop(); return true }
-        targets.removeAll { target in target.hitAt.map { t - $0 > 0.45 } ?? (t > target.goneAt) }
+        targets.removeAll { target in target.hitAt.map { t - $0 > 0.6 } ?? (t > target.goneAt) }
         holes.removeAll { t - $0.t > 8 }
         if t >= nextAt { spring(t, level: Float(1 - (endAt - t) / Self.seconds), eye, room) }
         return false

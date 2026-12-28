@@ -17,7 +17,7 @@ struct LowLight {
         guard !levels.isEmpty else { return 1 }
         // A street lamp must not decide about everything else: not the average, but what most places have.
         let usual = max(0.004, levels.sorted()[levels.count * 6 / 10])
-        let goal: Float = mode == .auto ? 0.16 : 0.3, most: Float = mode == .auto ? 6 : 14
+        let goal: Float = mode == .auto ? 0.2 : 0.32, most: Float = mode == .auto ? 8 : 14
         let wanted: Float = goal * (1 - usual) / (usual * (1 - goal))
         return min(most, max(1, wanted))
     }
@@ -70,6 +70,7 @@ final class Darkroom {
         guard let filter = cube?.filter else { return image }
         let clean = calm ? image.applyingFilter("CINoiseReduction", parameters: ["inputNoiseLevel": 0.03, "inputSharpness": 0.4]).cropped(to: image.extent) : image
         filter.setValue(clean, forKey: kCIInputImageKey)
+        defer { filter.setValue(nil, forKey: kCIInputImageKey) } // the camera wants its picture back
         return filter.outputImage?.cropped(to: image.extent) ?? image
     }
 
@@ -113,15 +114,20 @@ final class Darkroom {
 final class NightStack {
     static let count = 10
     private let room: Darkroom
-    private let first: CVPixelBuffer
+    private let first: CVPixelBuffer? // small and light: in it Vision can see how the picture has moved
+    private let gain: Float, small: Int, part: CGFloat
+    private(set) var ways: [CGVector] = []
     private var sum: CVPixelBuffer?, spare: CVPixelBuffer?
     private(set) var taken = 0, tried = 0
     var isDone: Bool { taken >= Self.count || tried >= Self.count + 4 }
 
-    init(_ pixels: CVPixelBuffer, _ room: Darkroom) {
-        first = pixels
+    init(_ pixels: CVPixelBuffer, _ room: Darkroom, gain: Float) {
         self.room = room
+        self.gain = max(2, gain)
         let width = CVPixelBufferGetWidth(pixels), height = CVPixelBufferGetHeight(pixels)
+        small = min(960, width / 2)
+        part = CGFloat(small) / CGFloat(width)
+        first = room.small(pixels, self.gain, width: small)
         sum = Darkroom.buffer(width, height, kCVPixelFormatType_64RGBAHalf)
         spare = Darkroom.buffer(width, height, kCVPixelFormatType_64RGBAHalf)
         guard let sum else { return }
@@ -132,14 +138,15 @@ final class NightStack {
 
     func add(_ pixels: CVPixelBuffer) {
         tried += 1
-        guard let sum, let spare else { return }
+        guard let sum, let spare, let first, let next = room.small(pixels, gain, width: small), let old = image else { return }
         // The head never stands quite still: first find out how far the picture has moved.
-        let request = VNTranslationalImageRegistrationRequest(targetedCVPixelBuffer: pixels)
+        let request = VNTranslationalImageRegistrationRequest(targetedCVPixelBuffer: next)
         try? VNImageRequestHandler(cvPixelBuffer: first, options: [:]).perform([request])
-        guard let way = (request.results?.first as? VNImageTranslationAlignmentObservation)?.alignmentTransform else { return }
-        let most = CGFloat(CVPixelBufferGetWidth(first)) * 0.06
-        guard abs(way.tx) < most, abs(way.ty) < most else { return }
-        let old = image!, moved = CIImage(cvPixelBuffer: pixels).transformed(by: way).composited(over: old).cropped(to: old.extent)
+        guard let found = (request.results?.first as? VNImageTranslationAlignmentObservation)?.alignmentTransform else { return }
+        let way = CGVector(dx: found.tx / part, dy: found.ty / part), most = CGFloat(small) / part * 0.06
+        ways.append(way)
+        guard abs(way.dx) < most, abs(way.dy) < most else { return }
+        let moved = CIImage(cvPixelBuffer: pixels).transformed(by: CGAffineTransform(translationX: way.dx, y: way.dy)).composited(over: old).cropped(to: old.extent)
         taken += 1
         let both = old.applyingFilter("CIDissolveTransition", parameters: ["inputTargetImage": moved, "inputTime": 1 / Double(taken)])
         room.draw(both.cropped(to: old.extent), into: spare, Darkroom.linear)
