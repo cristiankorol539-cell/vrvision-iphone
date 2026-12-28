@@ -76,24 +76,30 @@ final class Caster {
                                                          frameProperties: how, infoFlagsOut: nil) { [weak self] status, _, sample in
                 guard let self else { return }
                 self.done()
-                if status == noErr, let sample { self.deliver(sample, time) } else { self.needWhole() }
+                if status == noErr, let sample { self.deliver(sample, time); return }
+                if key || status != noErr { self.needWhole() } // a picture merely left out breaks nothing
+                if status != noErr { self.queue.async { if self.session === session { self.close() } } }
             }
             if status != noErr { // it breaks when the app was in the background: a new one next time
-                VTCompressionSessionInvalidate(session)
-                self.session = nil
+                close()
                 needWhole()
-                done()
             }
         }
     }
 
     func stop() {
-        queue.async { [self] in
-            if let session { VTCompressionSessionInvalidate(session) }
-            session = nil
-            described = ""
-        }
+        queue.async { [self] in close() }
         needWhole()
+    }
+
+    /// On the queue. Pictures still inside may never be reported: they must not count as busy for ever.
+    private func close() {
+        if let session { VTCompressionSessionInvalidate(session) }
+        session = nil
+        described = ""
+        lock.lock()
+        busy = 0
+        lock.unlock()
     }
 
     private func done() { lock.lock(); busy = max(0, busy - 1); lock.unlock() }

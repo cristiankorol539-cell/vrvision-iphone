@@ -50,6 +50,7 @@ final class Room: NSObject, ARSessionDelegate {
     private var way: ARWorldTrackingConfiguration?
     private var inDark = false, helped = false
     private var failures = 0
+    private var over = false // you have left: nothing may start the camera again
 
     var state: String { lock.lock(); defer { lock.unlock() }; return text }
     func transform(_ id: UUID) -> simd_float4x4? { lock.lock(); defer { lock.unlock() }; return anchors[id] }
@@ -99,7 +100,7 @@ final class Room: NSObject, ARSessionDelegate {
     }
 
     private func go(_ options: ARSession.RunOptions) {
-        guard let way else { return }
+        guard let way, !over else { return }
         let formats = ARWorldTrackingConfiguration.supportedVideoFormats
         if let usual = formats.first {
             let slow = formats.first { $0.framesPerSecond == 30 && $0.imageResolution == usual.imageResolution && $0.captureDeviceType == usual.captureDeviceType }
@@ -164,7 +165,10 @@ final class Room: NSObject, ARSessionDelegate {
             }
         }
     }
-    func stop() { session.pause() }
+    func stop() {
+        session.pause() // at once: another camera may be waiting for this one
+        queue.async { [self] in over = true; session.pause() }
+    }
 
     // MARK: What ARKit tells
 
@@ -252,11 +256,11 @@ final class Room: NSObject, ARSessionDelegate {
         lock.lock()
         text = error.localizedDescription
         lock.unlock()
-        guard failures < 3 else { return }
         failures += 1
+        let wait: Double = failures > 3 ? 5 : 1 // never give up: the picture would stand still for good
         inDark = false // the usual way always worked
         helped = false
-        queue.asyncAfter(deadline: .now() + 1) { [self] in
+        queue.asyncAfter(deadline: .now() + wait) { [self] in
             if searching == nil { way?.initialWorldMap = nil } // do not look for the old room again
             go([])
         }

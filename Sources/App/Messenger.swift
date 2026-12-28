@@ -17,18 +17,32 @@ final class Messenger: ObservableObject {
     private let file = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0].appendingPathComponent("chat.json")
     private let disk = DispatchQueue(label: "chat.disk", qos: .utility)
     private var listening: Task<Void, Never>?
-    private var unsent: [Message] = [] // to Telegram, while there was no internet
+    private var lane: Task<Void, Never>? // to Telegram one after the other, or they arrive in another order
+    /// For Telegram, and certainly still here. Kept on the phone: the app may be closed before the internet is back.
+    private var unsent: [String] {
+        get { UserDefaults.standard.stringArray(forKey: "botUnsent") ?? [] }
+        set { UserDefaults.standard.set(newValue, forKey: "botUnsent") }
+    }
     private var started = false
 
     private init() {
         book = (try? Data(contentsOf: file)).flatMap { try? JSONDecoder().decode(ChatBook.self, from: $0) } ?? ChatBook()
+        guard !book.friends.isEmpty else { return }
+        let known = Set(book.photos.map(\.name)) // photos that never got into a message, or came twice
+        for name in (try? FileManager.default.contentsOfDirectory(atPath: Album.folder.path)) ?? [] where !known.contains(name) {
+            try? FileManager.default.removeItem(at: Album.folder.appendingPathComponent(name))
+        }
     }
 
     func start() {
         guard !started else { return }
         started = true
         let caller = Caller.shared
-        caller.onText = { [weak self] friend, id, text, t in self?.take(Message(id: id, friend: friend, mine: false, text: text, t: t > 0 ? t : Date().timeIntervalSince1970)) }
+        caller.onText = { [weak self] friend, id, text, t in
+            guard let self else { return }
+            let message = Message(id: id, friend: friend, mine: false, text: text, t: t > 0 ? t : Date().timeIntervalSince1970)
+            self.disk.async { DispatchQueue.main.async { self.take(message) } } // behind the photo that came before it
+        }
         caller.onPhoto = { [weak self] friend, id, data, t in self?.take(data, id, friend, t) }
         caller.onArrived = { [weak self] id in self?.change { $0.arrived(id) } }
         caller.onOnline = { [weak self] friend in self?.book.waiting(friend).forEach { caller.text($0) } } // what was written meanwhile
@@ -103,17 +117,26 @@ final class Messenger: ObservableObject {
     func send(_ text: String, to friend: Friend) {
         let words = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !words.isEmpty else { return }
-        post(Message(id: Inbox.random(), friend: friend.id, mine: true, text: words, t: Date().timeIntervalSince1970, seen: true), friend)
+        for part in TelegramNews.parts(words) { post(Message(id: Inbox.random(), friend: friend.id, mine: true, text: part, t: Date().timeIntervalSince1970, seen: true), friend) }
     }
 
     private func post(_ message: Message, _ friend: Friend) {
         change { $0.add(message) }
-        if friend.telegram == nil { Caller.shared.text(message) } else { Task { await toTelegram(message, friend) } }
+        if friend.telegram == nil { Caller.shared.text(message) } else { unsent.append(message.id); flush() }
+    }
+
+    /// Everything that waits for Telegram. Twice in the lane does no harm: whoever comes first takes it.
+    private func flush() {
+        for id in unsent {
+            let before = lane
+            lane = Task { await before?.value; await toTelegram(id) }
+        }
     }
 
     // MARK: Telegram, over a bot of your own. Its key lies in the phone's keychain.
 
     private static let host = "https://api.telegram.org"
+    private static let web = URLSession(configuration: .ephemeral) // the addresses hold the key: none of them may stay on the disk
     private static var account: [CFString: Any] { [kSecClass: kSecClassGenericPassword, kSecAttrAccount: "telegram-bot"] }
     private static var key: String? {
         get {
@@ -144,7 +167,7 @@ final class Messenger: ObservableObject {
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.httpBody = try JSONSerialization.data(withJSONObject: what)
-        return try await URLSession.shared.data(for: request).0
+        return try await web.data(for: request).0
     }
 
     @MainActor
@@ -160,7 +183,6 @@ final class Messenger: ObservableObject {
             Self.key = key
             bot = name
             UserDefaults.standard.set(name, forKey: "botName")
-            UserDefaults.standard.set(0, forKey: "botOffset")
             listen()
         } catch { botTrouble = error.localizedDescription }
     }
@@ -177,11 +199,12 @@ final class Messenger: ObservableObject {
         listening?.cancel()
         guard bot != nil, let key = Self.key else { return }
         listening = Task { [weak self] in
-            var pause = 1.0
+            // It starts from whatever Telegram still has: after a quiet week the numbers begin anew, maybe lower.
+            // What comes twice is known by its number.
+            var pause = 1.0, offset = 0, wait = 0
             while !Task.isCancelled {
                 do {
-                    let offset = UserDefaults.standard.integer(forKey: "botOffset")
-                    let data = try await Self.ask(key, "getUpdates", ["timeout": 25, "offset": offset, "allowed_updates": ["message"]], wait: 40)
+                    let data = try await Self.ask(key, "getUpdates", ["timeout": wait, "offset": offset, "allowed_updates": ["message"]], wait: 40)
                     guard let news = TelegramNews.read(data) else {
                         await MainActor.run { [weak self] in self?.botTrouble = TelegramNews.trouble(data) }
                         pause = min(60, pause * 2)
@@ -189,9 +212,12 @@ final class Messenger: ObservableObject {
                         continue
                     }
                     pause = 1
+                    wait = 25
+                    if let last = news.last { offset = last.update + 1 }
                     await MainActor.run { [weak self] in self?.take(news) }
                 } catch {
                     if Task.isCancelled { return }
+                    wait = 0 // the first answer comes at once, and what waits here can go
                     pause = min(60, pause * 2) // no internet
                     try? await Task.sleep(nanoseconds: UInt64(pause * 1e9))
                 }
@@ -201,15 +227,8 @@ final class Messenger: ObservableObject {
 
     private func take(_ news: [TelegramNews.One]) {
         if botTrouble != nil { botTrouble = nil }
-        let again = unsent // the internet is back
-        unsent = []
-        if !again.isEmpty {
-            Task { @MainActor [weak self] in
-                for message in again { if let self, let friend = self.book.friend(message.friend) { await self.toTelegram(message, friend) } }
-            }
-        }
+        flush() // the internet is back
         for one in news {
-            UserDefaults.standard.set(one.update + 1, forKey: "botOffset")
             let id = "tg\(one.chat)"
             if one.code == Self.code, one.chat != 0 {
                 change { $0.add(Friend(id: id, name: one.name, telegram: one.chat)) }
@@ -224,7 +243,7 @@ final class Messenger: ObservableObject {
     /// The words are there already, the photo follows.
     private func fetch(_ photo: String, _ id: String, _ friend: String) async {
         guard let key = Self.key, let answer = try? await Self.ask(key, "getFile", ["file_id": photo]), let path = TelegramNews.path(answer),
-              let url = URL(string: "\(Self.host)/file/bot\(key)/\(path)"), let data = try? await URLSession.shared.data(from: url).0, let picture = Album.keep(data) else { return }
+              let url = URL(string: "\(Self.host)/file/bot\(key)/\(path)"), let data = try? await Self.web.data(from: url).0, let picture = Album.keep(data) else { return }
         await MainActor.run { self.change { $0.attach(picture, id, friend) } }
     }
 
@@ -239,21 +258,29 @@ final class Messenger: ObservableObject {
         var body = Data(head.joined(separator: line).utf8)
         body.append(photo)
         body.append(Data("\(line)--\(edge)--\(line)".utf8))
-        return try await URLSession.shared.upload(for: request, from: body).0
+        return try await web.upload(for: request, from: body).0
     }
 
     @MainActor
-    private func toTelegram(_ message: Message, _ friend: Friend) async {
-        guard let key = Self.key, let chat = friend.telegram else { botTrouble = "Бот отключён"; return }
+    private func toTelegram(_ id: String) async {
+        guard unsent.contains(id) else { return }
+        guard let message = book.messages.first(where: { $0.id == id }), let chat = book.friend(message.friend)?.telegram else { unsent.removeAll { $0 == id }; return }
+        guard let key = Self.key else { botTrouble = "Бот отключён"; return }
+        unsent.removeAll { $0 == id } // from now on it may have left the phone
         do {
             let data: Data
             if let photo = message.photo { data = try await Self.send(key, Data(contentsOf: Album.file(photo)), chat) }
             else { data = try await Self.ask(key, "sendMessage", ["chat_id": chat, "text": message.text]) }
             if let trouble = TelegramNews.trouble(data) { botTrouble = trouble } else { change { $0.arrived(message.id) } }
+            if let seconds = TelegramNews.pause(data) {
+                unsent.append(id)
+                try? await Task.sleep(nanoseconds: UInt64(max(1, seconds) * 1e9))
+                await toTelegram(id)
+            }
         } catch {
             // Only what has certainly not left the phone is sent once more: nobody should get it twice.
             let never: [URLError.Code] = [.notConnectedToInternet, .cannotFindHost, .cannotConnectToHost, .dnsLookupFailed, .dataNotAllowed, .internationalRoamingOff]
-            if let code = (error as? URLError)?.code, never.contains(code) { unsent.append(message) }
+            if let code = (error as? URLError)?.code, never.contains(code) { unsent.append(id) }
             botTrouble = error.localizedDescription
         }
     }

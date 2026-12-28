@@ -51,6 +51,11 @@ final class HandFinder {
         }
         let piece = holding && turn % 3 == 0 ? Self.pieces[0] : follow ?? Self.pieces[turn % Self.pieces.count]
         var hands = yours(shapes(in: pixels, piece: piece))
+        // In the whole picture a hand is small. The one that holds the window is missing: look where it was.
+        if holding, let follow, let last, piece == Self.pieces[0], !hands.contains(where: { length($0.indexBase - last) < 0.2 }) {
+            let again = yours(shapes(in: pixels, piece: follow))
+            for one in again.reversed() where !hands.contains(where: { length($0.indexBase - one.indexBase) < 0.1 }) { hands.insert(one, at: 0) }
+        }
         // Lost it: it cannot be far, so look at once at the part where hands usually are.
         if hands.isEmpty, follow != nil { hands = yours(shapes(in: pixels, piece: Self.pieces[2])) }
         let best = hands.first { $0.points(already: pointing, eased: eased) } ?? hands.first

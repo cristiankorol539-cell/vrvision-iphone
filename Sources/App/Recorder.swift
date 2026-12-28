@@ -25,6 +25,15 @@ final class Recorder {
     private var stack: NightStack?
     private var film: Film?
 
+    /// A film that broke off together with the app would lie on the disk for ever. Once in every start of the app.
+    private static let swept: Void = {
+        let folder = FileManager.default.temporaryDirectory
+        let files = (try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)) ?? []
+        for file in files where file.pathExtension == "mp4" { try? FileManager.default.removeItem(at: file) }
+    }()
+
+    init() { queue.async { _ = Self.swept } }
+
     static var allowed: Bool { PHPhotoLibrary.authorizationStatus(for: .addOnly) == .authorized }
 
     /// Ask before the phone goes into the goggles: there nobody can press the answer.
@@ -123,6 +132,7 @@ final class Recorder {
         }
         guard let film else { stopNow(); done(false); return }
         if film.broken { stopNow(); finish(); return } // the disk is full: say it now, not when the film is over
+        film.quiet(time) // before the question: a film that waits for lost sound is never ready
         guard film.isReady else { return }
         var picture = pixels
         if gain > 1.15, let pool = film.pool {
@@ -146,13 +156,23 @@ final class Recorder {
     private func finish() {
         guard let film else { done(false); return }
         self.film = nil
+        // A call sends the app to sleep within seconds: ask for the time to finish the film.
+        let over = DispatchSemaphore(value: 0)
+        ProcessInfo.processInfo.performExpiringActivity(withReason: "film") { expired in
+            guard !expired else { over.signal(); return }
+            _ = over.wait(timeout: .now() + 25)
+        }
         film.finish { file in
-            guard let file else { self.done(false); return }
+            guard let file else { over.signal(); self.done(false); return }
             PHPhotoLibrary.shared().performChanges({
                 let how = PHAssetResourceCreationOptions()
                 how.shouldMoveFile = true
                 PHAssetCreationRequest.forAsset().addResource(with: .video, fileURL: file, options: how)
-            }, completionHandler: { saved, _ in self.done(saved) })
+            }, completionHandler: { saved, _ in
+                try? FileManager.default.removeItem(at: file) // still there when Photos did not take it
+                over.signal()
+                self.done(saved)
+            })
         }
     }
     private func done(_ saved: Bool) { DispatchQueue.main.async { self.onDone?(saved) } }

@@ -190,7 +190,7 @@ final class Cameras: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, AVC
     /// A phone under pressure switches its camera off. Fewer pictures in time, and it need not.
     private func watchPressure() {
         pressure = picture?.observe(\.systemPressureState, options: [.initial, .new]) { [weak self] device, _ in
-            let level = device.systemPressureState.level, now = level == .serious || level == .critical
+            let level = device.systemPressureState.level, now = level == .serious || level == .critical || level == .shutdown
             self?.control.async {
                 guard let self, now != self.hot, let picture = self.picture, let running = self.running, (try? picture.lockForConfiguration()) != nil else { return }
                 self.hot = now

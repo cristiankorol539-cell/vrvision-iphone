@@ -75,6 +75,8 @@ final class Web: NSObject, WKNavigationDelegate, WKUIDelegate {
     private(set) var site = Site(rawValue: UserDefaults.standard.integer(forKey: "site")) ?? .youtube
     private var left: [Site: URL] = [:] // where you were
     private var diedAt = -Double.infinity
+    private var trips = 0
+    private var popup: WKWebView? // a login with another provider, only on the phone's own screen
     /// touched: the finger has just chosen it.
     var onField: ((_ field: Field?, _ touched: Bool) -> Void)?
 
@@ -119,6 +121,11 @@ final class Web: NSObject, WKNavigationDelegate, WKUIDelegate {
 
     /// Whether you are signed in, as far as it can be seen from outside.
     func signedIn(_ then: @escaping (Set<Site>) -> Void) {
+        count(then)
+        askTelegram { [weak self] in self?.count(then) }
+    }
+
+    private func count(_ then: @escaping (Set<Site>) -> Void) {
         view.configuration.websiteDataStore.httpCookieStore.getAllCookies { cookies in
             let now = Date()
             var found = Set(Site.allCases.filter { site in
@@ -130,10 +137,28 @@ final class Web: NSObject, WKNavigationDelegate, WKUIDelegate {
         }
     }
 
-    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
-        guard webView.url?.host == "web.telegram.org" else { return }
-        webView.evaluateJavaScript("!!(localStorage.user_auth || localStorage.account1 && JSON.parse(localStorage.account1).userId)") { answer, _ in
-            if let there = answer as? Bool { UserDefaults.standard.set(there, forKey: "inTelegram") }
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) { askTelegram {} }
+
+    /// Signing in there loads no new page, so it is asked at other moments too.
+    private func askTelegram(_ then: @escaping () -> Void) {
+        guard view.url?.host == "web.telegram.org" else { return }
+        view.evaluateJavaScript("!!(localStorage.user_auth || localStorage.account1 && JSON.parse(localStorage.account1).userId)") { answer, _ in
+            guard let there = answer as? Bool else { return }
+            UserDefaults.standard.set(there, forKey: "inTelegram")
+            then()
+        }
+    }
+
+    func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) { trips += 1 }
+
+    /// No network for a moment: the window would stay empty.
+    func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+        let offline: Set<URLError.Code> = [.notConnectedToInternet, .networkConnectionLost, .timedOut, .cannotFindHost, .cannotConnectToHost, .dnsLookupFailed]
+        guard webView === view, let lost = error as? URLError, offline.contains(lost.code), let url = lost.failingURL else { return }
+        let mine = trips
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in
+            guard let self, self.trips == mine, !self.view.isLoading else { return }
+            self.view.load(URLRequest(url: url))
         }
     }
 
@@ -157,6 +182,8 @@ final class Web: NSObject, WKNavigationDelegate, WKUIDelegate {
 
     func go(_ wanted: Site) {
         guard wanted != site else { wake(); return }
+        closePopup()
+        askTelegram {}
         if let now = view.url, now.host?.hasSuffix(site.host) == true { left[site] = now }
         site = wanted
         UserDefaults.standard.set(wanted.rawValue, forKey: "site")
@@ -165,7 +192,16 @@ final class Web: NSObject, WKNavigationDelegate, WKUIDelegate {
     }
 
     /// Also a film that would only begin after this moment.
-    func pause() { view.setAllMediaPlaybackSuspended(true, completionHandler: nil) }
+    func pause() {
+        closePopup()
+        askTelegram {}
+        view.setAllMediaPlaybackSuspended(true, completionHandler: nil)
+    }
+
+    private func closePopup() {
+        popup?.removeFromSuperview()
+        popup = nil
+    }
 
     // MARK: By voice
 
@@ -205,6 +241,10 @@ final class Web: NSObject, WKNavigationDelegate, WKUIDelegate {
 
     func run(_ action: WebAction) {
         let middle = Vec2(0.5, 0.5)
+        if popup != nil {
+            closePopup()
+            if case .back = action { return }
+        }
         switch action {
         case .play: script("(function(){var v=\(PageScript.film); if(v){ if(v.paused){v.muted=false; v.play()} else v.pause() }})()")
         case .back10: script("(function(){var v=\(PageScript.film); if(v) v.currentTime-=10})()")
@@ -271,9 +311,23 @@ final class Web: NSObject, WKNavigationDelegate, WKUIDelegate {
     /// Links that want a new window open in the same one.
     func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration,
                  for navigationAction: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? {
-        if ["http", "https"].contains(navigationAction.request.url?.scheme ?? "") { webView.load(navigationAction.request) }
+        let page = ["http", "https"].contains(navigationAction.request.url?.scheme ?? "")
+        // "Sign in with Google" and the like: that window must be able to tell the page behind it who you are.
+        if !view.inGoggles, webView === view, let holder = view.superview, windowFeatures.width != nil || !page {
+            closePopup()
+            let window = WKWebView(frame: view.frame, configuration: configuration)
+            window.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+            window.navigationDelegate = self
+            window.uiDelegate = self
+            holder.addSubview(window)
+            popup = window
+            return window
+        }
+        if page { webView.load(navigationAction.request) }
         return nil
     }
+
+    func webViewDidClose(_ webView: WKWebView) { if webView === popup { closePopup() } }
 
     /// Pages like to call their own app: stay here.
     func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction) async -> WKNavigationActionPolicy {
@@ -292,9 +346,10 @@ final class Web: NSObject, WKNavigationDelegate, WKUIDelegate {
 
     /// The page's own process has died: a black window would stay.
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        guard webView === view else { closePopup(); return }
         let now = CACurrentMediaTime(), again = now - diedAt < 20
         diedAt = now
-        if again { webView.load(URLRequest(url: site.home)) } else { webView.reload() }
+        if again || webView.url == nil { webView.load(URLRequest(url: site.home)) } else { webView.reload() }
     }
 }
 

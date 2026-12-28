@@ -106,17 +106,18 @@ final class Caller: NSObject, WKScriptMessageHandler, WKNavigationDelegate, WKUI
         run("vr.see(\(what != .nothing))")
         onChange?()
     }
+    private let line = DispatchQueue(label: "call.messages", qos: .userInitiated) // one after the other: a photo takes longer than words
     func text(_ message: Message) {
+        guard loaded else { return }
         if let photo = message.photo {
-            guard loaded else { return }
-            DispatchQueue.global(qos: .userInitiated).async {
+            line.async {
                 guard let data = try? Data(contentsOf: Album.file(photo)).base64EncodedString() else { return }
                 let who = Self.json([message.friend, message.id, data])
                 DispatchQueue.main.async { self.run("vr.photo(... \(who), \(Int(message.t * 1000)))") }
             }
             return
         }
-        run("vr.text(\(Self.json([message.friend, message.id, message.text])).concat(\(Int(message.t * 1000))))", spread: true)
+        line.async { DispatchQueue.main.async { self.run("vr.text(\(Self.json([message.friend, message.id, message.text])).concat(\(Int(message.t * 1000))))", spread: true) } }
     }
 
     /// One packed picture of what you see.
@@ -219,6 +220,8 @@ final class Caller: NSObject, WKScriptMessageHandler, WKNavigationDelegate, WKUI
         talk = .no
         partner = nil
         show = .nothing
+        muted = false // the new page knows nothing of it
+        broken = false
         tries += 1
         onChange?()
         DispatchQueue.main.asyncAfter(deadline: .now() + min(60, 2 * Double(tries * tries))) { [weak self] in

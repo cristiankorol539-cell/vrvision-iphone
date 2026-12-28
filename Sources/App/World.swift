@@ -57,7 +57,8 @@ final class World {
     private let room = Room()
     private var latestPose: (time: Double, pose: Pose)?
     private var here = Vec3(repeating: 0) // the head, when the finger was seen
-    private var held: (kind: Kind, grab: Grab, hands: Int, seen: Double, docked: Bool, all: Double, past: [(t: Double, goal: Quad, docked: Bool)])?
+    private var held: (kind: Kind, grab: Grab, hands: Int, seen: Double, docked: Bool, all: Double, past: [(t: Double, goal: Quad, docked: Bool)], at: Vec3)?
+    private var openHands: [Vec3] = [] // where the hands are that are not closed
     private var openAt = -Double.infinity
     private var closedTimes = 0, looseTimes = 0
     private var tips: (goal: [Vec3], shown: [Vec3], t: Double) = ([], [], 0) // thumb and index finger, in the room
@@ -171,9 +172,14 @@ final class World {
     // Friends
     private let caller = Caller.shared
     private let messenger = Messenger.shared
-    private var chatWith: String? // whose messages are shown, and who gets called
+    private var chatWith: String? { // whose messages are shown, and who gets called
+        didSet { if chatWith != oldValue { older = 0; if oldValue != nil { draft = "" } } } // it was meant for somebody else
+    }
     private var older = 0         // so many messages back
-    private var draft = "", toChat = false // the keyboard writes a message, not into a page
+    private var toChat = false // the keyboard writes a message, not into a page
+    private var draft = "" {
+        didSet { if chatWith == nil, !draft.isEmpty { chatWith = friend?.id } } // it stays with him, even if somebody else writes meanwhile
+    }
     private var dictates = false, raw = "" // the next sentence is a message; the sentence as the phone wrote it
     private var bubbles: [String: CGSize] = [:]
     private var talk = Caller.Talk.no
@@ -256,7 +262,7 @@ final class World {
             }
             room.onDepth = { [weak self] in self?.take($0) }
             room.onBack = { [weak self] kept in DispatchQueue.main.async { self?.bringBack(kept) } }
-            room.onNew = { [weak self] in DispatchQueue.main.async { self?.gather() } }
+            room.onNew = { [weak self] in DispatchQueue.main.async { self?.easel = nil; self?.gather() } } // the old place of the drawing is gone, too
             room.start(depth: settings.choice != .off)
             return
         }
@@ -412,7 +418,7 @@ final class World {
             return Grip(direction: head.turn.act(normalize(ray)), distance: near, firm: hand.closed)
         }
         let fingers = (found?.hands ?? []).flatMap(\.tips).map { head.turn.act(normalize(frame.lens.ray($0))) }
-        let open = (found?.hands ?? []).contains { !$0.closed }
+        let opened: [Vec3] = (found?.hands ?? []).filter { !$0.closed }.map { head.turn.act(normalize(frame.lens.ray($0.place))) }
         let took = CACurrentMediaTime() - from
         lock.lock()
         handBusy = false
@@ -420,8 +426,9 @@ final class World {
         lock.unlock()
         DispatchQueue.main.async {
             self.strangers = others
+            self.openHands = opened
             if !fingers.isEmpty { self.tips.goal = fingers; self.tips.t = CACurrentMediaTime() }
-            self.handle(frame.time, tip: tip, points: points, distance: distance, grips: grips, open: open, head: head, took: took)
+            self.handle(frame.time, tip: tip, points: points, distance: distance, grips: grips, open: !opened.isEmpty, head: head, took: took)
         }
     }
 
@@ -519,8 +526,9 @@ final class World {
     /// A flick over a page scrolls it.
     private func flick(_ direction: Vec3, _ head: Pose, _ t: Double, onPage: Bool) {
         // Hands move quickly while you write, too.
-        guard !isOpen(.keyboard), let pane = panes.first(where: { $0.kind.isPage }) else { return }
-        guard !isOpen(.call) || panes.first(where: { $0.kind == .call })?.quad.moved(by: -here).hit(direction) == nil else { return }
+        // A swipe that nobody goes on with would keep every button from being pressed.
+        guard !isOpen(.keyboard), let pane = panes.first(where: { $0.kind.isPage }) else { swipe = Swipe(); return }
+        guard !isOpen(.call) || panes.first(where: { $0.kind == .call })?.quad.moved(by: -here).hit(direction) == nil else { swipe = Swipe(); return }
         let right = normalize(pane.quad.right), up = -normalize(pane.quad.down), seen = head.turn.inverse.act(direction)
         let place = Vec2(dot(direction, right), dot(direction, up)), view = Vec2(seen.x, seen.y) / max(0.2, -seen.z)
         guard let way = swipe.update(t, place: place, view: view, onPage: onPage) else { return }
@@ -538,12 +546,16 @@ final class World {
 
     // MARK: Drawing in the air
 
+    /// The hand that was here has opened. The other one may be open all the time.
+    private func opened(near place: Vec3) -> Bool { openHands.isEmpty || openHands.contains { length($0 - place) < 0.4 } }
+
     /// While the paint box is open, closed fingers are the pen (or the hand, or the rubber). True while they are busy with it.
     private func paint(_ all: [Grip], _ open: Bool, _ t: Double) -> Bool {
         guard isOpen(.paint), held == nil else { if pen != nil { putDown(opened: false) }; return false }
         if var now = pen {
             guard let grip = all.min(by: { length($0.direction - now.direction) < length($1.direction - now.direction) }), length(grip.direction - now.direction) < 0.5 else {
-                if t - now.seen > (open ? 0.06 : 0.3) { putDown(opened: open); openAt = t }
+                let gone: Bool = open && opened(near: now.direction)
+                if t - now.seen > (gone ? 0.06 : 0.3) { putDown(opened: gone); openAt = t }
                 return true
             }
             let dt = Float(min(0.1, max(0.004, t - now.at)))
@@ -694,7 +706,9 @@ final class World {
     }
 
     private var nearFirst: [Int] {
-        panes.indices.filter { panes[$0].kind != .voice }.sorted { length(panes[$0].quad.centre - here) < length(panes[$1].quad.centre - here) }
+        let head = pose(at: CACurrentMediaTime()) // what a wall hides must not be pressed or taken through it
+        let seen = panes.indices.filter { panes[$0].kind != .voice && !hidden(panes[$0].quad, head) }
+        return seen.sorted { length(panes[$0].quad.centre - here) < length(panes[$1].quad.centre - here) }
     }
 
     /// Pointing at nothing for a moment brings the menu, wherever you are. Returns how far the ring is.
@@ -714,21 +728,30 @@ final class World {
 
     /// A closed hand takes the window, like a tablet; at a wall it sticks to it. True while a hand holds one.
     private func hold(_ all: [Grip], _ open: Bool, _ t: Double) -> Bool {
-        let grips = held == nil ? all.filter(\.firm) : all
+        var grips = held == nil ? all.filter(\.firm) : all
+        // Only the other hand is seen: the window must not leap over to it.
+        if let h = held, h.hands == 1, grips.count == 1, length(grips[0].direction - h.at) > 0.5 { grips = [] }
         if open { openAt = t }
         looseTimes = all.isEmpty ? 0 : looseTimes + 1
         closedTimes = grips.isEmpty ? 0 : closedTimes + 1
         if var h = held, let index = panes.firstIndex(where: { $0.kind == h.kind }) {
             if grips.isEmpty {
-                if t - h.seen > (open ? 0.12 : 0.5) {
+                let gone: Bool = open && opened(near: h.at)
+                if t - h.seen > (gone ? 0.12 : 0.5) {
                     // The opening fingers pull the window along: back to where it was just before.
-                    if open, let calm = h.past.last(where: { h.seen - $0.t >= 0.1 }), calm.docked == h.docked,
+                    if gone, let calm = h.past.last(where: { h.seen - $0.t >= 0.1 }), calm.docked == h.docked,
                        length(normalize(calm.goal.centre - here) - normalize(panes[index].goal.centre - here)) < 0.05 { panes[index].goal = calm.goal }
                     letGo(index, h.docked)
                 }
                 return true
             }
             h.seen = t
+            h.at = grips[0].direction
+            if panes[index].anchor != nil { // it was put elsewhere meanwhile, by a word or a call: go on from there
+                loosen(index)
+                h.grab = Grab(grips, window: panes[index].goal.moved(by: -here))
+                h.hands = grips.count
+            }
             // The second hand is often not seen for a moment: wait for it, or the size would jump.
             if grips.count >= h.hands { h.all = t } else if t - h.all < 0.2 { held = h; return true }
             if grips.count != h.hands {
@@ -754,7 +777,7 @@ final class World {
             aim = Pointer(direction: grips[0].direction, progress: 0, points: true)
             return true
         }
-        held = nil
+        if held != nil { letGoOfAll() } // its window is closed
         // At a dot nearly closed fingers are enough, wherever they come from. Elsewhere the hand must have been open just before.
         let atDot = looseTimes >= 3 ? all.first { handleAt($0.direction) != nil } : nil
         let first = atDot.map { [$0] } ?? grips
@@ -762,9 +785,10 @@ final class World {
               let index = (atDot == nil ? nil : handleAt(grip.direction)) ?? nearFirst.first(where: { panes[$0].quad.moved(by: -here).scaled(1.15).hit(grip.direction) != nil }) else { return false }
         loosen(index)
         panes[index].goal = panes[index].quad // from where you see it
+        if let m = moving, m.kind != panes[index].kind, let other = panes.firstIndex(where: { $0.kind == m.kind }) { settle(other) }
         moving = nil
         lookAt = 0
-        held = (panes[index].kind, Grab(first, window: panes[index].quad.moved(by: -here)), first.count, t, false, t, [])
+        held = (panes[index].kind, Grab(first, window: panes[index].quad.moved(by: -here)), first.count, t, false, t, [], grip.direction)
         lock.lock()
         holding = true
         lock.unlock()
@@ -836,6 +860,7 @@ final class World {
         lock.lock()
         holding = false
         lock.unlock()
+        for index in panes.indices { settle(index) } // or the room would forget the one that was in the hand
     }
 
     private func letGo(_ index: Int, _ docked: Bool) {
@@ -852,6 +877,7 @@ final class World {
     // MARK: Places in the room
 
     private func put(_ index: Int, _ quad: Quad, locked: Bool = false) {
+        if moving?.kind == panes[index].kind { moving = nil }
         loosen(index)
         panes[index].goal = quad
         panes[index].locked = locked
@@ -1077,13 +1103,14 @@ final class World {
             inCall = calling
             if calling {
                 voice.stop()
+                ear.sleep() // half a sentence from before the call is no order after it
                 voice.call()
                 tell(caller.show == .nothing ? "На связи. Твою комнату друг не видит" : "На связи", 4)
             } else if listens, Voice.allowed { voice.start() } else { Voice.onlySound() }
         }
         if voice.runs {
             voice.check(now)
-            if let event = ear.wait(now) {
+            if let event = ear.wait(now, writing: dictates) {
                 voice.renew()
                 answer(event, now)
             } else if ear.isLong, !ear.attentive(now) { // a film, or people talking: forget it

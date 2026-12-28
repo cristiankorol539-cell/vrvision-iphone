@@ -38,6 +38,7 @@ final class Voice: NSObject, AVSpeechSynthesizerDelegate {
     private var deaf = false                    // she speaks herself
     private var beginning = false
     private var soundAt = 0.0, loudAt = 0.0, notBefore = 0.0
+    private var newsAt = 0.0                    // the last word, or the beginning of this round
     private var quiet: Float = -50, loudest: Float = -90
     private var text = "выключена"
 
@@ -110,7 +111,7 @@ final class Voice: NSObject, AVSpeechSynthesizerDelegate {
     /// Called for every picture: after a phone call or with other headphones the microphone starts anew.
     func check(_ now: Double) {
         guard runs else { return }
-        if saying != nil, now > sayingUntil { spoken() }
+        if saying != nil, now > sayingUntil + (speaker.isSpeaking ? 20 : 0) { spoken() } // numbers and links take long
         lock.lock()
         let silent = now - soundAt > 4
         lock.unlock()
@@ -244,7 +245,8 @@ final class Voice: NSObject, AVSpeechSynthesizerDelegate {
         var frames = latest.reduce(0) { $0 + Int($1.frameLength) }
         while frames > Int(long), latest.count > 1 { frames -= Int(latest.removeFirst().frameLength) }
         if let request {
-            if now - loudAt < 2.5 { request.append(sound) }
+            // Sound all the time and not one word: perhaps the recogniser has fallen silent, so begin anew.
+            if now - loudAt < 2.5, now - newsAt < 40 { request.append(sound) }
             else { request.endAudio(); self.request = nil }
         } else if now - loudAt < 0.1, !beginning, now > notBefore {
             beginning = true
@@ -321,7 +323,14 @@ final class Voice: NSObject, AVSpeechSynthesizerDelegate {
     }
 
     private func begin() {
-        guard engine != nil, prepare(), let recogniser, recogniser.isAvailable else { wait(3); return }
+        guard engine != nil, prepare(), let recogniser else { wait(3); return }
+        guard recogniser.isAvailable else {
+            failures += 1
+            if failures == 4 { news("распознавание речи недоступно") } else { note("распознавание речи недоступно") }
+            if failures % 5 == 0 { self.recogniser = nil } // a new one needs a moment too: not every time
+            wait(3)
+            return
+        }
         let made = SFSpeechAudioBufferRecognitionRequest()
         made.requiresOnDeviceRecognition = true
         made.shouldReportPartialResults = true
@@ -333,6 +342,7 @@ final class Voice: NSObject, AVSpeechSynthesizerDelegate {
         let mine = round
         latest.forEach { made.append($0) }
         request = made
+        newsAt = CACurrentMediaTime()
         beginning = false
         lock.unlock()
         task?.cancel()
@@ -346,6 +356,9 @@ final class Voice: NSObject, AVSpeechSynthesizerDelegate {
         guard isCurrent(mine) else { return }
         if let words = result?.bestTranscription.formattedString, !words.isEmpty {
             failures = 0
+            lock.lock()
+            newsAt = CACurrentMediaTime()
+            lock.unlock()
             note("слушает")
             DispatchQueue.main.async { if self.isCurrent(mine) { self.onWords?(words) } }
         }
@@ -361,6 +374,7 @@ final class Voice: NSObject, AVSpeechSynthesizerDelegate {
         } else if [203, 1110].contains(error.code) { wait(0.2) // no words in that sound
         } else {
             failures += 1
+            if failures % 5 == 0 { recogniser = nil } // it does not recover by itself: take a new one
             note("\(error.localizedDescription) (\(error.domain) \(error.code))")
             wait(min(5, 0.4 * Double(failures)))
         }
