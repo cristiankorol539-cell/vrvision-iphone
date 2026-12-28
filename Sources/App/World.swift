@@ -63,6 +63,7 @@ final class World {
     private let handQueue = DispatchQueue(label: "hands", qos: .userInitiated)
     private let wallQueue = DispatchQueue(label: "wall", qos: .utility)
     private let recorder = Recorder()
+    private let darkroom = Darkroom() // only for the hand
 
     // Written by the camera threads.
     private let lock = NSLock()
@@ -72,6 +73,7 @@ final class World {
     private var handBusy = false
     private var handSeen = 0.0, handLooked = 0.0 // without a hand there is no need to look at every picture
     private var wallAt = 0.0
+    private var levels: [Float] = [], levelsAt = 0.0, lighter: Float = 1
     private var lidarRuns = false
     private var holding = false
 
@@ -107,6 +109,11 @@ final class World {
     private var around = 0
     private var aroundFrom = Vec3(repeating: 0)  // where you stood when it began
     private(set) var night: Float = 0, dusk: Float = 0
+
+    private var lowLight = LowLight()
+    private var nightMode = LowLight.Mode(rawValue: UserDefaults.standard.integer(forKey: "night")) ?? .auto
+    private(set) var shapes: Float = 0 // how much of the LiDAR's shapes, where the camera sees nothing
+    var gain: Float { lowLight.gain }
 
     private var gallery = Gallery()
     private var kick = Kick()
@@ -151,6 +158,7 @@ final class World {
             if !saved, self.filmFrom != nil { self.recorder.stop(); self.filmFrom = nil }
             self.lookAt = 0
         }
+        nightCamera()
         if inRoom {
             room.onFrame = { [weak self] frame, pose in
                 guard let self else { return }
@@ -213,9 +221,38 @@ final class World {
         let free = !handBusy && (frame.time - handSeen < 3 || frame.time - handLooked > 0.06)
         if free { handLooked = frame.time }
         if free { handBusy = true }
+        let measure = frame.time - levelsAt > 0.2
+        if measure { levelsAt = frame.time }
         lock.unlock()
+        if measure {
+            let found = Self.light(frame.pixels)
+            lock.lock()
+            levels = found
+            lock.unlock()
+        }
         if free { handQueue.async { self.look(at: frame) } }
         recorder.take(frame)
+    }
+
+    /// How light it is, at a thousand places of the picture.
+    private static func light(_ pixels: CVPixelBuffer) -> [Float] {
+        CVPixelBufferLockBaseAddress(pixels, .readOnly)
+        defer { CVPixelBufferUnlockBaseAddress(pixels, .readOnly) }
+        let parts = CVPixelBufferGetPlaneCount(pixels) == 2
+        guard let base = parts ? CVPixelBufferGetBaseAddressOfPlane(pixels, 0) : CVPixelBufferGetBaseAddress(pixels) else { return [] }
+        let width = CVPixelBufferGetWidth(pixels), height = CVPixelBufferGetHeight(pixels)
+        let rowBytes = parts ? CVPixelBufferGetBytesPerRowOfPlane(pixels, 0) : CVPixelBufferGetBytesPerRow(pixels)
+        var found: [Float] = []
+        for y in stride(from: height / 60, to: height, by: max(1, height / 30)) {
+            let row = (base + y * rowBytes).assumingMemoryBound(to: UInt8.self)
+            for x in stride(from: width / 80, to: width, by: max(1, width / 40)) { found.append(Float(parts ? row[x] : row[x * 4 + 1]) / 255) }
+        }
+        return found
+    }
+
+    private func nightCamera() {
+        let on = nightMode != .auto
+        if inRoom { room.dark(on) } else { cameras.dark(on) }
     }
 
     private func take(_ depth: DepthFrame) {
@@ -237,9 +274,11 @@ final class World {
         let from = CACurrentMediaTime()
         // Nothing is pressed without staying on a button, so a finger may be recognised generously.
         lock.lock()
-        let busy = holding
+        let busy = holding, light = lighter
         lock.unlock()
         let head = pose(at: frame.time)
+        // In the dark Apple's hand tracking finds more in a lighter picture.
+        let pixels = light > 2 ? darkroom.small(frame.pixels, light) ?? frame.pixels : frame.pixels
         let near = depth.flatMap { abs($0.time - frame.time) < 0.15 ? $0 : nil }
         // The head may have turned between the picture and the depth.
         let turned = near.map { simd_float3x3(pose(at: $0.time).turn.inverse * head.turn) }
@@ -254,7 +293,7 @@ final class World {
             guard let near, let turned, let at = near.lens.project(near.toDepth.rotation * turned * frame.lens.ray(place)) else { return nil }
             return near.map.nearest(at, radius: 1)
         }
-        let found = finder.look(at: frame.pixels, eased: true, holding: busy) { hand, aspect in
+        let found = finder.look(at: pixels, eased: true, holding: busy) { hand, aspect in
             func place(_ p: Vec2) -> Vec2 { Vec2(p.x / aspect, p.y) }
             return Owner.mine(hand, guess: Owner.guess(hand, focal: frame.lens.focal.y), palm: metres(place((hand.middleBase + hand.wrist) / 2)), wrist: metres(place(hand.wrist)))
         }
@@ -652,6 +691,11 @@ final class World {
         case .around:
             around = (around + 1) % (hasLidar ? 3 : 2) // without the depth you would not see your hands
             aroundFrom = pose(at: t).place
+        case .night:
+            let next = (nightMode.rawValue + 1) % (hasLidar ? 3 : 2)
+            nightMode = LowLight.Mode(rawValue: next) ?? .auto
+            UserDefaults.standard.set(next, forKey: "night")
+            nightCamera()
         case .shoot: if plays { gallery.stop(); keepBest() } else { play(t) }
         case .photo: photoAt = photoAt == nil ? t + 3 : nil
         case .film:
@@ -749,6 +793,7 @@ final class World {
             if gallery.update(now, eye: head.place, room: { self.space($0, head) }) { keepBest(); Sounds.finish(); lookAt = 0 }
             else if gallery.targets.count > before { Sounds.target() }
         }
+        if photoAt != nil || filmFrom != nil { recorder.gain = lowLight.gain }
         if let at = photoAt {
             if now >= at { photoAt = nil; saving = "Сохраняю…"; recorder.photo(); Sounds.picture(); lookAt = 0 }
         }
@@ -759,6 +804,14 @@ final class World {
 
     /// The hand is seen 30 to 60 times a second, and a little trembling: in between everything moves softly.
     private func glide(_ dt: Double) {
+        lock.lock()
+        let light = levels
+        lock.unlock()
+        lowLight.update(light, nightMode, dt: dt)
+        lock.lock()
+        lighter = lowLight.gain
+        lock.unlock()
+        shapes += ((nightMode == .lidar && hasLidar ? 1 : 0) - shapes) * ease(dt, over: 0.3)
         // The other place fades when you walk away: you must see where you go.
         if night > 0.001 || dusk > 0.001 || around > 0 {
             let gone = around == 0 ? 0 : length(pose(at: CACurrentMediaTime()).place - aroundFrom)
@@ -838,6 +891,7 @@ final class World {
             ])
             row(454, 150, [
                 button(.around, "Окружение", around == 2 ? "moon.stars.fill" : "mountain.2.fill", note: Self.arounds[around], on: around > 0, colour: around > 0 ? 0x2B4C9B : 0),
+                button(.night, "Ночь", nightMode == .lidar ? "cube.transparent" : "eye.fill", note: nightMode.title, on: nightMode != .auto, colour: nightMode == .auto ? 0 : 0x1F7A4D),
                 button(.open(.settings), "Настройки", "gearshape.fill", note: isOpen(.settings), colour: 0x5C6472),
                 button(.gather, "Ко мне", "arrow.down.right.and.arrow.up.left"),
             ])
@@ -874,6 +928,7 @@ final class World {
         case .camera:
             let now = CACurrentMediaTime()
             var photo = button(.photo, "Фото", "camera.fill", note: "Через 3 секунды", colour: 0x6B4FBB)
+            if photoAt == nil, gain > 1.5 { photo.note = "Ночное: замри на секунду" }
             if let at = photoAt {
                 photo.title = "\(max(1, Int((at - now).rounded(.up))))"
                 photo.note = "Убери руку"
@@ -935,6 +990,7 @@ final class World {
         else { lines.append(pointer == nil ? "Палец: не вижу" : pointer!.points ? "Палец вижу, глубину нет" : "Руку вижу, палец не вытянут") }
         if let wall, CACurrentMediaTime() - wall.t < 1.5 { lines[0] += String(format: " · стена: %.1f м", length(wall.point - here)) }
         lines.append(inRoom ? "Комната: \(room.state)" : "\(plan?.rawValue ?? "нет камеры") · \(planNotes)")
+        if gain > 1.2 { lines[1] += String(format: " · темно, светлее в %.1f раза", gain) }
         lines.append("Листать: задержи палец на странице и смахни. Потерял меню: укажи в пустое место и подержи")
         return lines.joined(separator: "\n")
     }

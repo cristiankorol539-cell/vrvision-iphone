@@ -18,6 +18,7 @@ private struct Uniforms {
     var apart = SIMD4<Float>(repeating: 0)
     var sky = matrix_identity_float3x3
     var place = SIMD4<Float>(repeating: 0)
+    var dark = SIMD4<Float>(1, 0, 0, 0)
 }
 
 private struct PaneUniforms {
@@ -199,6 +200,7 @@ final class Renderer: NSObject, MTKViewDelegate {
         u.optics = SIMD4(layout.lens, parallax(plays ? 2 : touched.map { length($0.quad.centre) } ?? 1), layout.stereo ? settings.eyes / 2000 : 0, plays ? 1 : 0)
         u.sky = simd_float3x3(head)
         u.place = SIMD4(world.night, world.dusk, Float(now.truncatingRemainder(dividingBy: 1000)), 1.1)
+        u.dark = SIMD4(world.gain, world.gain > 1.6 ? 1 : 0, world.shapes, 0)
         if let pointer {
             let d = back.act(pointer.direction)
             if d.z < -0.1 { u.cursor = SIMD4(d.x / -d.z, d.y / -d.z, pointer.progress, 1) }

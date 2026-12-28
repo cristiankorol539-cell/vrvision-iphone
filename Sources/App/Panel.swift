@@ -56,7 +56,7 @@ enum Action: Hashable {
     case open(Kind), site(Site), close, move, wall, smaller, bigger, gather
     case addMinute(Int), resetTimer, runTimer
     case zoom(Int)
-    case speed, colours, larger, around
+    case speed, colours, larger, around, night
     case shoot, photo, film
     case web(WebAction), touch(Int)
 

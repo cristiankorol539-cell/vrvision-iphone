@@ -14,9 +14,12 @@ final class Recorder {
     private var films = false
     private var busy = false
     private var lastAt = 0.0
+    private var light: Float = 1
+    private var stacks = false, stackBusy = false
 
     // Only on the queue.
-    private lazy var context = CIContext()
+    private let darkroom = Darkroom()
+    private var stack: NightStack?
     private var writer: AVAssetWriter?
     private var input: AVAssetWriterInput?
     private var adaptor: AVAssetWriterInputPixelBufferAdaptor?
@@ -27,6 +30,9 @@ final class Recorder {
     static func ask(_ then: @escaping () -> Void) {
         PHPhotoLibrary.requestAuthorization(for: .addOnly) { _ in DispatchQueue.main.async(execute: then) }
     }
+
+    /// How much lighter it is shown now: photos and films look the same as the view.
+    var gain: Float { get { lock.lock(); defer { lock.unlock() }; return light } set { lock.lock(); light = newValue; lock.unlock() } }
 
     func photo() { lock.lock(); wantsPhoto = true; lock.unlock() }
     func start() { lock.lock(); films = true; lock.unlock() }
@@ -46,11 +52,16 @@ final class Recorder {
         wantsPhoto = false
         let film = films && !busy && frame.time - lastAt > 1.0 / 35
         if film { busy = true; lastAt = frame.time }
+        let gain = light, dark = gain > 1.5
+        if photo, dark { stacks = true }
+        let layer = stacks && !stackBusy
+        if layer { stackBusy = true }
         lock.unlock()
-        if photo { queue.async { self.develop(frame.pixels) } }
+        if photo, !dark { queue.async { self.develop(CIImage(cvPixelBuffer: frame.pixels), 1) } }
+        if layer { queue.async { self.add(layer: frame.pixels, gain) } }
         guard film else { return }
         queue.async {
-            self.add(frame.pixels, frame.time)
+            self.add(frame.pixels, frame.time, gain)
             self.lock.lock()
             self.busy = false
             self.lock.unlock()
@@ -59,15 +70,28 @@ final class Recorder {
 
     // MARK: On the queue
 
-    private func develop(_ pixels: CVPixelBuffer) {
-        guard let space = CGColorSpace(name: CGColorSpace.sRGB),
-              let data = context.jpegRepresentation(of: CIImage(cvPixelBuffer: pixels), colorSpace: space, options: [:]) else { done(false); return }
+    /// At night ten pictures become one.
+    private func add(layer pixels: CVPixelBuffer, _ gain: Float) {
+        if let stack { stack.add(pixels) } else { stack = NightStack(pixels, darkroom) }
+        let ready = stack!.isDone || stack!.image == nil
+        if ready {
+            if let image = stack!.image { develop(image, gain) } else { develop(CIImage(cvPixelBuffer: pixels), gain) }
+            stack = nil
+        }
+        lock.lock()
+        if ready { stacks = false }
+        stackBusy = false
+        lock.unlock()
+    }
+
+    private func develop(_ image: CIImage, _ gain: Float) {
+        guard let data = darkroom.jpeg(darkroom.lifted(image, gain)) else { done(false); return }
         PHPhotoLibrary.shared().performChanges({
             PHAssetCreationRequest.forAsset().addResource(with: .photo, data: data, options: nil)
         }, completionHandler: { saved, _ in self.done(saved) })
     }
 
-    private func add(_ pixels: CVPixelBuffer, _ time: Double) {
+    private func add(_ pixels: CVPixelBuffer, _ time: Double, _ gain: Float) {
         let at = CMTime(seconds: time, preferredTimescale: 6000)
         if writer == nil {
             let file = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID().uuidString).mp4")
@@ -80,13 +104,28 @@ final class Recorder {
             track.expectsMediaDataInRealTime = true
             guard made.canAdd(track) else { fail(); return }
             made.add(track)
-            adaptor = AVAssetWriterInputPixelBufferAdaptor(assetWriterInput: track, sourcePixelBufferAttributes: nil)
+            adaptor = AVAssetWriterInputPixelBufferAdaptor(assetWriterInput: track, sourcePixelBufferAttributes: [
+                kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
+                kCVPixelBufferWidthKey as String: CVPixelBufferGetWidth(pixels),
+                kCVPixelBufferHeightKey as String: CVPixelBufferGetHeight(pixels),
+            ])
             guard made.startWriting() else { fail(); return }
             made.startSession(atSourceTime: at)
             writer = made
             input = track
         }
-        if input?.isReadyForMoreMediaData == true { adaptor?.append(pixels, withPresentationTime: at) }
+        guard input?.isReadyForMoreMediaData == true else { return }
+        var picture = pixels
+        if gain > 1.15, let pool = adaptor?.pixelBufferPool {
+            var next: CVPixelBuffer?
+            CVPixelBufferPoolCreatePixelBuffer(nil, pool, &next)
+            if let next {
+                CVBufferPropagateAttachments(pixels, next)
+                darkroom.draw(darkroom.lifted(CIImage(cvPixelBuffer: pixels), gain), into: next, CGColorSpace(name: CGColorSpace.itur_709))
+                picture = next
+            }
+        }
+        adaptor?.append(picture, withPresentationTime: at)
     }
 
     private func finish() {

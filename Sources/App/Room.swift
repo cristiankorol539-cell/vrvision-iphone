@@ -47,6 +47,9 @@ final class Room: NSObject, ARSessionDelegate {
     private var depthAt = 0.0
     private var looked = 0.0, notedAt = 0.0 // how long we looked for the old room, only while something could be seen
     private var fresh = false, normal = false
+    private var way: ARWorldTrackingConfiguration?
+    private var inDark = false
+    private var failures = 0
 
     var state: String { lock.lock(); defer { lock.unlock() }; return text }
     func transform(_ id: UUID) -> simd_float4x4? { lock.lock(); defer { lock.unlock() }; return anchors[id] }
@@ -71,7 +74,34 @@ final class Room: NSObject, ARSessionDelegate {
         if depth, Self.hasDepth { way.frameSemantics = .sceneDepth }
         way.initialWorldMap = map
         searching = map == nil ? nil : ProcessInfo.processInfo.systemUptime
-        session.run(way, options: [.resetTracking, .removeExistingAnchors])
+        self.way = way
+        go([.resetTracking, .removeExistingAnchors])
+    }
+
+    /// In the dark: half as many pictures, and each of them gets twice the light.
+    func dark(_ on: Bool) {
+        queue.async { [self] in
+            guard on != inDark else { return }
+            inDark = on
+            if searching == nil { way?.initialWorldMap = nil }
+            go([]) // the room and its windows stay as they are
+        }
+    }
+
+    private func go(_ options: ARSession.RunOptions) {
+        guard let way else { return }
+        let formats = ARWorldTrackingConfiguration.supportedVideoFormats
+        if let usual = formats.first {
+            let slow = formats.first { $0.framesPerSecond == 30 && $0.imageResolution == usual.imageResolution && $0.captureDeviceType == usual.captureDeviceType }
+            way.videoFormat = inDark ? slow ?? usual : usual
+        }
+        session.run(way, options: options)
+        // ARKit sets the camera itself when it starts, so ask a moment later.
+        queue.asyncAfter(deadline: .now() + 0.7) { [self] in
+            guard let device = ARWorldTrackingConfiguration.configurableCaptureDeviceForPrimaryCamera, (try? device.lockForConfiguration()) != nil else { return }
+            device.setExposureTargetBias(inDark ? min(2, device.maxExposureTargetBias) : 0)
+            device.unlockForConfiguration()
+        }
     }
 
     func pin(_ transform: simd_float4x4) -> UUID {
@@ -205,6 +235,10 @@ final class Room: NSObject, ARSessionDelegate {
         lock.lock()
         text = error.localizedDescription
         lock.unlock()
+        guard failures < 3 else { return }
+        failures += 1
+        inDark = false // the usual way always worked
+        queue.asyncAfter(deadline: .now() + 1) { [self] in go([]) }
     }
 
     func sessionShouldAttemptRelocalization(_ session: ARSession) -> Bool { true }
@@ -223,6 +257,7 @@ final class Room {
     func pin(_ transform: simd_float4x4) -> UUID { UUID() }
     func unpin(_ id: UUID) {}
     func save(_ kept: [Kept], again: Bool = false, then: @escaping () -> Void = {}) { then() }
+    func dark(_ on: Bool) {}
     func stop() {}
 }
 #endif

@@ -100,11 +100,12 @@ final class Cameras: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, AVC
     private var closerOutput: AVCaptureVideoDataOutput?
     private var closerLink: AVCaptureConnection?
     private var closerWanted = false
+    private var inDark = false
 
     #if targetEnvironment(simulator)
     /// The build machine has no camera: a painted room instead, to see the windows in it.
     private func pretend() {
-        let width = 960, height = 720
+        let width = 960, height = 720, night = ProcessInfo.processInfo.environment["LOOK"] == "dark"
         var made: CVPixelBuffer?
         CVPixelBufferCreate(nil, width, height, kCVPixelFormatType_32BGRA,
                             [kCVPixelBufferMetalCompatibilityKey: true, kCVPixelBufferIOSurfacePropertiesKey: [:] as [String: Any]] as [CFString: Any] as CFDictionary, &made)
@@ -118,9 +119,12 @@ final class Cameras: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, AVC
                     let floor = y > 470, tile = (x / 80 + y / 80) % 2 == 0
                     let light = floor ? (tile ? 120 : 95) : 150 + (x * 60 / width) - y / 12
                     let shelf = y > 200 && y < 230 && x > 120 && x < 420
-                    line[x * 4] = UInt8(max(0, min(255, shelf ? 60 : light - 25)))
-                    line[x * 4 + 1] = UInt8(max(0, min(255, shelf ? 95 : light - 6)))
-                    line[x * 4 + 2] = UInt8(max(0, min(255, shelf ? 140 : light + 8)))
+                    // At night: hardly any light, a lamp, and grain.
+                    let lamp = night && (x - 700) * (x - 700) + (y - 180) * (y - 180) < 900
+                    func dot(_ value: Int) -> UInt8 { UInt8(max(0, min(255, lamp ? 250 : night ? value * 7 / 100 + Int.random(in: -4...4) : value))) }
+                    line[x * 4] = dot(shelf ? 60 : light - 25)
+                    line[x * 4 + 1] = dot(shelf ? 95 : light - 6)
+                    line[x * 4 + 2] = dot(shelf ? 140 : light + 8)
                     line[x * 4 + 3] = 255
                 }
             }
@@ -156,6 +160,23 @@ final class Cameras: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, AVC
         }
     }
 
+    /// In the dark: fewer pictures, and each of them gets more light.
+    func dark(_ on: Bool) {
+        control.async { [self] in
+            inDark = on
+            light()
+        }
+    }
+
+    private func light() {
+        guard let picture, let range = picture.activeFormat.videoSupportedFrameRateRanges.first, (try? picture.lockForConfiguration()) != nil else { return }
+        let slowest: Double = inDark ? 24 : 30
+        if range.minFrameRate <= slowest { picture.activeVideoMaxFrameDuration = CMTime(value: 1, timescale: Int32(slowest)) }
+        if picture.isLowLightBoostSupported { picture.automaticallyEnablesLowLightBoostWhenAvailable = inDark }
+        picture.setExposureTargetBias(inDark ? min(2, picture.maxExposureTargetBias) : 0)
+        picture.unlockForConfiguration()
+    }
+
     func stop() {
         control.async { [self] in
             plans = []
@@ -186,6 +207,7 @@ final class Cameras: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, AVC
                     watch(made, plan)
                     made.startRunning()
                     clock = made.synchronizationClock
+                    if inDark { light() }
                     tell(plan, quality)
                     return
                 } catch {
