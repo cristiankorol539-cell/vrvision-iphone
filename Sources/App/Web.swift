@@ -609,6 +609,7 @@ final class WebStage: UIView {
     private var page = Kind.web.page
     private let web: PageView
     private let awake: Bool
+    private var askedAt = 0.0, filmAt = CACurrentMediaTime()
 
     /// awake: the page goes on working while its window is closed. A hidden page may be put to sleep.
     init(_ web: PageView, awake: Bool = false) {
@@ -653,6 +654,26 @@ final class WebStage: UIView {
         web.frame = CGRect(origin: .zero, size: size)
     }
 
+    /// Three or four dots of the page fall on one dot of the screen here: letters would lose their thin lines and glitter when the
+    /// head turns. So the page is drawn at half its size first, two by two dots become one. A running film is left alone.
+    private func soften(_ places: [Vec2]) {
+        let now = CACurrentMediaTime()
+        if now - askedAt > 0.5 {
+            askedAt = now
+            web.requestMediaPlaybackState { [weak self] state in
+                if state == .playing { self?.filmAt = CACurrentMediaTime() }
+            }
+        }
+        let across: Float = max(length(places[1] - places[0]), length(places[2] - places[3]))
+        let down: Float = max(length(places[3] - places[0]), length(places[2] - places[1]))
+        let screen = UIScreen.main.scale, on = holder.layer.shouldRasterize, limit: Float = on ? 1.35 : 1.2
+        let dots: Float = max(across / Float(page.width), down / Float(page.height)) * Float(screen)
+        let half = now - filmAt > 1.5 && dots < limit
+        guard half != on else { return }
+        holder.layer.rasterizationScale = screen / 2
+        holder.layer.shouldRasterize = half
+    }
+
     private static func inside(_ p: Vec2, _ corners: [Vec2]) -> Bool {
         corners.indices.allSatisfy { index in
             let a = corners[index], side = corners[(index + 1) % corners.count] - a, way = p - a
@@ -686,6 +707,7 @@ final class WebStage: UIView {
         way.m41 = CGFloat(m.columns.2.x); way.m42 = CGFloat(m.columns.2.y); way.m44 = CGFloat(m.columns.2.z)
         holder.layer.transform = way
         holder.alpha = CGFloat(opacity)
+        soften(places)
 
         // The part for one eye, cut so that nothing of it reaches the other eye's half.
         let width = CGFloat(map.size.x), height = CGFloat(map.size.y), other = CGFloat(map.otherEye)
