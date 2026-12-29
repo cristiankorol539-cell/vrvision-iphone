@@ -533,7 +533,15 @@ enum Shader {
         float3 ray = rayAt(in.pos, u);
         float3 q = w.place * (ray - float3(toNose(in.pos, u) * w.look.x, 0.0, 0.0));
         float2 at = q.xy / (abs(q.z) < 1e-4 ? 1e-4 : q.z);
-        float4 colour = content.sample(soft, clamp(at, 0.0, 1.0));
+        // Letters are drawn two or three times larger than they are seen. Four sharp looks inside every dot of the screen
+        // keep them clear; one look into a smaller copy would blur them, and one sharp look would flicker.
+        float4 colour = float4(0.0);
+        float2 across = dfdx(at), along = dfdy(at);
+        if (u.binoculars.w > 0.5) colour = content.sample(soft, clamp(at, 0.0, 1.0), bias(-0.4));
+        else {
+            const float2 looks[4] = { float2(0.125, -0.375), float2(0.375, 0.125), float2(-0.125, 0.375), float2(-0.375, -0.125) };
+            for (int i = 0; i < 4; i++) colour += 0.25 * content.sample(soft, clamp(at + looks[i].x * across + looks[i].y * along, 0.0, 1.0), bias(-1.0));
+        }
         // The button under the finger lights up and fills with blue; its writing stays white.
         float2 spot = at * w.size.xy, halfBox = w.box.zw * 0.5;
         float2 corner = abs(spot - w.box.xy - halfBox) - halfBox + w.touch.w;
