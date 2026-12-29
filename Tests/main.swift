@@ -54,6 +54,123 @@ check("head a bit ahead", near(yaw(track.at(0.22)), 0.44, 2e-3))
 check("not too far ahead", near(yaw(track.at(5)), 0.4 + 0.045 * 2, 2e-3))
 check("before the history", near(yaw(track.at(-1)), 0))
 
+// The sensor's own speed: a head that starts, turns and stops, looked at 35 ms ahead.
+do {
+    func real(_ t: Double) -> simd_quatf {
+        let yaw = 0.7 * sin(t * 4.1) * sin(t * 1.3), pitch = 0.2 * sin(t * 3.3)
+        return simd_quatf(angle: Float(yaw), axis: Vec3(0, 1, 0)) * simd_quatf(angle: Float(pitch), axis: Vec3(1, 0, 0))
+    }
+    var plain = HeadTrack(), quick = HeadTrack(), off = (plain: Float(0), quick: Float(0)), worst = (plain: Float(0), quick: Float(0)), seed: UInt64 = 7
+    func noise() -> Float { seed = seed &* 6364136223846793005 &+ 1442695040888963407; return Float(seed >> 40) / Float(1 << 24) * 2 - 1 }
+    for i in 0..<800 {
+        let t = Double(i) * 0.01, spin: Vec3 = HeadTrack.spin(from: real(t - 0.0005), to: real(t + 0.0005)) / 0.001
+        plain.add(t, real(t))
+        quick.add(t, real(t), rate: spin + Vec3(noise(), noise(), noise()) * 0.004)
+        guard i > 20 else { continue }
+        let a = length(HeadTrack.spin(from: plain.at(t + 0.035), to: real(t + 0.035))), b = length(HeadTrack.spin(from: quick.at(t + 0.035), to: real(t + 0.035)))
+        off = (off.plain + a, off.quick + b)
+        worst = (max(worst.plain, a), max(worst.quick, b))
+    }
+    print("35 ms ahead: \(off.plain / 779 * 57.3) degrees off before, \(off.quick / 779 * 57.3) now; at worst \(worst.plain * 57.3) and \(worst.quick * 57.3)")
+    check("the sensor's speed looks further ahead", off.quick < off.plain * 0.6 && worst.quick < worst.plain)
+    var still = HeadTrack()
+    for i in 0..<30 { still.add(Double(i) * 0.01, simd_quatf(angle: 0.3, axis: Vec3(0, 1, 0)), rate: Vec3(noise(), noise(), noise()) * 0.002) }
+    check("a still head stays still", length(HeadTrack.spin(from: still.at(0.33), to: simd_quatf(angle: 0.3, axis: Vec3(0, 1, 0)))) < 0.0003)
+    var wrong = HeadTrack()
+    for i in 0..<30 { wrong.add(Double(i) * 0.01, simd_quatf(angle: Float(i) * 0.02, axis: Vec3(0, 1, 0)), rate: Vec3(0, -2, 0)) }
+    check("a sensor that tells nonsense is not believed", near(yaw(wrong.at(0.31)), 0.62, 5e-3))
+}
+
+// When the camera really takes its picture: found out by itself, only from pictures and the motion sensor.
+do {
+    let eye = Lens(fieldOfView: 104, aspect: 4.0 / 3), late = 0.0085, rows = 0.011
+    func real(_ t: Double) -> simd_quatf {
+        let yaw = 0.8 * sin(t * 2.9) + 0.15 * sin(t * 7.1), pitch = 0.12 * sin(t * 2.1)
+        return simd_quatf(angle: Float(yaw), axis: Vec3(0, 1, 0)) * simd_quatf(angle: Float(pitch), axis: Vec3(1, 0, 0))
+    }
+    var track = HeadTrack(), clock = CameraClock(), next = 0, seed: UInt64 = 3, time = 0.0
+    func noise() -> Float { seed = seed &* 6364136223846793005 &+ 1442695040888963407; return Float(seed >> 40) / Float(1 << 24) * 2 - 1 }
+    func paint(_ t: Double) -> GreyPicture {
+        var made = GreyPicture()
+        for band in GreyPicture.bands {
+            for y in band {
+                let turn = simd_float3x3(real(t + late + rows * ((Double(y) + 0.5) / Double(GreyPicture.height) - 0.5))), v = (Float(y) + 0.5) / Float(GreyPicture.height)
+                for x in 0..<GreyPicture.width {
+                    let d: Vec3 = normalize(turn * eye.ray(Vec2((Float(x) + 0.5) / Float(GreyPicture.width), v)))
+                    let a = atan2(d.x, -d.z), one = sin(a * 23 + 3 * sin(d.y * 9)), two = sin(a * 41 + d.y * 17), three = sin(a * 9 - d.y * 31)
+                    made.dots[y * GreyPicture.width + x] = 128 + 40 * one + 25 * two + 20 * three + noise() * 3
+                }
+            }
+        }
+        return made
+    }
+    for i in 0..<540 { // nine seconds
+        let t = 0.1 + Double(i) / 60
+        while Double(next) * 0.01 < t + 0.03 { track.add(Double(next) * 0.01, real(Double(next) * 0.01)); next += 1 }
+        guard CameraClock.turns(at: t, { track.at($0) }) else { continue }
+        let picture = paint(t), from = Date()
+        clock.look(picture, eye, at: t) { track.at($0) }
+        time -= from.timeIntervalSinceNow
+    }
+    print("the camera's clock: \(clock.timing.late * 1000) ms late, rows \(clock.timing.rows * 1000) ms, \(clock.looks) looks, \(time / 540 * 1000) ms a look")
+    check("the camera's clock", clock.sure && abs(clock.timing.late - late) < 0.0015 && abs(clock.timing.rows - rows) < 0.003)
+    check("nonsense is not kept", CameraClock(CameraClock.Timing(late: 0.4, rows: 0)).timing == CameraClock.Timing())
+    var bytes = [UInt8](repeating: 0, count: 480 * 360 * 4)
+    for y in 0..<360 { for x in 0..<480 { bytes[(y * 480 + x) * 4 + 1] = UInt8(x / 2) } }
+    let small = bytes.withUnsafeBufferPointer { GreyPicture.from($0.baseAddress! + 1, width: 480, height: 360, rowBytes: 480 * 4, step: 4) }
+    check("the small grey picture", small.map { abs($0.dots[20 * 240 + 100] - 100) < 1.1 && abs($0.dots[120 * 240 + 200] - 200) < 1.1 } ?? false)
+}
+
+// How long one picture may take.
+do {
+    func ask(_ seconds: Double, _ iso: Float, _ now: Double?) -> Double? { Shutter.limit(seconds: seconds, sensitivity: iso, limit: now, most: 6000) }
+    check("a lit room: a hundredth", ask(1.0 / 60, 500, nil) == 1.0 / 100 && ask(1.0 / 100, 830, 1.0 / 100) == 1.0 / 100)
+    check("by the window: a two hundredth", ask(1.0 / 100, 90, nil) == 1.0 / 200 && ask(1.0 / 200, 250, 1.0 / 200) == 1.0 / 200)
+    check("dim: a sixtieth, dark: as long as it likes", ask(1.0 / 30, 1000, nil) == 1.0 / 60 && ask(1.0 / 30, 3000, nil) == nil)
+    check("a camera that cannot do more", Shutter.limit(seconds: 1.0 / 60, sensitivity: 900, limit: nil, most: 1000) == nil)
+}
+
+// Nothing is seen any more, and then the light comes back.
+do {
+    var sense = DarkSense(), t = 0.0
+    func pass(_ seconds: Double, _ picture: Float, _ time: Double, _ iso: Float) { for _ in 0..<Int(seconds * 4) { t += 0.25; _ = sense.update(t, picture: picture, seconds: time, sensitivity: iso) } }
+    pass(3, 0.4, 1.0 / 100, 600)
+    check("a lit room is not black", !sense.black)
+    pass(1, 0.01, 1.0 / 30, 3000)
+    check("a hand before the camera is not the night", !sense.black)
+    pass(1.5, 0.01, 1.0 / 30, 3000)
+    check("the night", sense.black)
+    pass(1, 0.4, 1.0 / 60, 800)
+    check("the light is back", !sense.black)
+}
+
+// A hand that only the LiDAR feels.
+do {
+    let eye = Lens(fieldOfView: 67, aspect: 4.0 / 3)
+    /// parts: boxes in the picture's plane at that distance: left, right, bottom, top, in metres.
+    func feel(_ parts: [(Float, Float, Float, Float)], at far: Float, wall: Float = 2.5) -> DepthMap {
+        var map = DepthMap(width: 256, height: 192, metres: [Float](repeating: wall, count: 256 * 192))
+        for y in 0..<192 {
+            for x in 0..<256 {
+                let p = eye.ray(Vec2((Float(x) + 0.5) / 256, (Float(y) + 0.5) / 192)) * far
+                if parts.contains(where: { p.x > $0.0 && p.x < $0.1 && p.y > $0.2 && p.y < $0.3 }) { map.metres[y * 256 + x] = far }
+            }
+        }
+        return map
+    }
+    let finger = Feel.hands(in: feel([(-0.035, 0.035, -0.5, -0.05), (-0.01, 0.01, -0.06, 0.03)], at: 0.45), lens: eye)
+    let tip = finger.first.map { eye.ray($0.tip) * 0.45 }
+    check("a finger in the dark: \(finger.count) \(tip.map { "\($0)" } ?? "-")", finger.count == 1 && finger[0].slim && near(tip ?? Vec3(), Vec3(0, 0.024, -0.45), 0.02))
+    let mitten = Feel.hands(in: feel([(-0.03, 0.03, -0.5, -0.1), (-0.045, 0.045, -0.11, 0.02)], at: 0.45), lens: eye)
+    check("a hand like a mitten: \(mitten.count)", mitten.count == 1 && !mitten[0].slim)
+    check("a table is no hand", Feel.hands(in: feel([(-0.6, 0.6, -0.5, -0.05)], at: 0.6), lens: eye).isEmpty)
+    check("what hangs from above is no hand", Feel.hands(in: feel([(-0.03, 0.03, 0, 0.5)], at: 0.45), lens: eye).isEmpty)
+    check("an empty room", Feel.hands(in: feel([], at: 0.45), lens: eye).isEmpty)
+    var pointer = FeltPointer(), first: Double?
+    for i in 0..<20 where pointer.follow(finger, Double(i) * 0.033) != nil { first = first ?? Double(i) * 0.033 }
+    check("not every shadow: \(first ?? -1)", (first ?? 0) > 0.15 && (first ?? 1) < 0.35)
+}
+
 // MARK: Finger distance: two cameras 2 cm apart
 
 let toDepth = Rigid(rotation: matrix_identity_float3x3, shift: Vec3(0.02, 0.005, 0))
@@ -1057,6 +1174,17 @@ do {
         check("the way into a picture", near(place, corner.act(p)) && near(album.shots[first].pose.act(go(way, place)), place, 1e-3) && Int(way[5].x) == first && way.count == 6)
     }
 
+    // From above.
+    if let plan = Plan(scan.all) {
+        let spot = plan.place(corner.place)
+        print("the plan: \(plan.metres) square metres, \(plan.wide) x \(plan.high), \(plan.size)")
+        check("the plan of the flat", plan.metres > 3 && plan.wide > 10 && plan.high > 10 && plan.picture.count == plan.wide * plan.high * 4)
+        check("you are in it: \(spot)", spot.x > 0 && spot.x < 1 && spot.y > 0 && spot.y < 1)
+        let figure = Speck.figure(corner.place, Vec3(0, 0, -1), floor: plan.floor)
+        check("the figure is small enough: \(figure.count)", !figure.isEmpty && figure.count * MemoryLayout<Speck>.stride <= 4096)
+    } else { check("the plan of the flat", false) }
+    check("no plan of nothing", Plan([]) == nil)
+
     // Kept on the disk and given other numbers.
     let copy = Scan(most: 300_000)
     copy.restore(scan.data)
@@ -1103,7 +1231,7 @@ do {
 if let device = MTLCreateSystemDefaultDevice() {
     do {
         let library = try device.makeLibrary(source: Shader.source, options: nil)
-        check("shader functions", Set(library.functionNames) == ["screenCorner", "picture", "pane", "cursor", "shots", "haze", "dots", "threadCorner", "threadLight"])
+        check("shader functions", Set(library.functionNames) == ["screenCorner", "picture", "pane", "cursor", "shots", "haze", "dots", "threadCorner", "threadLight", "speckCorner", "speckLight", "laid"])
     } catch { check("shader: \(error)", false) }
 } else {
     print("no graphics here: the shader was not checked")
