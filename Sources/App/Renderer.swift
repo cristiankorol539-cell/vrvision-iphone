@@ -20,6 +20,13 @@ private struct Uniforms {
     var sky = matrix_identity_float3x3
     var place = SIMD4<Float>(repeating: 0)
     var dark = SIMD4<Float>(1, 0, 0, 0)
+    var lean = simd_float3x3(diagonal: .zero)
+    var step = SIMD4<Float>(repeating: 0)
+}
+
+private struct Small {
+    var place = matrix_identity_float4x4
+    var how = SIMD4<Float>(repeating: 0)
 }
 
 private struct PaneUniforms {
@@ -113,6 +120,8 @@ final class Renderer: NSObject, MTKViewDelegate {
     private let empty: MTLTexture, noAlbum: MTLTexture
     private let haze: MTLRenderPipelineState
     private let dots: MTLRenderPipelineState
+    private let speck: MTLRenderPipelineState, laid: MTLRenderPipelineState, nearest: MTLDepthStencilState // the little model of the flat
+    private var sheets: (colour: MTLTexture, depth: MTLTexture)?, speckBuffer: (number: Int, count: Int, buffer: MTLBuffer)?
     private let light: MTLTexture // the camera's picture, tiny: for what lies beyond its edge
 
     struct Failure: LocalizedError { let errorDescription: String? }
@@ -127,8 +136,9 @@ final class Renderer: NSObject, MTKViewDelegate {
         blank.fill([UInt8](repeating: 0, count: 4), rowBytes: 4)
 
         let library = try device.makeLibrary(source: Shader.source, options: nil)
-        func pipeline(_ name: String, over: Bool, format: MTLPixelFormat? = nil, corners: String = "screenCorner") throws -> MTLRenderPipelineState {
+        func pipeline(_ name: String, over: Bool, format: MTLPixelFormat? = nil, corners: String = "screenCorner", deep: Bool = false) throws -> MTLRenderPipelineState {
             let what = MTLRenderPipelineDescriptor()
+            if deep { what.depthAttachmentPixelFormat = .depth32Float }
             what.vertexFunction = library.makeFunction(name: corners)
             what.fragmentFunction = library.makeFunction(name: name)
             what.colorAttachments[0].pixelFormat = format ?? view.colorPixelFormat
@@ -147,6 +157,13 @@ final class Renderer: NSObject, MTKViewDelegate {
         shots = try pipeline("shots", over: true)
         thread = try pipeline("threadLight", over: true, corners: "threadCorner")
         dots = try pipeline("dots", over: true)
+        speck = try pipeline("speckLight", over: false, format: .rgba8Unorm, corners: "speckCorner", deep: true)
+        laid = try pipeline("laid", over: true)
+        let first = MTLDepthStencilDescriptor()
+        first.depthCompareFunction = .less
+        first.isDepthWriteEnabled = true
+        guard let sorted = device.makeDepthStencilState(descriptor: first) else { throw Failure(errorDescription: "графика не запустилась") }
+        nearest = sorted
         haze = try pipeline("haze", over: false, format: .rgba16Float) // fine steps: at night it is made much lighter
         let tiny = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba16Float, width: 64, height: 48, mipmapped: true)
         tiny.usage = [.shaderRead, .renderTarget]
@@ -270,7 +287,7 @@ final class Renderer: NSObject, MTKViewDelegate {
     func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {}
 
     /// Makes the tiny picture of this very moment, and its still smaller copies.
-    private func dim(_ video: MTLTexture, _ tint: MTLTexture, _ uniforms: Uniforms, _ commands: MTLCommandBuffer) -> Bool {
+    private func dim(_ video: MTLTexture, _ tint: MTLTexture, _ depth: MTLTexture, _ uniforms: Uniforms, _ commands: MTLCommandBuffer) -> Bool {
         let pass = MTLRenderPassDescriptor()
         pass.colorAttachments[0].texture = light
         pass.colorAttachments[0].loadAction = .dontCare
@@ -280,6 +297,7 @@ final class Renderer: NSObject, MTKViewDelegate {
         encoder.setRenderPipelineState(haze)
         encoder.setFragmentBytes(&u, length: MemoryLayout<Uniforms>.stride, index: 0)
         encoder.setFragmentTexture(video, index: 0)
+        encoder.setFragmentTexture(depth, index: 1)
         encoder.setFragmentTexture(tint, index: 3)
         encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
         encoder.endEncoding()
@@ -287,6 +305,61 @@ final class Renderer: NSObject, MTKViewDelegate {
         blit.generateMipmaps(for: light)
         blit.endEncoding()
         return true
+    }
+
+    /// The little flat on a sheet of its own: there the nearest piece wins.
+    private func built(_ model: World.Model, _ u: Uniforms, _ depth: MTLTexture, _ size: CGSize, _ commands: MTLCommandBuffer) -> MTLTexture? {
+        let wide = Int(size.width), high = Int(size.height), stride = MemoryLayout<Speck>.stride
+        guard wide > 1, high > 0, !model.specks.isEmpty else { return nil }
+        if sheets?.colour.width != wide || sheets?.colour.height != high {
+            let what = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba8Unorm, width: wide, height: high, mipmapped: false)
+            what.usage = [.shaderRead, .renderTarget]
+            what.storageMode = .private
+            let deep = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .depth32Float, width: wide, height: high, mipmapped: false)
+            deep.usage = .renderTarget
+            deep.storageMode = .private
+            guard let first = device.makeTexture(descriptor: what), let second = device.makeTexture(descriptor: deep) else { return nil }
+            sheets = (first, second)
+        }
+        if speckBuffer?.number != model.number {
+            guard let made = device.makeBuffer(bytes: model.specks, length: model.specks.count * stride, options: .storageModeShared) else { return nil }
+            speckBuffer = (model.number, model.specks.count, made)
+        }
+        guard let sheets, let speckBuffer else { return nil }
+        let pass = MTLRenderPassDescriptor()
+        pass.colorAttachments[0].texture = sheets.colour
+        pass.colorAttachments[0].loadAction = .clear
+        pass.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0)
+        pass.colorAttachments[0].storeAction = .store
+        pass.depthAttachment.texture = sheets.depth
+        pass.depthAttachment.loadAction = .clear
+        pass.depthAttachment.clearDepth = 1
+        pass.depthAttachment.storeAction = .dontCare
+        guard let encoder = commands.makeRenderCommandEncoder(descriptor: pass) else { return nil }
+        var uniforms = u
+        encoder.setRenderPipelineState(speck)
+        encoder.setDepthStencilState(nearest)
+        encoder.setVertexBytes(&uniforms, length: MemoryLayout<Uniforms>.stride, index: 0)
+        encoder.setFragmentBytes(&uniforms, length: MemoryLayout<Uniforms>.stride, index: 0)
+        encoder.setFragmentTexture(depth, index: 1)
+        let two = u.layout.x > 0.5, half = two ? wide / 2 : wide, dots = Float(high) / 2 / max(0.05, u.layout.z)
+        for eye in two ? [Float(1), -1] : [0] {
+            let left = eye < 0 ? half : 0
+            encoder.setViewport(MTLViewport(originX: Double(left), originY: 0, width: Double(half), height: Double(high), znear: 0, zfar: 1))
+            encoder.setScissorRect(MTLScissorRect(x: left, y: 0, width: half, height: high))
+            var small = Small(place: model.place, how: SIMD4(model.grain * 1.35, eye, dots, model.shown))
+            encoder.setVertexBytes(&small, length: MemoryLayout<Small>.stride, index: 1)
+            encoder.setVertexBuffer(speckBuffer.buffer, offset: 0, index: 2)
+            encoder.drawPrimitives(type: .point, vertexStart: 0, vertexCount: speckBuffer.count)
+            if !model.figure.isEmpty, model.figure.count * stride <= 4096 {
+                small.how.x = model.grain * 3.4
+                encoder.setVertexBytes(&small, length: MemoryLayout<Small>.stride, index: 1)
+                encoder.setVertexBytes(model.figure, length: model.figure.count * stride, index: 2)
+                encoder.drawPrimitives(type: .point, vertexStart: 0, vertexCount: model.figure.count)
+            }
+        }
+        encoder.endEncoding()
+        return sheets.colour
     }
 
     func draw(in view: MTKView) {
@@ -321,14 +394,23 @@ final class Renderer: NSObject, MTKViewDelegate {
             aspect = Float(picture.width) / Float(picture.height)
             halfTangent = 0.5 / frame.lens.focal.y
             u.video = frame.lens.numbers
-            u.warp = simd_float3x3(world.pose(at: frame.time).turn.inverse * head)
+            let taken = world.taken(frame.time), rows = world.rows, then = world.pose(at: taken)
+            u.warp = simd_float3x3(then.turn.inverse * head)
+            // The lower rows were taken later than the upper ones.
+            if abs(rows) > 0.0005 {
+                u.lean = simd_float3x3(world.pose(at: taken + rows / 2).turn.inverse * head) - simd_float3x3(world.pose(at: taken - rows / 2).turn.inverse * head)
+            }
+            // And you have gone on a little since then: near things move more than far ones.
+            let went: Vec3 = pose.place - then.place, far: Float = length(went)
+            if far > 0.0005 { u.step = SIMD4(back.act(went * min(1, 0.08 / far)), 1) }
             u.show.x = 1
             drew.picture = frame.time
         }
         let seen = world.wholeDepth
         var memory = [SIMD4<Float>](repeating: .zero, count: 13), album = noAlbum, beside = empty // how the room looks in the light
         if let seen, let ready = depthTexture(seen) {
-            if let known = world.memory(from: world.pose(at: seen.time), pose, began) {
+            let felt = world.pose(at: world.inRoom ? world.taken(seen.time) : seen.time)
+            if let known = world.memory(from: felt, pose, began) {
                 memory = known.list
                 if let pictures = world.recall.texture { album = pictures } else { memory[0].x = 0 }
                 if let around = known.wide {
@@ -339,7 +421,7 @@ final class Renderer: NSObject, MTKViewDelegate {
             }
             depth = ready
             u.depth = seen.lens.numbers
-            u.toDepth = seen.toDepth.rotation * simd_float3x3(world.pose(at: seen.time).turn.inverse * head)
+            u.toDepth = seen.toDepth.rotation * simd_float3x3(felt.turn.inverse * head)
             u.apart = SIMD4(seen.toDepth.shift, u.apart.w)
             u.show.y = 1
             u.show.z = world.painted ? 2 : world.colours ? 1 : 0
@@ -379,8 +461,10 @@ final class Renderer: NSObject, MTKViewDelegate {
         }
 
         // Once for every picture of the camera, not for every one on the screen.
-        if u.show.x > 0, dimmedAt != drew.picture, dim(video, tint, u, commands) { dimmedAt = drew.picture }
+        if u.show.x > 0, dimmedAt != drew.picture, dim(video, tint, depth, u, commands) { dimmedAt = drew.picture }
         let beyond = u.show.x > 0 && dimmedAt == drew.picture ? light : empty
+        let model = world.model(now, pose), figure = model.flatMap { built($0, u, depth, view.drawableSize, commands) }
+        if model == nil, sheets != nil { sheets = nil; speckBuffer = nil } // some megabytes
         guard let pass = view.currentRenderPassDescriptor, let drawable = view.currentDrawable,
               let encoder = commands.makeRenderCommandEncoder(descriptor: pass) else { commands.commit(); return }
         let marks = world.marks(now, pose)
@@ -479,6 +563,11 @@ final class Renderer: NSObject, MTKViewDelegate {
                     parts.append((PaneUniforms(place: part.toPlace * simd_float3x3(head), look: SIMD4(0, away, soft, 0), size: SIMD4(Float(still.width), Float(still.height), 0, 0)), still))
                 }
             }
+        }
+        if let figure {
+            encoder.setRenderPipelineState(laid)
+            encoder.setFragmentTexture(figure, index: 0)
+            encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
         }
         strokes(near: true, encoder, &u, wide, high) // drawn closer than every window: over them
         let points = world.dots(pose, parallax)

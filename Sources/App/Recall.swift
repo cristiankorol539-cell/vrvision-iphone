@@ -3,6 +3,10 @@ import Metal
 import UIKit
 import simd
 
+private extension SIMD4 where Scalar == Float {
+    var xyz: Vec3 { Vec3(x, y, z) }
+}
+
 /// Remembers the room while it is light. In the dark it knows where you are in it, and how everything there looks.
 final class Recall {
     struct State: Equatable {
@@ -22,6 +26,8 @@ final class Recall {
 
     // Behind the lock.
     private var busy = false, lookedAt = 0.0, loading = false
+    private var lostAt: Double?  // since when ARKit does not know where you are
+    private var forgotten = false // he does not want the room remembered: until the next scan
     private var here: (time: Double, pose: Pose, speed: Vec3)? // in the dark, by our own count
     private var views: [(layer: Int, shot: RoomAlbum.Shot)] = []
     private var wide: Wide?, askedAt = 0.0 // only for whoever stands in the dark
@@ -33,6 +39,7 @@ final class Recall {
     private var album = RoomAlbum()
     private var prints: [(picture: Data, far: Data, across: Int)] = [] // the same pictures, small, for the disk
     private var unsureAt: Double?, doubtAt: Double?
+    private var shift: (m: simd_float4x4, times: Int)? // how far the old count and the new one are apart, and how often that was found
     private var learntAt = 0.0, choseAt = 0.0, snappedAt = 0.0
     private var before: (time: Double, turn: simd_quatf)?
 
@@ -62,7 +69,10 @@ final class Recall {
     /// sure: ARKit knows where you are. light: how light most of the picture is, 0...1.
     func take(_ frame: CameraFrame, _ depth: DepthFrame, _ pose: Pose, sure: Bool, sensor: simd_quatf, light: Float) {
         lock.lock()
-        let due = !busy && depth.time - lookedAt > (sure ? 0.1 : 0.05)
+        if sure { lostAt = nil } else if lostAt == nil { lostAt = depth.time }
+        // In a place that is in no memory it would search forever with all its might.
+        let lost = here == nil && depth.time - (lostAt ?? depth.time) > 5
+        let due = !busy && !forgotten && depth.time - lookedAt > (sure ? 0.1 : lost ? 0.4 : 0.05)
         if due { busy = true; lookedAt = depth.time }
         lock.unlock()
         guard due else { return }
@@ -99,16 +109,21 @@ final class Recall {
         if let since = doubtAt {
             if scan.count < 3000 || scan.share(depth.map, depth.lens, at: pose) > 0.6 { doubtAt = nil }
             else {
-                let found = follow(depth, sensor)
-                guard t - since > (found == nil ? 3 : 15) else { return }
-                if let found {
+                // One look may miss or be wrong: only what many looks agree on counts.
+                if let found = follow(depth, sensor) {
                     let m = recount(from: found, to: pose)
+                    if let known = shift, Self.agree(known.m, m) { shift = (m, known.times + 1) } else { shift = (m, 1) }
+                }
+                let agreed = (shift?.times ?? 0) >= 15
+                guard t - since > (agreed ? 3 : shift == nil ? 4 : 15) else { return }
+                if agreed, let m = shift?.m {
                     scan.move(m)
                     album.move(m)
                     choseAt = 0
                 }
                 doubtAt = nil
             }
+            shift = nil
         }
         lock.lock()
         here = nil
@@ -120,15 +135,40 @@ final class Recall {
         guard t - learntAt > (asked ? 0.12 : known > 0.97 ? 0.8 : 0.2) else { return }
         learntAt = t
         if !dark { scan.learn(depth.map, depth.lens, pose) }
-        choose(depth, pose)
         let shows = album.known(depth.map, depth.lens, pose)
         if !dark, !quick, shows < 0.85, t - snappedAt > 0.35, let index = album.room(for: pose, t) { snap(frame, depth, pose, index) }
+        choose(depth, pose) // after it: a new picture may lie where an old one was
         lock.lock()
         now.known = shows
         now.metres = scan.squareMetres
         now.pictures = album.shots.count
         lock.unlock()
     }
+
+    private static func agree(_ a: simd_float4x4, _ b: simd_float4x4) -> Bool {
+        let off: Vec3 = a.columns.3.xyz - b.columns.3.xyz
+        return length(off) < 0.25 && dot(a.columns.0.xyz, b.columns.0.xyz) > 0.995 && dot(a.columns.2.xyz, b.columns.2.xyz) > 0.995
+    }
+
+    /// ARKit has begun to count anew: the same room, other numbers.
+    func recount(_ m: simd_float4x4) {
+        lock.lock()
+        here = nil
+        views = []
+        wide = nil
+        lock.unlock()
+        queue.async { [self] in
+            scan.move(m)
+            album.move(m)
+            unsureAt = nil
+            doubtAt = nil
+            shift = nil
+            choseAt = 0
+        }
+    }
+
+    /// He walks through the room to have it remembered.
+    func listen() { lock.lock(); forgotten = false; lock.unlock() }
 
     private func follow(_ depth: DepthFrame, _ sensor: simd_quatf) -> Pose? {
         let found = scan.follow(depth.map, depth.lens, sensor: sensor, time: depth.time)
@@ -156,6 +196,46 @@ final class Recall {
         wide = around
         views = chosen.filter { $0 < album.shots.count }.map { ($0, album.shots[$0]) }
         lock.unlock()
+    }
+
+    // MARK: The flat from above
+
+    /// The plan and the little model, in the colours of the pictures. Worked out beside everything else. nil: too little is known.
+    func model(_ done: @escaping ((plan: Plan, specks: [Speck])?) -> Void) {
+        queue.async { [self] in
+            let pieces = scan.all, shots = album.shots, pictures = texture
+            DispatchQueue.global(qos: .utility).async {
+                let made = Plan(pieces).map { plan in (plan: plan, specks: Self.specks(pieces, shots, pictures, plan.floor)) }
+                DispatchQueue.main.async { done(made) }
+            }
+        }
+    }
+
+    private static func specks(_ pieces: [Scan.Piece], _ shots: [RoomAlbum.Shot], _ pictures: MTLTexture?, _ floor: Float) -> [Speck] {
+        let most = 160_000, width = RoomAlbum.width, height = RoomAlbum.height
+        var shown = pieces.filter { Speck.shows($0, floor: floor) }
+        if shown.count > most { let all = shown; shown = (0..<most).map { all[$0 * all.count / most] } }
+        var colours = shown.map { Speck.plain($0, floor: floor) }, best = [Float](repeating: 0, count: shown.count)
+        if let pictures {
+            var bytes = [UInt8](repeating: 0, count: width * height * 4)
+            for (layer, shot) in shots.enumerated() where layer < pictures.arrayLength {
+                bytes.withUnsafeMutableBytes { raw in
+                    guard let start = raw.baseAddress else { return }
+                    pictures.getBytes(start, bytesPerRow: width * 4, bytesPerImage: width * height * 4, from: MTLRegionMake2D(0, 0, width, height), mipmapLevel: 0, slice: layer)
+                }
+                let back = shot.pose.turn.inverse
+                for i in shown.indices {
+                    let one = shown[i], off = one.place - shot.pose.place, away = length(off)
+                    guard away > 0.4, away < 6 else { continue }
+                    let clear = -dot(off, one.side) / (away * away) // from near and from straight ahead it shows most
+                    guard clear > 0.03, clear > best[i], shot.sees(one.place) != nil, let at = shot.lens.project(back.act(off)) else { continue }
+                    let x = min(width - 1, max(0, Int(at.x * Float(width)))), y = min(height - 1, max(0, Int(at.y * Float(height)))), j = (y * width + x) * 4
+                    best[i] = clear
+                    colours[i] = SIMD3(bytes[j], bytes[j + 1], bytes[j + 2])
+                }
+            }
+        }
+        return shown.indices.map { Speck(shown[$0].place, shown[$0].side, colours[$0]) }
     }
 
     // MARK: Pictures
@@ -314,9 +394,13 @@ final class Recall {
     func leave() { try? FileManager.default.removeItem(at: Self.file) }
 
     func forget() {
+        lock.lock()
+        forgotten = true
+        lock.unlock()
         leave()
         queue.async { [self] in
             clear()
+            leave() // something was still being written
             lock.lock()
             now = State()
             here = nil

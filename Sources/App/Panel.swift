@@ -8,6 +8,7 @@ enum Kind: Int, CaseIterable {
     case chat, call, sites
     case paint
     case lumix // the monitor of the big camera
+    case plan  // the flat from above, and as a little model
 
     var size: CGSize {
         switch self {
@@ -26,6 +27,7 @@ enum Kind: Int, CaseIterable {
         case .sites: return CGSize(width: 1280, height: 640)
         case .paint: return CGSize(width: 1000, height: 620)
         case .lumix: return CGSize(width: 1280, height: 1020)
+        case .plan: return CGSize(width: 1280, height: 980)
         }
     }
 
@@ -72,6 +74,7 @@ enum Kind: Int, CaseIterable {
         case .sites: return (0.72, 0.95, 0, -2)
         case .paint: return (0.46, 0.85, 34, -14)
         case .lumix: return (0.95, 1.15, 0, 4)
+        case .plan: return (0.78, 0.9, 0, -2)
         }
     }
 }
@@ -83,6 +86,7 @@ enum Action: Hashable {
     case addMinute(Int), resetTimer, runTimer
     case zoom(Int)
     case speed, colours, larger, around, night, cinema, voice, scan
+    case model, spin // the little model instead of the plan; it turns by itself
     case shoot, photo, film
     case web(WebAction), touch(Int), key(Key)
     case friend(Int), quick(Int), compose, dictate, send, snap, older, newer, telegram
@@ -140,6 +144,15 @@ struct Look: Equatable {
     var held = false   // in your hand
     var locked = false // hangs on the wall
     var live: Live?    // a picture that changes all the time
+    var chart: Chart?
+}
+
+/// The flat from above, and where you are in it.
+struct Chart: Equatable {
+    static let box = CGRect(x: 36, y: 130, width: 1208, height: 560)
+    let number: Int, plan: Plan
+    var at: Vec2?, way = Vec2(0, -1)
+    static func == (a: Chart, b: Chart) -> Bool { a.number == b.number && a.at == b.at && a.way == b.way }
 }
 
 /// One picture of the big camera.
@@ -240,6 +253,7 @@ enum Panel {
             UIBezierPath(roundedRect: look.kind.pageBox.insetBy(dx: 2, dy: 2), byRoundingCorners: [.topLeft, .topRight], cornerRadii: CGSize(width: 54, height: 54)).fill()
         }
         if let live = look.live { draw(live, in: look.kind) }
+        if let chart = look.chart { draw(chart) }
 
         for bubble in look.bubbles {
             (bubble.mine ? colour(0x1F6FEB) : UIColor(white: 0.28, alpha: 0.95)).setFill()
@@ -281,6 +295,39 @@ enum Panel {
         canvas.fill(box)
         canvas.interpolationQuality = .medium
         image.draw(in: CGRect(x: box.midX - size.width / 2, y: box.midY - size.height / 2, width: size.width, height: size.height), blendMode: .copy, alpha: 1)
+        canvas.restoreGState()
+    }
+
+    private static func draw(_ chart: Chart) {
+        let plan = chart.plan, box = Chart.box
+        guard plan.wide > 0, plan.high > 0, let canvas = UIGraphicsGetCurrentContext(),
+              let data = CGDataProvider(data: Data(plan.picture) as CFData),
+              let made = CGImage(width: plan.wide, height: plan.high, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: plan.wide * 4, space: CGColorSpaceCreateDeviceRGB(),
+                                 bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue), provider: data, decode: nil, shouldInterpolate: false, intent: .defaultIntent) else { return }
+        // The longer side lies across: then it is as big as it can be.
+        let upright = plan.high > plan.wide, across = CGFloat(upright ? plan.high : plan.wide), along = CGFloat(upright ? plan.wide : plan.high)
+        let part = min(box.width / across, box.height / along)
+        canvas.saveGState()
+        canvas.translateBy(x: box.midX, y: box.midY)
+        if upright { canvas.rotate(by: -.pi / 2) }
+        canvas.interpolationQuality = .low
+        let size = CGSize(width: CGFloat(plan.wide) * part, height: CGFloat(plan.high) * part)
+        UIImage(cgImage: made).draw(in: CGRect(x: -size.width / 2, y: -size.height / 2, width: size.width, height: size.height))
+        if let at = chart.at {
+            canvas.translateBy(x: (CGFloat(at.x) - 0.5) * size.width, y: (CGFloat(at.y) - 0.5) * size.height)
+            canvas.rotate(by: CGFloat(atan2(chart.way.x, -chart.way.y)))
+            let arrow = UIBezierPath()
+            arrow.move(to: CGPoint(x: 0, y: -34))
+            arrow.addLine(to: CGPoint(x: 22, y: 22))
+            arrow.addLine(to: CGPoint(x: 0, y: 11))
+            arrow.addLine(to: CGPoint(x: -22, y: 22))
+            arrow.close()
+            colour(0xFF7A1A).setFill()
+            UIColor.white.setStroke()
+            arrow.lineWidth = 5
+            arrow.stroke()
+            arrow.fill()
+        }
         canvas.restoreGState()
     }
 

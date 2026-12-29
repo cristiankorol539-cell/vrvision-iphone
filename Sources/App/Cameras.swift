@@ -101,6 +101,7 @@ final class Cameras: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, AVC
     private var closerLink: AVCaptureConnection?
     private var closerWanted = false
     private var inDark = false, helped = false
+    private var limit: Double?, limitAt = 0.0 // how long one picture may take; when it was last looked at, only on the video queue
     private var restarts: [Double] = [] // when the camera had to be started again
     private var running: (plan: Plan, quality: Int)?
     private var hot = false
@@ -184,7 +185,26 @@ final class Cameras: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, AVC
         if range.minFrameRate <= slowest { picture.activeVideoMaxFrameDuration = CMTime(value: 1, timescale: Int32(slowest)) }
         if picture.isLowLightBoostSupported { picture.automaticallyEnablesLowLightBoostWhenAvailable = inDark }
         picture.setExposureTargetBias(helped ? min(2, picture.maxExposureTargetBias) : 0)
+        if inDark, limit != nil { limit = nil; picture.activeMaxExposureDuration = .invalid }
+        // A hand before the camera must not make the whole room blurred.
+        if picture.isAutoFocusRangeRestrictionSupported { picture.autoFocusRangeRestriction = .far }
+        if picture.isSmoothAutoFocusSupported { picture.isSmoothAutoFocusEnabled = true }
+        if picture.isFocusModeSupported(.continuousAutoFocus) { picture.focusMode = .continuousAutoFocus }
         picture.unlockForConfiguration()
+    }
+
+    /// The shorter a picture is taken, the less is smeared when the head turns.
+    private func quicken() {
+        guard let picture, !inDark else { return }
+        let format = picture.activeFormat
+        let wanted = Shutter.limit(seconds: picture.exposureDuration.seconds, sensitivity: picture.iso, limit: limit, most: format.maxISO)
+        guard wanted != limit else { return }
+        let next = wanted.map { CMTime(seconds: $0, preferredTimescale: 60_000) }
+        if let next, next <= format.minExposureDuration || next >= format.maxExposureDuration { return }
+        guard (try? picture.lockForConfiguration()) != nil else { return }
+        picture.activeMaxExposureDuration = next ?? .invalid
+        picture.unlockForConfiguration()
+        limit = wanted
     }
 
     /// A phone under pressure switches its camera off. Fewer pictures in time, and it need not.
@@ -237,6 +257,7 @@ final class Cameras: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, AVC
 
     private func begin(_ plan: Plan, _ quality: Int) throws {
         let made = try build(plan, Self.qualities[quality])
+        limit = nil
         session = made
         clock = made.synchronizationClock
         running = (plan, quality)
@@ -454,6 +475,7 @@ final class Cameras: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, AVC
             lens = Lens(matrix: matrix, size: size)
         }
         let frame = CameraFrame(pixels: pixels, time: phoneTime(CMSampleBufferGetPresentationTimeStamp(sampleBuffer)), lens: lens)
+        if !closer, frame.time - limitAt > 0.5 { limitAt = frame.time; control.async { [weak self] in self?.quicken() } }
         if closer { onCloser?(frame) } else { onFrame?(frame) }
     }
 

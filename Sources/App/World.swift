@@ -45,9 +45,9 @@ final class World {
     static let speeds: [(name: String, seconds: Double)] = [("Быстро", 0.5), ("Обычно", 0.7), ("Спокойно", 1.0)]
     static let zooms: [Float] = [2, 3, 5, 8]
     static let sizes: [(name: String, larger: Float)] = [("Как в жизни", 1), ("Крупнее", 1.15), ("Ещё крупнее", 1.3)]
-    private static let big: Set<Kind> = [.web, .phone, .settings, .binoculars, .game, .camera, .chat, .call, .sites, .lumix] // the menu moves down for them
+    private static let big: Set<Kind> = [.web, .phone, .settings, .binoculars, .game, .camera, .chat, .call, .sites, .lumix, .plan] // the menu moves down for them
 
-    private static let passing: Set<Kind> = [.menu, .binoculars, .game, .camera, .voice, .keyboard, .chat, .call, .sites, .paint, .lumix] // not worth remembering for the next time
+    private static let passing: Set<Kind> = [.menu, .binoculars, .game, .camera, .voice, .keyboard, .chat, .call, .sites, .paint, .lumix, .plan] // not worth remembering for the next time
 
     let settings: Settings
     let motion = Motion()
@@ -72,6 +72,9 @@ final class World {
     let recall = Recall()
     private var tracked = Pose() // by ARKit's own word; only on the room's thread
     private var latestSpeed = Vec3(repeating: 0) // behind the lock
+    private var timing = CameraClock.Timing()    // behind the lock: when the camera's pictures are really taken
+    private var clock = CameraClock(), clockLooks = 0, clockAt = 0.0 // only on the camera's thread
+    private var steps: [(t: Double, place: Vec3)] = []               // the same: where you were a moment ago
     var onRoom: (() -> Void)? // from the wide camera into the room: the goggles start anew
     private var wantsScan = false, leaving = false
     private var scan: (since: Double, aside: [Pane], told: Double)? // walking through the room; the windows wait
@@ -138,13 +141,28 @@ final class World {
 
     private var lowLight = LowLight()
     private var nightMode = LowLight.Mode(rawValue: UserDefaults.standard.integer(forKey: "night")) ?? .auto
-    var painted: Bool { (nightMode == .paint || nightMode == .memory) && hasLidar }
+    /// On "Авто" the LiDAR takes over by itself as soon as the camera sees nothing, and gives it back with the light.
+    private var mood: LowLight.Mode {
+        guard nightMode == .auto, hasLidar, sense.black, scan == nil else { return nightMode }
+        return inRoom && recall.worth ? .memory : .paint
+    }
+    private var moodWas: LowLight.Mode?
+    var painted: Bool { let now = mood; return (now == .paint || now == .memory) && hasLidar }
     private(set) var shapes: Float = 0 // how much of the LiDAR's shapes, where the camera sees nothing
     var gain: Float { lowLight.gain }
 
     private var sense = DarkSense(), senseAt = 0.0 // is it dark in the room? That, not the picture, decides whether the camera gets help
     private var switches = 0
     private var away: NSObjectProtocol?
+
+    // The flat from above, and as a little model
+    private var flat: (number: Int, plan: Plan, specks: [Speck])?
+    private var flatAt = -Double.infinity, flatBusy = false, flatMetres = -1
+    private var models = true, spins = true, spun: Float = 0
+
+    // Hands that only the LiDAR feels
+    private var feltPointer = FeltPointer() // only on the hands' queue
+    private var felt: FeltHand?, felts = 0
 
     private var gallery = Gallery()
     private var kick = Kick()
@@ -173,6 +191,7 @@ final class World {
     private var listens = UserDefaults.standard.object(forKey: "voice") as? Bool ?? true
     private var attentive = false, waits = false
     private var words = (text: "", until: -Double.infinity) // what she shows
+    private var scanSaid = ""
     private var shown = ""
     private var calls = 0, orders = 0, misses = 0
     private var riddles: [String] = [] // what she did not understand
@@ -275,14 +294,19 @@ final class World {
             if self.filmFrom != nil { self.recorder.stop(); self.filmFrom = nil; self.saving = "Сохраняю…" }
         }
         nightCamera()
+        if let known = UserDefaults.standard.array(forKey: inRoom ? "clock.room" : "clock.wide") as? [Double], known.count == 2 {
+            clock = CameraClock(CameraClock.Timing(late: known[0], rows: known[1]))
+            timing = clock.timing
+        }
         if inRoom {
             room.onFrame = { [weak self] frame, pose in
                 guard let self else { return }
                 self.tracked = pose
                 let own = self.recall.place(frame.time) // in the dark
+                let speed = self.walks(frame.time, pose.place)
                 self.lock.lock()
-                if let own { self.latestPose = (own.time, own.pose) } else { self.latestPose = (frame.time, pose) }
-                self.latestSpeed = own?.speed ?? Vec3(repeating: 0)
+                if let own { self.latestPose = (own.time, own.pose) } else { self.latestPose = (frame.time + self.timing.late, pose) }
+                self.latestSpeed = own?.speed ?? speed
                 self.lock.unlock()
                 self.take(frame)
             }
@@ -300,7 +324,10 @@ final class World {
                 self?.recall.bringBack()
                 DispatchQueue.main.async { self?.bringBack(kept, change) }
             }
-            room.onNew = { [weak self] change in DispatchQueue.main.async { self?.recounted(change) } }
+            room.onNew = { [weak self] change in
+                self?.recall.recount(change)
+                DispatchQueue.main.async { self?.recounted(change) }
+            }
             room.start(depth: settings.choice != .off, again: Recall.exists)
             return
         }
@@ -350,16 +377,16 @@ final class World {
         let last = latestPose, speed = latestSpeed
         lock.unlock()
         guard let last else { return Pose(turn: motion.head(at: t)) }
-        let since = Float(min(0.15, max(0, t - last.time)))
+        let since = Float(min(0.1, max(0, t - last.time)))
         return Pose(turn: last.pose.turn * (motion.head(at: last.time).inverse * motion.head(at: t)), place: last.pose.place + speed * since)
     }
 
     /// For the shader, see rememberedAt: how the room looks in the light. from: where the depth was taken. nil: nobody asks for it now.
     func memory(from pose: Pose, _ head: Pose, _ time: Double) -> (list: [SIMD4<Float>], wide: Recall.Wide?)? {
-        let dark = shapes > 0.001 && painted
+        let dark = shapes > 0.001 && painted && lowLight.gain > 1.8 // in the light nobody sees it
         guard inRoom, blue > 0.001 || dark else { return nil }
         let seen = recall.seen(dark: dark, time), around = seen.wide?.pose ?? head
-        let own: Float = nightMode == .memory ? 1 : 0, wide: Float = seen.wide == nil ? 0 : 1
+        let own: Float = mood == .memory ? 1 : 0, wide: Float = seen.wide == nil ? 0 : 1
         var list: [SIMD4<Float>] = [SIMD4<Float>(Float(seen.count), own, blue, wide)] + RoomAlbum.columns(pose)
         list += RoomAlbum.columns(Pose(turn: (around.turn.inverse * head.turn).normalized)).prefix(3)
         list.append(Scan.wideLens.numbers)
@@ -368,6 +395,45 @@ final class World {
 
     // MARK: Camera threads
 
+    /// When the middle row of this picture was really taken.
+    func taken(_ stamp: Double) -> Double { lock.lock(); defer { lock.unlock() }; return stamp + timing.late }
+    /// From the first row of a picture to the last one, in seconds.
+    var rows: Double { lock.lock(); defer { lock.unlock() }; return timing.rows }
+
+    /// How fast you walk, from the places of the last moments. Standing still is standing still: nothing may tremble.
+    private func walks(_ t: Double, _ place: Vec3) -> Vec3 {
+        if let last = steps.last, t <= last.t || t - last.t > 0.1 || length(place - last.place) > 0.15 { steps = [] }
+        steps.append((t, place))
+        while steps.count > 2, t - steps[1].t > 0.045 { steps.removeFirst() }
+        guard let from = steps.first, t - from.t > 0.025 else { return Vec3(repeating: 0) }
+        let speed: Vec3 = (place - from.place) / Float(t - from.t), size: Float = length(speed)
+        guard size > 0.03, size < 4 else { return Vec3(repeating: 0) }
+        return speed * min(1, (size - 0.03) / 0.09)
+    }
+
+    /// Looks how well the picture and the motion sensor go together, while the head turns.
+    private func compare(_ frame: CameraFrame) {
+        guard frame.time > clockAt else { return }
+        let head: (Double) -> simd_quatf = { [motion] in motion.head(at: $0) }
+        guard motion.works, CameraClock.turns(at: frame.time, head) else { return }
+        let pixels = frame.pixels
+        CVPixelBufferLockBaseAddress(pixels, .readOnly)
+        defer { CVPixelBufferUnlockBaseAddress(pixels, .readOnly) }
+        let parts = CVPixelBufferGetPlaneCount(pixels) == 2
+        guard let base = parts ? CVPixelBufferGetBaseAddressOfPlane(pixels, 0) : CVPixelBufferGetBaseAddress(pixels) else { return }
+        let bytes = base.assumingMemoryBound(to: UInt8.self) + (parts ? 0 : 1) // of colours the green one
+        guard let small = GreyPicture.from(bytes, width: CVPixelBufferGetWidth(pixels), height: CVPixelBufferGetHeight(pixels),
+                                           rowBytes: parts ? CVPixelBufferGetBytesPerRowOfPlane(pixels, 0) : CVPixelBufferGetBytesPerRow(pixels), step: parts ? 1 : 4) else { return }
+        clock.look(small, frame.lens, at: frame.time, head)
+        guard clock.sure, clock.looks > clockLooks else { return }
+        let first = clockLooks == 0
+        clockLooks = clock.looks
+        lock.lock()
+        timing = clock.timing
+        lock.unlock()
+        if first || clockLooks % 120 == 0 { UserDefaults.standard.set([clock.timing.late, clock.timing.rows], forKey: inRoom ? "clock.room" : "clock.wide") }
+        if clockLooks > 900, clockLooks % 150 == 0 { clockAt = frame.time + 20 } // it is known by now: a look now and then
+    }
     private func take(_ frame: CameraFrame) {
         lock.lock()
         latestFrame = frame
@@ -390,6 +456,7 @@ final class World {
         }
         if free { handQueue.async { self.look(at: frame) } }
         recorder.take(frame)
+        compare(frame)
     }
 
     /// step: 0...3, see Renderer.step.
@@ -397,6 +464,7 @@ final class World {
 
     /// Nothing glides and no hand is there: only the head and the camera change what you see.
     func calm(_ now: Double) -> Bool {
+        guard !(models && flat != nil && isOpen(.plan)) else { return false }
         guard aim == nil, pointer == nil, held == nil, moving == nil, sheet == nil, tips.shown.isEmpty, tips.goal.isEmpty else { return false }
         guard !plays, now - flash.t > 0.4, sketch.live.isEmpty, !sketch.lines.contains(where: { $0.falls }) else { return false }
         if let glow, glow.lit > 0.004 || glow.flash > 0.004 { return false }
@@ -436,7 +504,7 @@ final class World {
     }
 
     private func nightCamera() {
-        let on = nightMode != .auto
+        let on = mood != .auto
         if inRoom { room.dark(on, help: sense.dark) } else { cameras.dark(on, help: sense.dark) }
     }
 
@@ -470,7 +538,7 @@ final class World {
         lock.lock()
         let busy = holding, light = lighter
         lock.unlock()
-        let head = pose(at: frame.time)
+        let head = pose(at: taken(frame.time))
         // In the dark Apple's hand tracking finds more in a lighter picture.
         let pixels = light > 2 ? darkroom.small(frame.pixels, light) ?? frame.pixels : frame.pixels
         let near = depth.flatMap { abs($0.time - frame.time) < 0.15 ? $0 : nil }
@@ -496,10 +564,20 @@ final class World {
             func place(_ p: Vec2) -> Vec2 { Vec2(p.x / aspect, p.y) }
             return Owner.mine(hand, guess: Owner.guess(hand, focal: frame.lens.focal.y), palm: metres(place((hand.middleBase + hand.wrist) / 2)), wrist: metres(place(hand.wrist)))
         }
+        // Too dark for the camera: the LiDAR still feels the hand.
+        var hand: FeltHand?, way: Vec3?
+        if found == nil, light > 5, let near, near.exact || inRoom {
+            lock.lock()
+            let ready = latestWhole.flatMap { $0.time == near.time ? $0.map : nil }
+            lock.unlock()
+            let map = ready ?? near.map.whole(from: near.toDepth.shift, lens: near.lens)
+            hand = feltPointer.follow(Feel.hands(in: map, lens: near.lens), near.time)
+            if let hand { way = pose(at: inRoom ? taken(near.time) : near.time).turn.act(normalize(near.toDepth.rotation.transpose * near.lens.ray(hand.tip))) }
+        }
         let others = finder.strangers
         let points = found?.pointing ?? false
         let distance = points ? [found!.tip, found!.inner].compactMap { measure(frame.lens.ray($0)) }.min() : nil
-        let tip = found.map { head.turn.act(normalize(frame.lens.ray($0.tip))) }
+        let tip = way ?? found.map { head.turn.act(normalize(frame.lens.ray($0.tip))) }
         let grips = (found?.hands ?? []).filter(\.loose).map { hand -> Grip in
             let ray = frame.lens.ray(hand.place)
             // Between the fingers the LiDAR may see the room behind them.
@@ -511,13 +589,15 @@ final class World {
         let took = CACurrentMediaTime() - from
         lock.lock()
         handBusy = false
-        if found != nil { handSeen = frame.time }
+        if found != nil || hand != nil { handSeen = frame.time }
         lock.unlock()
         DispatchQueue.main.async {
             self.strangers = others
             self.openHands = opened
+            self.felt = hand
+            if hand != nil { self.felts += 1 }
             if !fingers.isEmpty { self.tips.goal = fingers; self.tips.t = CACurrentMediaTime() }
-            self.handle(frame.time, tip: tip, points: points, distance: distance, grips: grips, open: !opened.isEmpty, head: head, took: took)
+            self.handle(frame.time, tip: tip, points: points || hand != nil, distance: distance, grips: grips, open: !opened.isEmpty, head: head, took: took)
         }
     }
 
@@ -599,13 +679,15 @@ final class World {
         press.holdTime = types ? (lastKey == nil ? 0.25 + Self.speeds[speed].seconds / 2 : 1) : Self.speeds[speed].seconds + (after < 1.5 ? 0.6 : page ? 0.15 : 0)
         if target == nil || over == nil || over! != target! { again = 0 }
         else if again > 0, action == .key(.erase) { press.holdTime = again > 1 ? 0.25 : 0.6 }
+        if let felt { press.holdTime += felt.slim ? 0.2 : 0.5 } // the LiDAR's hand is only a rough one: be surer
         let result = press.update(t: t, target: number, tip: direction, distance: after < 1 || types ? nil : distance, repeats: action?.repeats ?? false, roams: page)
         if press.waits, over != nil { // the finger only trembles at the edge
         } else if let target, over == nil || over! != target {
             if !page, target.kind != .keyboard { Sounds.touch() }
             over = target
         } else if target == nil { over = nil }
-        aim = Pointer(direction: direction, progress: max(result.progress, window || plays ? 0 : callMenu(direction, t)), points: true, ready: page && swipe.ready(t))
+        let calls = felt.map { $0.slim || $0.distance < 0.55 } ?? true // not every knee in the dark
+        aim = Pointer(direction: direction, progress: max(result.progress, window || plays || !calls ? 0 : callMenu(direction, t)), points: true, ready: page && swipe.ready(t))
         if window || plays { empty = (direction, t) }
         if result.pressed, let action, let target {
             again += 1
@@ -871,7 +953,7 @@ final class World {
         guard part >= 1 else { return Float(max(0, part)) }
         empty.since = t + 3
         Sounds.press()
-        if scan != nil { endScan(); return 0 }
+        if scan != nil { endScan(shows: true); return 0 }
         if let index = panes.firstIndex(where: { $0.kind == .menu }) {
             put(index, place(for: .menu))
             panes[index].bornAt = CACurrentMediaTime()
@@ -1038,7 +1120,7 @@ final class World {
 
     /// The numbers of all places have changed, you and the room have not: everything stays where you see it.
     private func recounted(_ m: simd_float4x4) {
-        endScan()
+        if scan != nil { endScan(quiet: true); wantsScan = true } // it goes on with the new numbers
         letGoOfAll()
         func act(_ p: Vec3) -> Vec3 { let q: SIMD4<Float> = m * SIMD4<Float>(p, 1); return Vec3(q.x, q.y, q.z) }
         for index in panes.indices {
@@ -1220,7 +1302,9 @@ final class World {
             listens.toggle()
             UserDefaults.standard.set(listens, forKey: "voice")
             if listens { if !inCall { voice.start() } } else { voice.stop(); ear = Ear(); waits = false }
-        case .scan: if scan == nil { startScan() } else { endScan() }
+        case .scan: if scan == nil { startScan() } else { endScan(shows: true) }
+        case .model: models.toggle()
+        case .spin: spins.toggle()
         case .shoot: if plays { gallery.stop(); keepBest() } else { play(t) }
         case .photo: photoAt = photoAt == nil ? t + 3 : nil
         case .film:
@@ -1269,11 +1353,12 @@ final class World {
     }
 
     private func setNight(_ next: Int) {
+        if LowLight.Mode(rawValue: next) == .memory, !inRoom, talk != .no { reply("Сначала закончи звонок"); return }
         nightMode = LowLight.Mode(rawValue: next) ?? .auto
         UserDefaults.standard.set(next, forKey: "night")
         nightCamera()
         if nightMode == .memory, !inRoom { toRoom(scan: !Recall.exists); return }
-        if nightMode == .memory { tell(recall.worth ? "Память: комната в своих цветах" : "Память пуста: включи свет и нажми «Скан» в меню", 6) }
+        if nightMode == .memory { tell(recall.worth ? "Память: комната в своих цветах" : Recall.exists ? "Комнату помню, но ещё не узнала: включи свет и осмотрись" : "Память пуста: включи свет и нажми «Скан» в меню", 6) }
     }
 
     // MARK: The scan
@@ -1281,7 +1366,7 @@ final class World {
     /// Only ARKit knows where you stand, and it cannot share the wide camera: leave, and come back in the room.
     private func toRoom(scan: Bool) {
         guard Room.works, !leaving else { return }
-        if talk == .on { reply("Сначала закончи звонок"); return }
+        if talk != .no { reply("Сначала закончи звонок"); return }
         leaving = true
         UserDefaults.standard.set(true, forKey: "inRoom")
         UserDefaults.standard.set(scan, forKey: "scanNext")
@@ -1303,11 +1388,13 @@ final class World {
         panes.removeAll { $0.kind != .voice }
         if aside.contains(where: { $0.kind.isPage }) { Web.shared.pause() }
         scan = (now, aside, 0)
+        recall.listen()
         glow = nil
         quietUntil = now + 1.5
     }
 
-    private func endScan() {
+    /// shows: how the flat looks now, as a little model.
+    private func endScan(shows: Bool = false, quiet: Bool = false) {
         guard let done = scan else { return }
         scan = nil
         let now = CACurrentMediaTime()
@@ -1321,9 +1408,67 @@ final class World {
         if back.contains(where: { $0.kind.isPage }) { Web.shared.wake() }
         if !panes.contains(where: { $0.kind != .voice }) { open(.menu) }
         quietUntil = now + 1
-        let state = recall.state, worth = recall.worth
+        if quiet { return }
+        let worth = recall.worth
         room.save(kept, again: true, memory: worth, scanned: true)
-        tell(worth ? "Запомнила \(state.metres) м². В темноте включи «Ночь: Память»" : "Запомнила мало: походи при свете подольше", 6)
+        tell(worth ? "Запомнила! Выключи свет, и я сама покажу комнату" : "Запомнила мало: походи при свете подольше", 6)
+        if shows, worth, !isOpen(.plan) { flatAt = -.infinity; open(.plan) }
+    }
+
+    // MARK: The flat from above
+
+    /// Asks for a new model now and then while its window is open.
+    private func survey(_ now: Double, _ dt: Double) {
+        guard isOpen(.plan) else { if flat != nil, now - flatAt > 60 { flat = nil; flatMetres = -1 }; return } // it takes some megabytes
+        if spins, models { spun += Float(min(0.1, dt)) * 0.3 }
+        guard !flatBusy, now - flatAt > 4 else { return }
+        flatAt = now
+        let metres = recall.state.metres
+        guard metres != flatMetres else { return }
+        flatBusy = true
+        recall.model { [weak self] made in
+            guard let self else { return }
+            self.flatBusy = false
+            self.lookAt = 0
+            guard let made else { self.flat = nil; return }
+            self.flatMetres = metres
+            self.flat = ((self.flat?.number ?? 0) + 1, made.plan, made.specks)
+        }
+    }
+
+    /// Where you are in the flat, if she is sure of it.
+    private var spot: Pose? {
+        let state = recall.state
+        return inRoom && (state.sure || state.found) ? pose(at: CACurrentMediaTime()) : nil
+    }
+
+    struct Model {
+        let number: Int, specks: [Speck], figure: [Speck]
+        let place: simd_float4x4 // from the room into the view
+        let grain: Float         // how big one piece is
+        let shown: Float
+    }
+
+    /// The little flat floats before its window, leaning towards you.
+    func model(_ now: Double, _ head: Pose) -> Model? {
+        guard models, let flat, let pane = panes.first(where: { $0.kind == .plan }) else { return nil }
+        let size = flat.plan.size, long = length(size)
+        guard long > 0.5 else { return nil }
+        let quad = pane.quad, right = normalize(quad.right), up = -normalize(quad.down), out = cross(right, up)
+        let box = Chart.box, whole = Kind.plan.size
+        let middle: Vec3 = quad.corner + quad.right * Float(box.midX / whole.width) + quad.down * Float(box.midY / whole.height)
+        let age = Float(min(1, max(0, (now - pane.bornAt) / 0.8))), soft = 1 - (1 - age) * (1 - age) * (1 - age)
+        let scale: Float = length(quad.right) * 0.66 / long * (0.4 + 0.6 * soft)
+        let lean: Float = 0.95 // radians: from above, and a little from the side
+        let top: Vec3 = up * cos(lean) + out * sin(lean), front: Vec3 = cross(right, top)
+        let stands = simd_quatf(simd_float3x3(right, top, front)) * simd_quatf(angle: spun, axis: Vec3(0, 1, 0)) * flat.plan.turn
+        let at: Vec3 = middle + out * (0.05 + 0.4 * scale) - top * (1.1 * scale)
+        let back = head.turn.inverse, turn = (back * stands).normalized
+        var m = simd_float4x4(turn)
+        for i in 0..<3 { m.columns.0[i] *= scale; m.columns.1[i] *= scale; m.columns.2[i] *= scale }
+        m.columns.3 = SIMD4(back.act(at - head.place) - turn.act(flat.plan.middle) * scale, 1)
+        let figure = spot.map { Speck.figure($0.place, $0.turn.act(Vec3(0, 0, -1)), floor: flat.plan.floor) } ?? []
+        return Model(number: flat.number, specks: flat.specks, figure: figure, place: m, grain: Scan.cell * scale, shown: soft)
     }
 
     private var scanText: String {
@@ -1531,10 +1676,12 @@ final class World {
         case .night(let next):
             if next >= 2, !hasLidar { setNight(1); reply("Лидара нет, делаю ярче") } else { setNight(next); if next != 4 { tell("Ночь: \(nightMode.title)") } }
         case .scan(let on):
-            if on { startScan() } else if scan != nil { endScan() } else { tell("Хорошо") }
+            if on { startScan() } else if scan != nil { endScan(shows: true) } else { tell("Хорошо") }
         case .forget:
             endScan()
             recall.forget()
+            flat = nil
+            flatMetres = -1
             reply("Забыла, как выглядит комната")
         case .play(let on):
             if !on, timer.ringing { stopTimer(); timer.left = 300; return }
@@ -1884,6 +2031,7 @@ final class World {
 
     func open(_ kind: Kind) {
         if scan != nil { endScan(); if isOpen(kind) { return } }
+        if kind.isPage, let other = panes.first(where: { $0.kind.isPage })?.kind { close(other) } // there is only one page
         if kind.isPage, let call = panes.firstIndex(where: { $0.kind == .call }) { put(call, home(.call, left: 46)) } // a film and a friend side by side
         if kind == .keyboard { // it takes the menu's place
             field = nil
@@ -1965,6 +2113,7 @@ final class World {
         }
         glide(min(0.1, max(0, now - tickAt)))
         if !sketch.isEmpty { letFall(now - tickAt, now) }
+        let stepped = max(0, now - tickAt)
         if tickAt > 0, now - tickAt > 0.026 { late += 1 }
         tickAt = now
         if inRoom, held == nil, moving == nil, cinema == nil { // a moment after a window has found its place
@@ -1974,7 +2123,11 @@ final class World {
             else if now - keptAt > (keptDone == 0 ? 3 : keptDone < 4 ? 45 : 300), !(list.isEmpty && !memory && keptDone > 0) { if keptDone == 0 { saveDrawing() }; room.save(list, again: keptDone > 0, memory: memory); keptDone += 1; keptAt = now }
         }
         if wantsScan, placed, now - started > 3 { wantsScan = false; startScan() }
-        if let doing = scan, now - doing.told > 0.4 { scan?.told = now; words = (scanText, now + 1.5) }
+        if let doing = scan, now - doing.told > 0.4 {
+            scan?.told = now
+            // Something more important may be there: the phone is hot, a friend writes.
+            if now >= words.until || words.text == scanSaid { scanSaid = scanText; words = (scanSaid, now + 1.5) }
+        }
         if !placed, motion.works || now - started > 1.5, now - started > (inRoom ? 1.5 : 0.6), !inRoom || frame != nil { placed = true; open(.menu) }
         if let end = timer.endAt, now >= end {
             timer.endAt = nil
@@ -2003,6 +2156,7 @@ final class World {
         if isOpen(.chat), let friend, older == 0, messenger.book.unread(friend.id) > 0 { messenger.seen(friend.id) }
         listen(now)
         mind(now)
+        survey(now, stepped)
         if now - fieldAt > 0.7, isOpen(.keyboard), !toChat { fieldAt = now; Web.shared.askField() } // the page may change it, too
         guard now - lookAt > 0.1 else { return } // clocks and words do not need every picture
         lookAt = now
@@ -2014,20 +2168,28 @@ final class World {
         lock.lock()
         let light = levels
         lock.unlock()
-        lowLight.update(light, nightMode, dt: dt)
+        lowLight.update(light, mood, dt: dt)
         // Somebody switches the light on, or it is morning: the camera needs no help any more.
-        if nightMode != .auto, !light.isEmpty, tickAt - senseAt > 0.25 {
+        if !light.isEmpty, tickAt - senseAt > 0.25 {
             senseAt = tickAt
             if let how = inRoom ? room.exposure : cameras.exposure, sense.update(tickAt, picture: light[light.count * 6 / 10], seconds: how.seconds, sensitivity: how.sensitivity) {
                 switches += 1
                 nightCamera()
             }
+            let now = mood
+            if now != moodWas {
+                if moodWas != nil, nightMode == .auto {
+                    nightCamera()
+                    if now != .auto { tell("Темно: дальше вижу лидаром", 3) }
+                }
+                moodWas = now
+            }
         }
         lock.lock()
         lighter = lowLight.gain
-        wantsWhole = nightMode.feels && hasLidar
+        wantsWhole = mood.feels && hasLidar
         lock.unlock()
-        shapes += ((nightMode.feels && hasLidar ? 1 : 0) - shapes) * ease(dt, over: 0.3)
+        shapes += ((mood.feels && hasLidar ? 1 : 0) - shapes) * ease(dt, over: 0.3)
         blue += ((scan != nil ? 1 : 0) - blue) * ease(dt, over: 0.4)
         // The other place fades when you walk away: you must see where you go.
         if night > 0.001 || dusk > 0.001 || around > 0 {
@@ -2113,7 +2275,7 @@ final class World {
             ])
             row(454, 150, [
                 button(.around, "Окружение", around == 2 ? "moon.stars.fill" : "mountain.2.fill", note: Self.arounds[around], on: around > 0, colour: around > 0 ? 0x2B4C9B : 0),
-                button(.night, "Ночь", nightMode.feels ? "cube.transparent" : "eye.fill", note: nightMode.title, on: nightMode != .auto, colour: nightMode == .auto ? 0 : 0x1F7A4D),
+                button(.night, "Ночь", mood.feels ? "cube.transparent" : "eye.fill", note: mood == nightMode ? nightMode.title : "Сама: \(mood.title)", on: mood != .auto, colour: mood == .auto ? 0 : 0x1F7A4D),
                 button(.open(.lumix), "Lumix", "camera.fill", note: isOpen(.lumix), colour: 0x2F5D8C),
                 button(.open(.timer), "Таймер", "timer", note: timer.endAt != nil ? clockText : isOpen(.timer), colour: 0xC96A10),
                 button(.open(.settings), "Настройки", "gearshape.fill", note: isOpen(.settings), colour: 0x5C6472),
@@ -2121,6 +2283,7 @@ final class World {
             ])
             row(620, 82, [
                 button(.scan, "Скан", "viewfinder", colour: 0x2B4C9B, works: Room.works && hasLidar),
+                button(.open(.plan), "Макет", "house.fill", colour: 0x178F86, works: inRoom && recall.worth),
                 button(.move, moving?.kind == .menu ? "Замри" : "Двигать", "arrow.up.and.down.and.arrow.left.and.right", on: moving?.kind == .menu),
                 button(.smaller, "", "minus"), button(.bigger, "", "plus"),
             ])
@@ -2185,6 +2348,29 @@ final class World {
                 button(.falling, "Падение", "arrow.down.to.line", note: falls ? "Всё падает" : "Всё висит", on: falls),
                 button(.undo, "Назад", "arrow.uturn.backward", works: sketch.canUndo),
                 button(.wipe, "Очистить", "trash.fill", works: !sketch.lines.isEmpty),
+            ])
+        case .plan:
+            let title = Line(text: "Моя квартира", box: CGRect(x: 56, y: 34, width: 700, height: 80), size: 58, bold: true)
+            if let flat {
+                look.lines = [title, Line(text: "\(flat.plan.metres) м² пола", box: CGRect(x: 800, y: 50, width: 424, height: 54), size: 40, alpha: 0.85)]
+                if !models {
+                    var chart = Chart(number: flat.number, plan: flat.plan)
+                    if let spot {
+                        // In steps: the window is drawn anew for each of them.
+                        let at = flat.plan.place(spot.place), way = flat.plan.way(spot.turn.act(Vec3(0, 0, -1)))
+                        let a = (atan2(way.y, way.x) / (Float.pi / 12)).rounded() * (Float.pi / 12)
+                        chart.at = Vec2((at.x * 150).rounded() / 150, (at.y * 150).rounded() / 150)
+                        chart.way = Vec2(cos(a), sin(a))
+                    }
+                    look.chart = chart
+                }
+            } else {
+                look.lines = [title, Line(text: flatBusy ? "Собираю макет…" : "Здесь пока пусто: включи свет и нажми «Скан»", box: CGRect(x: 36, y: 380, width: 1208, height: 60), size: 40, alpha: 0.9, centred: true)]
+            }
+            row(714, 110, [
+                button(.model, models ? "Показать план" : "Показать макет", models ? "map.fill" : "cube.fill", colour: 0x178F86, works: flat != nil),
+                button(.spin, spins ? "Остановить" : "Крутить", spins ? "pause.fill" : "arrow.triangle.2.circlepath", works: flat != nil && models),
+                button(.scan, "Дополнить скан", "viewfinder", colour: 0x2B4C9B, works: Room.works && hasLidar),
             ])
         case .lumix:
             let state = monitor.state, works = state.phase == .live, screen = kind.pageBox.insetBy(dx: Kind.frame, dy: Kind.frame)
@@ -2521,6 +2707,12 @@ final class World {
         if !caller.stats.isEmpty { lines.append("Звонок: \(caller.stats)") }
         if !Web.shared.troubles.isEmpty { lines.append("Страница: \(Web.shared.troubles)") }
         if nightMode != .auto { lines.append("Ночь: \(nightMode.title), камера меняла свет: \(switches)") }
+        if felts > 0 { lines.append("Рука в темноте найдена лидаром: \(felts) раз") }
+        lock.lock()
+        let known = timing
+        lock.unlock()
+        lines.append(String(format: "Камера и датчик: снимок позже метки на %.1f мс, строки %.1f мс", known.late * 1000, known.rows * 1000))
+        if let how = inRoom ? room.exposure : cameras.exposure { lines.append("Выдержка: 1/\(Int((1 / max(0.0001, how.seconds)).rounded())) с, чувствительность \(Int(how.sensitivity))") }
         let state = recall.state
         if state.pictures > 0 { lines.append("Память: \(state.metres) м², снимков \(state.pictures), \(state.sure ? "место знаю" : state.found ? "место нашла по памяти" : "место потеряла")") }
         lines.append("Нагрев: \(["нет", "слабый", "сильный", "опасный"][min(3, ProcessInfo.processInfo.thermalState.rawValue)]), экран \(UIScreen.main.maximumFramesPerSecond) Гц")
@@ -2561,6 +2753,7 @@ private extension Thing {
         case .chat: return .chat
         case .paint: return .paint
         case .lumix: return .lumix
+        case .plan: return .plan
         case .call: return .call
         case .sites: return .sites
         default: return site?.kind ?? .web

@@ -55,7 +55,7 @@ final class Room: NSObject, ARSessionDelegate {
     private var last: (t: Double, pose: Pose)? // in the picture before
     private var left: (t: Double, pose: Pose, head: simd_quatf)? // where you were when ARKit began anew
     private var change = matrix_identity_float4x4
-    private var brisk = false, briskAt = 0.0
+    private var limit: Double?, briskAt = 0.0
     private var way: ARWorldTrackingConfiguration?
     private var inDark = false, helped = false
     private var failures = 0
@@ -125,13 +125,16 @@ final class Room: NSObject, ARSessionDelegate {
     /// Where it gets darker the camera needs its time again.
     private func quicken(_ time: Double) {
         guard time > briskAt, let device = ARWorldTrackingConfiguration.configurableCaptureDeviceForPrimaryCamera else { return }
-        briskAt = time + 1
-        let wanted = !inDark && device.iso < (brisk ? 1250 : 640), limit = CMTime(value: 1, timescale: 100)
-        guard wanted != brisk, limit > device.activeFormat.minExposureDuration, limit < device.activeFormat.maxExposureDuration,
-              (try? device.lockForConfiguration()) != nil else { return }
-        device.activeMaxExposureDuration = wanted ? limit : .invalid
+        briskAt = time + 0.5
+        let format = device.activeFormat
+        let wanted = inDark ? nil : Shutter.limit(seconds: device.exposureDuration.seconds, sensitivity: device.iso, limit: limit, most: format.maxISO)
+        guard wanted != limit else { return }
+        let next = wanted.map { CMTime(seconds: $0, preferredTimescale: 60_000) }
+        if let next, next <= format.minExposureDuration || next >= format.maxExposureDuration { return }
+        guard (try? device.lockForConfiguration()) != nil else { return }
+        device.activeMaxExposureDuration = next ?? .invalid
         device.unlockForConfiguration()
-        brisk = wanted
+        limit = wanted
     }
 
     /// Where you are now by the old count: the sensor knows how the head has turned meanwhile.
@@ -173,7 +176,9 @@ final class Room: NSObject, ARSessionDelegate {
         queue.async { [self] in
             // The old room is not found yet, or nothing hangs in the new one: keep the old one.
             let empty = kept.isEmpty && !memory
-            guard searching == nil, normal || empty, !(elsewhere && kept.isEmpty && !scanned), again || kept != saved else { then(); return }
+            guard searching == nil, normal || empty || scanned, !(elsewhere && kept.isEmpty && !scanned), again || kept != saved else { then(); return }
+            // He has walked through his flat once: only another walk may take its place, not a window in a strange room.
+            guard !(elsewhere && Recall.exists && !(scanned && memory)) else { then(); return }
             guard !empty else {
                 try? Data("[]".utf8).write(to: Self.listFile, options: .atomic)
                 saved = kept

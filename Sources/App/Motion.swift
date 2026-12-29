@@ -26,7 +26,9 @@ final class Motion {
             self.lock.lock()
             self.sampledAt = motion.timestamp
             if self.movedAt == 0 || turns > 0.015 || shakes > 0.06 { self.movedAt = motion.timestamp }
-            self.track.add(motion.timestamp, self.attitude.head(turn, gravity: gravity))
+            let head = self.attitude.head(turn, gravity: gravity)
+            let rate = head.act(Attitude.viewToPhone.inverse.act(Vec3(Float(spin.x), Float(spin.y), Float(spin.z))))
+            self.track.add(motion.timestamp, head, rate: rate)
             self.lock.unlock()
         }
     }
