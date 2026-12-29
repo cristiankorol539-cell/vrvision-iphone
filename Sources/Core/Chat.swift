@@ -226,7 +226,7 @@ struct DarkSense {
         guard seconds > 0, sensitivity > 0 else { return false }
         let light = Self.scene(picture: picture, seconds: seconds, sensitivity: sensitivity)
         let nothing = black ? light < -0.6 : light < -2.6
-        if nothing == black { blackSince = nil } else if let from = blackSince { if t - from > (nothing ? 1.2 : 0.4) { black = nothing; blackSince = nil } } else { blackSince = t }
+        if nothing == black { blackSince = nil } else if let from = blackSince { if t - from > (nothing ? 2 : 0.8) { black = nothing; blackSince = nil } } else { blackSince = t }
         let next = dark ? light < 3.2 : light < 1.2 // a wide gap: a cloud must change nothing
         guard next != dark else { since = nil; return false }
         guard let from = since else { since = t; return false }
