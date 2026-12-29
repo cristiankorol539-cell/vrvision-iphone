@@ -140,6 +140,8 @@ do {
     check("a hand before the camera is not the night", !sense.black)
     pass(1.5, 0.01, 1.0 / 30, 3000)
     check("the night", sense.black)
+    pass(0.5, 0.4, 1.0 / 60, 800)
+    check("a flash of light is not the morning", sense.black)
     pass(1, 0.4, 1.0 / 60, 800)
     check("the light is back", !sense.black)
 }
@@ -724,6 +726,11 @@ let sayings: [(String, [Wish]?)] = [
     ("Байра темно ничего не вижу", [.night(1)]),
     ("Байра включи лидар", [.night(3)]),
     ("Байра включи зеленый лидар", [.night(2)]),
+    ("Байра покажи квартиру", [.open(.plan)]),
+    ("Байра открой план квартиры", [.open(.plan)]),
+    ("Байра покажи мой дом сверху", [.open(.plan)]),
+    ("Байра макет", [.open(.plan)]),
+    ("Байра убери макет", [.shut(.plan)]),
     ("Байра отсканируй комнату", [.scan(true)]),
     ("Байра начни скан", [.scan(true)]),
     ("Байра запомни комнату", [.scan(true)]),
