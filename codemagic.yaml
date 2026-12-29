@@ -16,3 +16,15 @@ workflows:
     artifacts:
       - build/VRVision.ipa
       - out/build.log
+  # Pictures of some windows, with time enough to load.
+  look:
+    name: Pictures
+    instance_type: mac_mini_m2
+    max_build_duration: 20
+    environment:
+      xcode: latest
+    scripts:
+      - name: Look
+        script: LOOKS="pull marks cinema" WAIT=25 bash look.sh && python3 Tests/shades.py look/app-pull.png look/app-marks.png look/app-cinema.png
+    artifacts:
+      - look/*.png

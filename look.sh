@@ -21,7 +21,8 @@ xcrun simctl bootstatus "$phone" -b
 stamp install; xcrun simctl install "$phone" "$app" || exit 1
 xcrun simctl privacy "$phone" grant microphone app.vrvision.goggles
 # "call" is a real call with Chrome as the friend. The free Macs are too slow for both at once: add it by hand on a fast one.
-for name in warm back login pull marks accounts menu hold sites keyboard chat lumix camera settings paint dark voice cinema game; do
+# LOOKS and WAIT: only some of them, and how many seconds each one gets.
+for name in ${LOOKS:-warm back login pull marks accounts menu hold sites keyboard chat lumix camera settings paint dark voice cinema game}; do
   if [ $name = call ]; then # a real call: Chrome plays the friend
     stamp call
     inbox=$(openssl rand -hex 16); secret=$(openssl rand -hex 16)
@@ -41,7 +42,7 @@ for name in warm back login pull marks accounts menu hold sites keyboard chat lu
     export SIMCTL_CHILD_LUMIX=127.0.0.1:18080
   fi
   stamp $name; SIMCTL_CHILD_LOOK=$name xcrun simctl launch --terminate-running-process "$phone" app.vrvision.goggles
-  case $name in warm) sleep 20;; page|walk|cinema|voice|keyboard|login|back) sleep 13;; *) sleep 8;; esac
+  if [ -n "${WAIT:-}" ]; then sleep "$WAIT"; else case $name in warm) sleep 20;; page|walk|cinema|voice|keyboard|login|back) sleep 13;; *) sleep 8;; esac; fi
   for _ in $(seq 10); do # a slow Mac has not drawn anything yet: the picture is white and small
     xcrun simctl io "$phone" screenshot "look/app-$name.png"
     [ "$(stat -f %z "look/app-$name.png")" -gt 200000 ] && break
@@ -49,4 +50,5 @@ for name in warm back login pull marks accounts menu hold sites keyboard chat lu
   done
 done
 xcrun simctl spawn "$phone" log show --last 3m --predicate 'process == "VRVision" AND messageType >= 16' --style compact | tail -40
+xcrun simctl spawn "$phone" log show --last 6m --predicate 'process == "VRVision" AND eventMessage CONTAINS "soften:"' --style compact | tail -20
 ls -l look
