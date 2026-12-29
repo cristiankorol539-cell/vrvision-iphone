@@ -34,7 +34,9 @@ def load(path):
                 now[x] = (now[x] + best) & 255
         rows.append(now)
         before = now
-    # x to the right, y down, as you see it in the goggles
+    # x to the right, y down, as you see it in the goggles; a newer simulator gives the picture already turned
+    if width > height:
+        return height, width, lambda x, y: tuple(rows[y][x * step + k * each] for k in range(3))
     return width, height, lambda x, y: tuple(rows[x][(width - 1 - y) * step + k * each] for k in range(3))
 
 
