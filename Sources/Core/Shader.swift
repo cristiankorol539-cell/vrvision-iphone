@@ -74,8 +74,27 @@ enum Shader {
         return u.apart.w < 0.5 ? dot(c.rgb, lightOf) : c.r;
     }
 
-    // One dot of the screen covers about two by two of the camera: four looks inside it instead of one, or fine edges
-    // and thin lines flicker as soon as the head turns.
+    // A smooth curve through the dots of the camera instead of straight lines between them (Catmull-Rom, five looks).
+    static float curveAt(texture2d<float> video, float2 p, constant Uniforms &u) {
+        float2 size = float2(video.get_width(), video.get_height());
+        float2 mid = floor(p * size - 0.5) + 0.5, f = p * size - mid;
+        float2 w0 = f * (f * (1.0 - 0.5 * f) - 0.5);
+        float2 w1 = f * f * (1.5 * f - 2.5) + 1.0;
+        float2 w2 = f * (f * (2.0 - 1.5 * f) + 0.5);
+        float2 w3 = f * f * (0.5 * f - 0.5);
+        float2 both = w1 + w2, before = (mid - 1.0) / size, after = (mid + 2.0) / size, between = (mid + w2 / both) / size;
+        float sum = lightAt(video, between, u) * both.x * both.y;
+        sum += lightAt(video, float2(between.x, before.y), u) * both.x * w0.y;
+        sum += lightAt(video, float2(before.x, between.y), u) * w0.x * both.y;
+        sum += lightAt(video, float2(after.x, between.y), u) * w3.x * both.y;
+        sum += lightAt(video, float2(between.x, after.y), u) * both.x * w3.y;
+        float total = both.x * both.y + both.x * w0.y + w0.x * both.y + w3.x * both.y + both.x * w3.y;
+        return sum / total;
+    }
+
+    // In the room one dot of the screen covers about two by two of the camera: four looks inside it instead of one, or fine edges
+    // and thin lines flicker as soon as the head turns. The wide camera has hardly more dots than the screen: there the curve
+    // keeps what straight lines would blur.
     // Clearer edges: every point goes a little away from its four neighbours. Where they already differ strongly
     // it does less, so nothing gets a white border, and in the dark nothing at all: there it would be grain.
     // fine: how far the next point of the screen is in the picture.
@@ -86,7 +105,9 @@ enum Shader {
         float2 pixel = 1.0 / float2(video.get_width(), video.get_height());
         float2 one = clamp(fine, pixel, pixel * 2.5);
         float plain = dot(c, lightOf), own = plain;
-        if (u.binoculars.w < 0.5) {
+        if (u.binoculars.w < 0.5 && max(fine.x / pixel.x, fine.y / pixel.y) < 1.5) {
+            own = mix(plain, clamp(curveAt(video, p, u), 0.0, 1.0), day);
+        } else if (u.binoculars.w < 0.5) {
             float2 q = one * 0.375, r = one * 0.125;
             float four = lightAt(video, p + float2(q.x, r.y), u) + lightAt(video, p - float2(q.x, r.y), u);
             four += lightAt(video, p + float2(-r.x, q.y), u) + lightAt(video, p + float2(r.x, -q.y), u);
@@ -120,24 +141,11 @@ enum Shader {
         return lift(sum / total, u);
     }
 
-    // Enlarged, in the binoculars: a smooth curve through the dots of the camera instead of straight lines (Catmull-Rom, five looks).
+    // Enlarged, in the binoculars.
     static float3 largeAt(texture2d<float> video, texture2d<float> tint, float2 p, constant Uniforms &u) {
         float3 c = rawAt(video, tint, p, u);
         if (u.binoculars.w > 0.5 || u.dark.x > 1.5) return c;
-        float2 size = float2(video.get_width(), video.get_height());
-        float2 mid = floor(p * size - 0.5) + 0.5, f = p * size - mid;
-        float2 w0 = f * (f * (1.0 - 0.5 * f) - 0.5);
-        float2 w1 = f * f * (1.5 * f - 2.5) + 1.0;
-        float2 w2 = f * (f * (2.0 - 1.5 * f) + 0.5);
-        float2 w3 = f * f * (0.5 * f - 0.5);
-        float2 both = w1 + w2, before = (mid - 1.0) / size, after = (mid + 2.0) / size, between = (mid + w2 / both) / size;
-        float sum = lightAt(video, between, u) * both.x * both.y;
-        sum += lightAt(video, float2(between.x, before.y), u) * both.x * w0.y;
-        sum += lightAt(video, float2(before.x, between.y), u) * w0.x * both.y;
-        sum += lightAt(video, float2(after.x, between.y), u) * w3.x * both.y;
-        sum += lightAt(video, float2(between.x, after.y), u) * both.x * w3.y;
-        float total = both.x * both.y + both.x * w0.y + w0.x * both.y + w3.x * both.y + both.x * w3.y;
-        return clamp(c + (sum / total - dot(c, lightOf)), 0.0, 1.0);
+        return clamp(c + (curveAt(video, p, u) - dot(c, lightOf)), 0.0, 1.0);
     }
 
     // The room a little livelier, as the eye sees it: dark corners show more, bright places keep their drawing, and things stand out
