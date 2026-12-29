@@ -41,6 +41,9 @@ final class Scan {
     /// About how much surface is known, in square metres: grain puts some of it into two layers of cells.
     var squareMetres: Int { Int(Float(count) * Self.cell * Self.cell / 1.6) }
 
+    /// Everything that is surely there.
+    var all: [Piece] { UnsafeBufferPointer(start: pieces, count: count).filter { $0.seen > 1 } }
+
     func forget() {
         clear()
         now = nil

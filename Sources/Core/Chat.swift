@@ -217,12 +217,16 @@ enum TelegramNews {
 /// soon as the camera is helped, so a decision made from it would turn the help on and off without end.
 struct DarkSense {
     private(set) var dark = false
-    private var since: Double?
+    /// The camera sees nothing at all any more: only the LiDAR still does.
+    private(set) var black = false
+    private var since: Double?, blackSince: Double?
 
     /// picture: how light it is, 0...1. seconds, sensitivity: how the camera takes it. Returns true when the answer changed.
     mutating func update(_ t: Double, picture: Float, seconds: Double, sensitivity: Float) -> Bool {
         guard seconds > 0, sensitivity > 0 else { return false }
         let light = Self.scene(picture: picture, seconds: seconds, sensitivity: sensitivity)
+        let nothing = black ? light < -0.6 : light < -2.6
+        if nothing == black { blackSince = nil } else if let from = blackSince { if t - from > (nothing ? 1.2 : 0.4) { black = nothing; blackSince = nil } } else { blackSince = t }
         let next = dark ? light < 3.2 : light < 1.2 // a wide gap: a cloud must change nothing
         guard next != dark else { since = nil; return false }
         guard let from = since else { since = t; return false }

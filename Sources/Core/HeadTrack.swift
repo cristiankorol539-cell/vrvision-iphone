@@ -8,13 +8,14 @@ struct HeadTrack {
     static let maxAhead = 0.045    // seconds
     static let predictFrom = 0.04
 
-    private var samples: [(t: Double, q: simd_quatf)] = []
+    private var samples: [(t: Double, q: simd_quatf, rate: Vec3?)] = []
 
     var isEmpty: Bool { samples.isEmpty }
 
-    mutating func add(_ t: Double, _ q: simd_quatf) {
+    /// rate: how fast the head turns at this very moment, around the axes of the world, radians a second.
+    mutating func add(_ t: Double, _ q: simd_quatf, rate: Vec3? = nil) {
         if let last = samples.last, t <= last.t { return }
-        samples.append((t, q))
+        samples.append((t, q, rate))
         if samples.count > Self.kept { samples.removeFirst(samples.count - Self.kept) }
     }
 
@@ -28,6 +29,14 @@ struct HeadTrack {
             let middle = samples.last { last.t - $0.t >= Self.predictFrom / 2 } ?? first
             let ahead = Float(min(t - last.t, Self.maxAhead)), gap = Float(last.t - middle.t)
             let late: Vec3 = Self.spin(from: middle.q, to: last.q) / gap
+            // The sensor tells the speed of this moment, the way of the last 20 ms only what it was a moment ago.
+            if let rate = last.rate, let before = middle.rate, length(rate - late) < 0.4 + 0.5 * length(late) {
+                let push: Vec3 = (rate - before) / gap, slows = dot(push, rate) < 0
+                let on: Vec3 = rate * ahead + push * (ahead * ahead * (slows ? 0.5 : 0.3))
+                let angle: Float = length(on)
+                if angle < 1e-6 || dot(on, rate) < 0 { return last.q }
+                return (simd_quatf(angle: angle, axis: on / angle) * last.q).normalized
+            }
             let speed: Float = length(late)
             if speed < 1e-4 { return last.q }
             let way: Vec3 = late / speed

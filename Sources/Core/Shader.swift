@@ -21,6 +21,8 @@ enum Shader {
         float3x3 sky;      // view now -> the world, y up
         float4 place;      // how much of the lake at night, how dark the room, seconds, what is nearer stays visible
         float4 dark;       // how much lighter, against the grain, shapes from the LiDAR, 0
+        float3x3 lean;     // warp for the last row of the picture minus warp for its first row: they are not taken at the same moment
+        float4 step;       // how far you have gone since the picture was taken, in the view now; w: at all
     };
 
     struct Pane {
@@ -166,6 +168,21 @@ enum Shader {
     static float2 placeIn(float4 lens, float3 ray) {
         float z = max(-ray.z, 0.001);
         return float2(lens.z + lens.x * ray.x / z, lens.w - lens.y * ray.y / z);
+    }
+
+    // Where this direction lies in the camera's picture. Every row has its own moment.
+    static float2 cameraAt(float3 ray, constant Uniforms &u) {
+        float3 way = u.warp * ray;
+        float row = clamp(placeIn(u.video, way).y, 0.0, 1.0) - 0.5;
+        return placeIn(u.video, way + u.lean * ray * row);
+    }
+
+    // The same thing seen from where you were when the picture was taken. In the tiny picture lies how near everything is, smoothed:
+    // so a hand before a wall bends its surroundings a little instead of tearing them.
+    static float3 steppedAt(float3 ray, constant Uniforms &u, texture2d<float> light) {
+        if (u.step.w < 0.5) return ray;
+        float2 p = clamp(placeIn(u.video, u.warp * ray), 0.0, 1.0);
+        return ray + u.step.xyz * light.sample(soft, p, level(0.0)).a;
     }
 
     static float inside(float2 p) {
@@ -381,17 +398,25 @@ enum Shader {
     }
 
     // The camera's picture in 64 x 48 points: the light that goes on beyond its edge is taken from here.
+    // a: 1 / distance, smoothed. Right only where the LiDAR's map lies exactly over the picture, as ARKit gives it.
     fragment float4 haze(Corner in [[stage_in]],
                          constant Uniforms &u [[buffer(0)]],
                          texture2d<float> video [[texture(0)]],
+                         texture2d<float> depth [[texture(1)]],
                          texture2d<float> tint [[texture(3)]]) {
         float2 p = float2(in.pos.x + 1.0, 1.0 - in.pos.y) * 0.5;
+        float nearness = 0.0, known = 0.0;
+        for (int i = 0; i < 25; i++) {
+            float2 beside = (float2(float(i % 5), float(i / 5)) - 2.0) * float2(0.014, 0.018);
+            float metres = depth.sample(blocks, clamp(p + beside, 0.0, 1.0), level(0.0)).r * u.show.y;
+            if (metres > 0.05) { nearness += 1.0 / max(0.55, metres); known += 1.0; }
+        }
         float3 sum = float3(0.0);
         for (int i = 0; i < 64; i++) {
             float2 aside = (float2(float(i % 8), float(i / 8)) - 3.5) / 8.0;
             sum += rawAt(video, tint, p + aside / float2(64.0, 48.0), u);
         }
-        return float4(sum / 64.0, 1.0);
+        return float4(sum / 64.0, known > 0.5 ? nearness / known : 0.35);
     }
 
     // The live picture. Beyond the camera's edge its own light goes on, softer and darker the further
@@ -425,21 +450,21 @@ enum Shader {
                             texture2d<float> closer [[texture(2)]],
                             texture2d<float> tint [[texture(3)]],
                             texture2d<float> light [[texture(4)]]) {
-        float3 ray = rayAt(in.pos, u);
-        float2 at = placeIn(u.video, u.warp * ray), fine = fwidth(at); // asked for before anything branches
+        float3 ray = rayAt(in.pos, u), eye = steppedAt(ray, u, light);
+        float2 at = cameraAt(eye, u), fine = fwidth(at); // asked for before anything branches
 
         // Turned to where the head is now.
         // Another place around you: your hands stay in front of it, and everything you could bump into.
         // Where it hides the room completely, the room is not worked out at all: that keeps the phone cooler.
         bool elsewhere = u.place.x > 0.001 || u.place.y > 0.001;
-        float close = elsewhere ? nearAt(ray, u, depth) : 1.0;
+        float close = elsewhere ? nearAt(eye, u, depth) : 1.0;
         float3 colour = float3(0.0);
         if (close > 0.0 || u.place.x < 0.999) {
             colour = around(video, tint, light, at, fine, u) * u.show.x;
             if (u.dark.z > 0.001) {
                 float unseen = 1.0 - smoothstep(0.1, 0.4, dot(colour, lightOf)); // only where the camera sees nothing
                 if (unseen > 0.0) {
-                    float4 felt = shapesAt(ray, u, depth, memory, album);
+                    float4 felt = shapesAt(eye, u, depth, memory, album);
                     if (memory[0].w > 0.5 && felt.a < 0.99) felt.rgb += beyondAt(ray, memory, wide, album) * (1.0 - felt.a);
                     colour = max(colour, felt.rgb * unseen * u.dark.z);
                 }
@@ -447,11 +472,11 @@ enum Shader {
         }
         // While you scan: blue is what is not remembered yet. Closer than an arm's length there are only your hands.
         if (memory[0].z > 0.001) {
-            float2 spot = placeIn(u.depth, u.toDepth * ray);
+            float2 spot = placeIn(u.depth, u.toDepth * eye);
             float metres = inside(spot) > 0.5 && u.show.y > 0.5 ? depthAt(depth, spot) : 0.0;
             float open = smoothstep(0.6, 0.8, metres) * (1.0 - smoothstep(4.3, 4.6, metres));
             if (open > 0.0) {
-                float3 way = u.toDepth * ray;
+                float3 way = u.toDepth * eye;
                 open *= 1.0 - rememberedAt(moved(memory + 1, way * (metres / max(0.001, -way.z))), 0.35, memory, album).a;
             }
             float lines = smoothstep(0.35, 0.5, abs(fract((ray.x + ray.y) * 14.0 - u.place.z * 0.6) - 0.5));
@@ -465,7 +490,7 @@ enum Shader {
         }
 
         if (u.show.z > 0.5 && u.show.z < 1.5) {
-            float metres = metresAt(ray, u, depth);
+            float metres = metresAt(eye, u, depth);
             if (metres > 0.0) colour = mix(colour, colourOf(metres), 0.55);
         }
 
@@ -475,7 +500,7 @@ enum Shader {
             float glass = 1.0 - smoothstep(u.binoculars.y - 0.005, u.binoculars.y, away);
             if (glass > 0.0) {
                 float3 near = float3(ray.xy / u.binoculars.x, -1.0);
-                float2 there = clamp(placeIn(u.video, u.warp * near), 0.0, 1.0);
+                float2 there = clamp(cameraAt(near, u), 0.0, 1.0);
                 float3 seen = livelyAt(lift(largeAt(video, tint, there, u), u), light, there, u) * u.show.x;
                 if (u.binoculars.z > 0.5) {
                     float2 spot = placeIn(u.zoom, u.toZoom * near);
@@ -521,7 +546,8 @@ enum Shader {
         float visible = inside(at) * (q.z > 0.0 ? 1.0 : 0.0) * w.look.z;
         if (visible <= 0.0 || colour.a <= 0.0) return float4(0.0);
         // Your real hand is in front of the window, but the button under it stays readable.
-        float metres = metresAt(ray, u, depth);
+        float3 eye = steppedAt(ray, u, light);
+        float metres = metresAt(eye, u, depth);
         if (metres > 0.1 && metres < min(0.8, w.look.y - 0.1)) visible *= 0.5;
         // A window in the next room does not shine through the wall.
         if (metres > 0.8 && q.z > 0.0) visible *= 1.0 - smoothstep(0.4, 0.8, 1.0 / q.z - metres) * smoothstep(1.6, 2.2, 1.0 / q.z) * (1.0 - u.place.x); // over the lake there are no walls
@@ -530,7 +556,7 @@ enum Shader {
         float glass = smoothstep(0.0, 0.45, colour.a);
         float3 room = float3(0.0);
         if (glass > colour.a) {
-            float2 middle = placeIn(u.video, u.warp * ray);
+            float2 middle = cameraAt(eye, u);
             // From the tiny picture: it is blurred already, so fewer looks give the same glass, and each of them costs next to nothing.
             for (int i = 0; i < 12; i++) {
                 float r = 0.04 * sqrt((float(i) + 0.5) / 12.0), a = float(i) * 2.39996;
@@ -638,6 +664,64 @@ enum Shader {
         float away = -in.at.z, metres = metresAt(float3(in.at.xy / max(0.05, away), -1.0), u, depth);
         if (metres > 0.1 && (u.place.x < 0.5 || metres < u.place.w)) a *= 1.0 - 0.9 * smoothstep(0.05, 0.16, away - metres); // your hand or the sofa is in front
         return float4(saturate(paint) * a, a);
+    }
+
+    // The little model of the flat: every piece of the scan is a dot. The same as Speck in Plan.swift.
+    struct Speck {
+        float4 place; // w: the colour, four bytes
+        float4 side;  // where it faces; 0: to all sides
+    };
+
+    struct Small {
+        float4x4 place; // the room -> the view, much smaller
+        float4 how;     // how big a piece is, in metres; which eye; dots of the screen for one metre, a metre away; how far it has appeared
+    };
+
+    struct SpeckDot {
+        float4 position [[position]];
+        float size [[point_size]];
+        float3 colour;
+        float3 at;
+    };
+
+    vertex SpeckDot speckCorner(uint id [[vertex_id]],
+                                constant Uniforms &u [[buffer(0)]],
+                                constant Small &s [[buffer(1)]],
+                                device const Speck *all [[buffer(2)]]) {
+        Speck one = all[id];
+        float3 p = (s.place * float4(one.place.xyz, 1.0)).xyz, n = (s.place * float4(one.side.xyz, 0.0)).xyz;
+        float long_ = length(n), w = -p.z;
+        SpeckDot out;
+        out.at = p;
+        out.size = 1.0;
+        out.colour = float3(0.0);
+        out.position = float4(0.0, 0.0, -1.0, 1.0); // nowhere
+        // Walls that turn their back to you are left out: so you look into the rooms.
+        if (w < 0.08 || (long_ > 1e-6 && dot(p, n) > 0.0)) return out;
+        uint bits = as_type<uint>(one.place.w);
+        float3 paint = float3(float(bits & 255u), float((bits >> 8) & 255u), float((bits >> 16) & 255u)) / 255.0;
+        float lit = long_ > 1e-6 ? 0.8 + 0.3 * dot(n / long_, normalize(float3(0.35, 0.8, 0.5))) : 1.0;
+        out.colour = saturate(pow(paint, float3(0.85)) * lit + 0.02);
+        // The same way through the lens as in threadCorner.
+        float2 flat = float2(p.x + s.how.y * u.optics.z * w / max(0.25, w), p.y) / u.layout.z;
+        float away = min(30.0, length(flat) / w), q = away;
+        for (int i = 0; i < 6; i++) q -= (q * (1.0 + u.optics.x * q * q) - away) / (1.0 + 3.0 * u.optics.x * q * q);
+        flat *= away > 1e-5 ? q / away : 1.0;
+        out.position = float4(flat.x / u.layout.y + s.how.y * u.layout.w * w, flat.y, w - 0.05, w);
+        out.size = clamp(s.how.x / w * s.how.z, 1.0, 40.0) * s.how.w;
+        return out;
+    }
+
+    fragment float4 speckLight(SpeckDot in [[stage_in]],
+                               constant Uniforms &u [[buffer(0)]],
+                               texture2d<float> depth [[texture(1)]]) {
+        float away = -in.at.z, metres = metresAt(float3(in.at.xy / max(0.05, away), -1.0), u, depth);
+        if (metres > 0.1 && metres < away - 0.06) discard_fragment(); // your hand is in front
+        return float4(in.colour, 1.0);
+    }
+
+    fragment float4 laid(Corner in [[stage_in]], texture2d<float> sheet [[texture(0)]]) {
+        return sheet.read(uint2(in.position.xy));
     }
 
     // The shooting gallery. marks[0]: the flash (x, y at z = -1, strength), how many follow.

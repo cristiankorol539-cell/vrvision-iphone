@@ -3,7 +3,7 @@ import Foundation
 /// What can be opened by voice.
 enum Thing: Equatable {
     case menu, youtube, tiktok, instagram, telegram, gmail, x, facebook, twitch, soundcloud, google
-    case game, camera, binoculars, timer, settings, keyboard, call, chat, sites, paint, lumix
+    case game, camera, binoculars, timer, settings, keyboard, call, chat, sites, paint, lumix, plan
     var isSite: Bool { [.youtube, .tiktok, .instagram, .telegram, .gmail, .x, .facebook, .twitch, .soundcloud, .google].contains(self) }
 }
 
@@ -209,6 +209,7 @@ enum Words {
         if (has("врем") && (has("скольк", "како") || (words.count <= 2 && !has("засек", "засеч")))) || (has("час") && has("котор")) { return .time }
         if has("люмикс", "лумикс", "lumix", "фотоаппарат"), has("откр", "включ", "покаж", "закр", "убер", "выключ") { return shut ? .shut(.lumix) : .open(.lumix) }
         if has("забуд", "забыть", "сотри", "удали"), has("комнат", "кварт", "скан") { return .forget }
+        if says("план") || has("макет") || (has("кварт", "дом") && has("покаж", "сверху") && !has("память", "памяти")) { return shut ? .shut(.plan) : .open(.plan) }
         if has("скан", "отскан", "просканир") || (has("запомн") && has("комнат", "кварт")) { return .scan(!stop && !has("готов")) }
         if says("готово"), words.count <= 2 { return .scan(false) }
         if has("памят") && (shut || words.count == 1 || has("включ", "вруб", "покаж", "откр", "ноч")) { return .night(shut ? 0 : 4) }
