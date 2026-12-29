@@ -678,6 +678,9 @@ final class WebStage: UIView {
         guard half != on else { return }
         holder.layer.rasterizationScale = screen / 2
         holder.layer.shouldRasterize = half
+        #if targetEnvironment(simulator)
+        NSLog("soften: %d, dots %.2f, %@", half ? 1 : 0, dots, web.url?.absoluteString ?? "no address")
+        #endif
     }
 
     private static func inside(_ p: Vec2, _ corners: [Vec2]) -> Bool {
