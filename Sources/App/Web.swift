@@ -659,9 +659,15 @@ final class WebStage: UIView {
     private func soften(_ places: [Vec2]) {
         let now = CACurrentMediaTime()
         if now - askedAt > 0.5 {
+            if now - askedAt > 1 { filmAt = now } // it was out of sight: ask first
             askedAt = now
             web.requestMediaPlaybackState { [weak self] state in
-                if state == .playing { self?.filmAt = CACurrentMediaTime() }
+                guard let self, state != .none else { return }
+                guard state != .playing else { self.filmAt = CACurrentMediaTime(); return }
+                // One film stands still, but another one may be running: pages like TikTok hold several.
+                self.web.evaluateJavaScript("[].some.call(document.querySelectorAll('video'), v => !v.paused && !v.ended)") { [weak self] runs, _ in
+                    if runs as? Bool != false { self?.filmAt = CACurrentMediaTime() }
+                }
             }
         }
         let across: Float = max(length(places[1] - places[0]), length(places[2] - places[3]))

@@ -56,6 +56,7 @@ final class Room: NSObject, ARSessionDelegate {
     private var left: (t: Double, pose: Pose, head: simd_quatf)? // where you were when ARKit began anew
     private var change = matrix_identity_float4x4
     private var limit: Double?, briskAt = 0.0
+    private var owed = false // he has walked through his flat, but it is not on the disk yet
     private var way: ARWorldTrackingConfiguration?
     private var inDark = false, helped = false
     private var failures = 0
@@ -118,7 +119,7 @@ final class Room: NSObject, ARSessionDelegate {
         }
         session.run(way, options: options)
         briskAt = ProcessInfo.processInfo.systemUptime + 3
-        expose()
+        expose(anew: true)
     }
 
     /// In good light every picture is taken quicker: less is smeared when the head turns, and lamps do not flicker.
@@ -143,11 +144,12 @@ final class Room: NSObject, ARSessionDelegate {
         return Pose(turn: (old.turn * (then.inverse * now)).normalized, place: old.place)
     }
 
-    private func expose(after wait: Double = 0.7) {
+    private func expose(after wait: Double = 0.7, anew: Bool = false) {
         // ARKit sets the camera itself when it starts, so ask a moment later.
         queue.asyncAfter(deadline: .now() + wait) { [self] in
             guard let device = ARWorldTrackingConfiguration.configurableCaptureDeviceForPrimaryCamera, (try? device.lockForConfiguration()) != nil else { return }
             device.setExposureTargetBias(helped ? min(2, device.maxExposureTargetBias) : 0)
+            if anew { device.activeMaxExposureDuration = .invalid; limit = nil } // the time before may have left its limit
             device.unlockForConfiguration()
         }
     }
@@ -176,9 +178,11 @@ final class Room: NSObject, ARSessionDelegate {
         queue.async { [self] in
             // The old room is not found yet, or nothing hangs in the new one: keep the old one.
             let empty = kept.isEmpty && !memory
-            guard searching == nil, normal || empty || scanned, !(elsewhere && kept.isEmpty && !scanned), again || kept != saved else { then(); return }
+            if scanned, memory { owed = true } else if empty { owed = false }
+            let walked = scanned || (owed && memory) // it did not work at once: the next time counts as his walk, too
+            guard searching == nil, normal || empty || walked, !(elsewhere && kept.isEmpty && !walked), again || kept != saved else { then(); return }
             // He has walked through his flat once: only another walk may take its place, not a window in a strange room.
-            guard !(elsewhere && Recall.exists && !(scanned && memory)) else { then(); return }
+            guard !(elsewhere && Recall.exists && !(walked && memory)) else { then(); return }
             guard !empty else {
                 try? Data("[]".utf8).write(to: Self.listFile, options: .atomic)
                 saved = kept
@@ -196,7 +200,7 @@ final class Room: NSObject, ARSessionDelegate {
                        (try? data.write(to: Self.mapFile, options: .atomic)) != nil,
                        (try? list.write(to: Self.listFile, options: .atomic)) != nil {
                         onSaved?(memory)
-                        queue.async { [self] in saved = kept; elsewhere = false }
+                        queue.async { [self] in saved = kept; elsewhere = false; if memory { owed = false } }
                     }
                 }
             }

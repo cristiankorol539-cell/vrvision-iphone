@@ -387,8 +387,12 @@ final class Recall {
         let coder = PropertyListEncoder()
         coder.outputFormat = .binary
         guard let saved, let data = try? coder.encode(saved), let packed = try? (data as NSData).compressed(using: .lzfse) else { return }
+        guard !isForgotten else { return } // packing takes a while
         try? (packed as Data).write(to: Self.file, options: .atomic)
+        if isForgotten { leave() }
     }
+
+    private var isForgotten: Bool { lock.lock(); defer { lock.unlock() }; return forgotten }
 
     /// The map on the disk is of another room now: these pictures no longer fit to it.
     func leave() { try? FileManager.default.removeItem(at: Self.file) }

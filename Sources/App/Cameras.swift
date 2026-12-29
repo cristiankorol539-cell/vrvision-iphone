@@ -258,6 +258,10 @@ final class Cameras: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, AVC
     private func begin(_ plan: Plan, _ quality: Int) throws {
         let made = try build(plan, Self.qualities[quality])
         limit = nil
+        if let picture, (try? picture.lockForConfiguration()) != nil { // the time before may have left its limit
+            picture.activeMaxExposureDuration = .invalid
+            picture.unlockForConfiguration()
+        }
         session = made
         clock = made.synchronizationClock
         running = (plan, quality)

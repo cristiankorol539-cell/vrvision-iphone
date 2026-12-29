@@ -147,6 +147,7 @@ final class World {
         return inRoom && recall.worth ? .memory : .paint
     }
     private var moodWas: LowLight.Mode?
+    private var darkToldAt = -Double.infinity
     var painted: Bool { let now = mood; return (now == .paint || now == .memory) && hasLidar }
     private(set) var shapes: Float = 0 // how much of the LiDAR's shapes, where the camera sees nothing
     var gain: Float { lowLight.gain }
@@ -305,7 +306,7 @@ final class World {
                 let own = self.recall.place(frame.time) // in the dark
                 let speed = self.walks(frame.time, pose.place)
                 self.lock.lock()
-                if let own { self.latestPose = (own.time, own.pose) } else { self.latestPose = (frame.time + self.timing.late, pose) }
+                if let own { self.latestPose = (own.time + self.timing.late, own.pose) } else { self.latestPose = (frame.time + self.timing.late, pose) }
                 self.latestSpeed = own?.speed ?? speed
                 self.lock.unlock()
                 self.take(frame)
@@ -402,7 +403,8 @@ final class World {
 
     /// How fast you walk, from the places of the last moments. Standing still is standing still: nothing may tremble.
     private func walks(_ t: Double, _ place: Vec3) -> Vec3 {
-        if let last = steps.last, t <= last.t || t - last.t > 0.1 || length(place - last.place) > 0.15 { steps = [] }
+        // Nobody walks faster than two metres a second here: then ARKit has only corrected itself.
+        if let last = steps.last, t <= last.t || t - last.t > 0.1 || length(place - last.place) > 0.005 + 2 * Float(t - last.t) { steps = [] }
         steps.append((t, place))
         while steps.count > 2, t - steps[1].t > 0.045 { steps.removeFirst() }
         guard let from = steps.first, t - from.t > 0.025 else { return Vec3(repeating: 0) }
@@ -504,8 +506,8 @@ final class World {
     }
 
     private func nightCamera() {
-        let on = mood != .auto
-        if inRoom { room.dark(on, help: sense.dark) } else { cameras.dark(on, help: sense.dark) }
+        // ARKit's picture stops for a moment when its camera is switched over: that happens only when he asks for the night himself.
+        if inRoom { room.dark(nightMode != .auto, help: sense.dark) } else { cameras.dark(mood != .auto, help: sense.dark) }
     }
 
     private func take(_ depth: DepthFrame) {
@@ -526,7 +528,7 @@ final class World {
         guard due else { return }
         wallQueue.async {
             guard let found = Wall.find(in: depth.map, lens: depth.lens, toDepth: depth.toDepth), found.share > 0.35 else { return }
-            let head = self.pose(at: depth.time)
+            let head = self.pose(at: self.inRoom ? self.taken(depth.time) : depth.time)
             let point = head.act(found.point), normal = head.turn.act(found.normal)
             DispatchQueue.main.async { self.wall = (point, normal, depth.time) }
         }
@@ -544,7 +546,7 @@ final class World {
         let near = depth.flatMap { abs($0.time - frame.time) < 0.15 ? $0 : nil }
         // The head may have turned between the picture and the depth.
         let turned: simd_float3x3? = near.map { near in
-            let back: simd_quatf = pose(at: near.time).turn.inverse
+            let back: simd_quatf = pose(at: inRoom ? taken(near.time) : near.time).turn.inverse
             return simd_float3x3(back * head.turn)
         }
         func measure(_ ray: Vec3) -> Float? {
@@ -668,6 +670,7 @@ final class World {
         flick(direction, head, t, onPage: page)
         if let at = spent, length(direction - at) > 0.045 { spent = nil }
         if swipe.moving || t < quietUntil || spent != nil { target = nil } // the finger is only passing, or a window has just changed under it
+        if let felt, !felt.slim, felt.distance >= 0.55 { target = nil } // in the dark a knee looks like a hand
         if target != nil, let lit { Web.shared.hover(lit) }
         let action = target.flatMap { target in panes.first { $0.kind == target.kind }?.look.elements[target.element].action }
         let number = target.map { $0.kind.rawValue * 1000 + (page ? 999 : $0.element) } // a page is one thing, wherever the finger is
@@ -2180,7 +2183,7 @@ final class World {
             if now != moodWas {
                 if moodWas != nil, nightMode == .auto {
                     nightCamera()
-                    if now != .auto { tell("Темно: дальше вижу лидаром", 3) }
+                    if now != .auto, tickAt - darkToldAt > 60 { darkToldAt = tickAt; tell("Темно: дальше вижу лидаром", 3) }
                 }
                 moodWas = now
             }
