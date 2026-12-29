@@ -325,7 +325,7 @@ final class World {
                 DispatchQueue.main.async { self?.bringBack(kept, change) }
             }
             room.onNew = { [weak self] change in
-                self?.recall.recount(change)
+                self?.recall.renumber(change)
                 DispatchQueue.main.async { self?.recounted(change) }
             }
             room.start(depth: settings.choice != .off, again: Recall.exists)

@@ -151,7 +151,7 @@ final class Recall {
     }
 
     /// ARKit has begun to count anew: the same room, other numbers.
-    func recount(_ m: simd_float4x4) {
+    func renumber(_ m: simd_float4x4) {
         lock.lock()
         here = nil
         views = []
